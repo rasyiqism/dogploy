@@ -535,10 +535,13 @@ name = "dogploy-db"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "hex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "thiserror",
+ "tokio",
  "tracing",
 ]
 
