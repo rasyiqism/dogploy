@@ -14,6 +14,10 @@ pub enum CryptoError {
         "BETTER_AUTH_SECRET or BETTER_AUTH_SECRET_FILE must be set to a non-empty value other than the legacy hardcoded default"
     )]
     InsecureOrMissingAuthSecret,
+    #[error(
+        "ENCRYPTION_KEY or ENCRYPTION_KEY_FILE must not be empty or equal to the legacy hardcoded default"
+    )]
+    InsecureEncryptionKey,
     #[error("failed to read secret from {name}")]
     SecretFileRead { name: &'static str },
     #[error("failed to read backup encryption key file")]

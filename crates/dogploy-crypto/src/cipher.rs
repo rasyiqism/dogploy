@@ -12,6 +12,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::Sha256;
 
+use crate::secrets::{validate_auth_secret, validate_encryption_secret};
 use crate::{CryptoError, ResolvedSecrets, HARDCODED_LEGACY_SECRET};
 
 pub const ENCRYPTION_PREFIX: &str = "enc:v1:";
@@ -41,6 +42,11 @@ impl FieldCipher {
         secrets: &ResolvedSecrets,
         backup_key_path: Option<&Path>,
     ) -> Result<Self, CryptoError> {
+        validate_auth_secret(&secrets.better_auth_secret)?;
+        if let Some(encryption_secret) = &secrets.encryption_secret {
+            validate_encryption_secret(encryption_secret)?;
+        }
+
         let auth_key = Self::derive_key(&secrets.better_auth_secret);
         let primary_key = match &secrets.encryption_secret {
             Some(encryption_secret) => Self::derive_key(encryption_secret),

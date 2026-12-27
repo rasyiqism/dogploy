@@ -52,6 +52,22 @@ fn resolve_optional_secret(
     Ok(None)
 }
 
+pub(crate) fn validate_auth_secret(secret: &str) -> Result<(), CryptoError> {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() || trimmed == HARDCODED_LEGACY_SECRET {
+        return Err(CryptoError::InsecureOrMissingAuthSecret);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_encryption_secret(secret: &str) -> Result<(), CryptoError> {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() || trimmed == HARDCODED_LEGACY_SECRET {
+        return Err(CryptoError::InsecureEncryptionKey);
+    }
+    Ok(())
+}
+
 pub fn resolve_secrets(
     lookup: impl Fn(&str) -> Option<String>,
     allow_legacy_decrypt: bool,
@@ -59,13 +75,13 @@ pub fn resolve_secrets(
     let better_auth_secret =
         resolve_optional_secret(&lookup, "BETTER_AUTH_SECRET", "BETTER_AUTH_SECRET_FILE")?
             .ok_or(CryptoError::InsecureOrMissingAuthSecret)?;
-
-    if better_auth_secret == HARDCODED_LEGACY_SECRET {
-        return Err(CryptoError::InsecureOrMissingAuthSecret);
-    }
+    validate_auth_secret(&better_auth_secret)?;
 
     let encryption_secret =
         resolve_optional_secret(&lookup, "ENCRYPTION_KEY", "ENCRYPTION_KEY_FILE")?;
+    if let Some(ref key) = encryption_secret {
+        validate_encryption_secret(key)?;
+    }
 
     Ok(ResolvedSecrets {
         better_auth_secret,

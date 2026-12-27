@@ -149,6 +149,29 @@ fn test_resolve_secrets_rejects_missing_or_legacy_primary_secret() {
         ),
         Err(CryptoError::InsecureOrMissingAuthSecret)
     ));
+    assert!(matches!(
+        resolve_secrets(
+            map_lookup(&[
+                ("BETTER_AUTH_SECRET", "strong-auth-secret"),
+                ("ENCRYPTION_KEY", HARDCODED_LEGACY_SECRET),
+            ]),
+            true
+        ),
+        Err(CryptoError::InsecureEncryptionKey)
+    ));
+
+    let legacy_enc_file = temp_file_path("legacy-enc-key");
+    fs::write(&legacy_enc_file, format!("  {HARDCODED_LEGACY_SECRET}\n"))
+        .expect("write legacy enc file");
+    let res = resolve_secrets(
+        map_lookup(&[
+            ("BETTER_AUTH_SECRET", "strong-auth-secret"),
+            ("ENCRYPTION_KEY_FILE", legacy_enc_file.to_str().unwrap()),
+        ]),
+        false,
+    );
+    let _ = fs::remove_file(&legacy_enc_file);
+    assert!(matches!(res, Err(CryptoError::InsecureEncryptionKey)));
 
     let legacy_file = temp_file_path("legacy-auth-secret");
     fs::write(&legacy_file, format!("  {HARDCODED_LEGACY_SECRET}\n")).expect("write legacy file");
@@ -283,4 +306,51 @@ fn test_plaintext_without_prefix_passes_through() {
         "plain-text-value"
     );
     assert_eq!(cipher.decrypt("").expect("empty passthrough"), "");
+}
+
+#[test]
+fn test_field_cipher_rejects_empty_or_legacy_primary_secrets() {
+    for bad_auth in ["", "   \n\t ", HARDCODED_LEGACY_SECRET, "  better-auth-secret-123456789\n"] {
+        let err = FieldCipher::new(&secrets_with(bad_auth, None, true), None)
+            .expect_err("must reject bad auth secret");
+        assert_eq!(err, CryptoError::InsecureOrMissingAuthSecret);
+        assert!(!err.to_string().contains(HARDCODED_LEGACY_SECRET));
+
+        let err_with_enc = FieldCipher::new(
+            &secrets_with(bad_auth, Some("strong-encryption-key"), true),
+            None,
+        )
+        .expect_err("must reject bad auth secret even when encryption_secret is set");
+        assert_eq!(err_with_enc, CryptoError::InsecureOrMissingAuthSecret);
+    }
+
+    for bad_enc in ["", "   \n\t ", HARDCODED_LEGACY_SECRET, "  better-auth-secret-123456789\n"] {
+        let err = FieldCipher::new(
+            &secrets_with("strong-auth-secret", Some(bad_enc), true),
+            None,
+        )
+        .expect_err("must reject bad encryption secret");
+        assert_eq!(err, CryptoError::InsecureEncryptionKey);
+        assert!(!err.to_string().contains(HARDCODED_LEGACY_SECRET));
+    }
+
+    let valid_with_legacy_fallback =
+        FieldCipher::new(&secrets_with("strong-auth-secret", None, true), None)
+            .expect("valid auth secret with legacy decrypt fallback must succeed");
+    assert_eq!(
+        valid_with_legacy_fallback
+            .decrypt(NODE_LEGACY_FIXTURE)
+            .expect("decrypt-only legacy fallback still works"),
+        "legacy-secret-value-from-node"
+    );
+    let newly_encrypted = valid_with_legacy_fallback
+        .encrypt("fresh-value")
+        .expect("encrypt with strong primary key");
+    let other_with_legacy = FieldCipher::new(&secrets_with("other-strong-secret", None, true), None)
+        .expect("other cipher init");
+    assert_eq!(
+        other_with_legacy.decrypt(&newly_encrypted),
+        Err(CryptoError::DecryptFailed),
+        "newly encrypted value must not be encrypted under the legacy secret"
+    );
 }
