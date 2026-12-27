@@ -1,6 +1,5 @@
 use std::fmt;
 use std::net::{Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::to_bytes;
@@ -9,11 +8,12 @@ use axum::http::uri::Authority;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use dogploy_auth::{resolve_session, AuthSession, AuthState};
-use dogploy_crypto::FieldCipher;
+use dogploy_auth::{resolve_session, AuthSession};
 use dogploy_trpc::{TrpcContext, TrpcError, TrpcErrorCode, TrpcRouter};
 use serde::Serialize;
 use serde_json::json;
+
+use crate::api::AppServices;
 
 const MAX_TRPC_BODY_BYTES: usize = 10 * 1024 * 1024;
 const APP_NAME: &str = "Dokploy";
@@ -21,52 +21,39 @@ const APP_DESCRIPTION: &str = "The Open Source alternative to Netlify, Vercel, H
 
 #[derive(Clone)]
 pub struct AppState {
-    pub auth: Arc<AuthState>,
+    pub services: Arc<AppServices>,
     pub trpc: Arc<TrpcRouter>,
-    pub cipher: Arc<FieldCipher>,
-    pub base_path: PathBuf,
     pub public_url: Option<String>,
     pub default_host: String,
     pub port: u16,
-    pub trust_proxy: bool,
 }
 
 impl fmt::Debug for AppState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AppState")
-            .field("auth", &self.auth)
+            .field("services", &self.services)
             .field("trpc_procedures", &self.trpc.registered_paths().len())
-            .field("cipher", &self.cipher)
-            .field("base_path", &self.base_path)
             .field("public_url", &self.public_url)
             .field("default_host", &self.default_host)
             .field("port", &self.port)
-            .field("trust_proxy", &self.trust_proxy)
             .finish()
     }
 }
 
 impl AppState {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        auth: Arc<AuthState>,
+        services: Arc<AppServices>,
         trpc: Arc<TrpcRouter>,
-        cipher: Arc<FieldCipher>,
-        base_path: PathBuf,
         public_url: Option<String>,
         default_host: String,
         port: u16,
-        trust_proxy: bool,
     ) -> Self {
         Self {
-            auth,
+            services,
             trpc,
-            cipher,
-            base_path,
             public_url,
             default_host,
             port,
-            trust_proxy,
         }
     }
 }
@@ -129,7 +116,8 @@ fn derive_base_url(state: &AppState, headers: &HeaderMap) -> String {
         return url.clone();
     }
 
-    let proto = if state.trust_proxy {
+    let trust_proxy = state.services.trust_proxy;
+    let proto = if trust_proxy {
         match first_header_value(headers, "x-forwarded-proto")
             .map(str::to_ascii_lowercase)
             .as_deref()
@@ -141,7 +129,7 @@ fn derive_base_url(state: &AppState, headers: &HeaderMap) -> String {
         "http"
     };
 
-    let candidate_host = if state.trust_proxy {
+    let candidate_host = if trust_proxy {
         first_header_value(headers, "x-forwarded-host")
             .or_else(|| first_header_value(headers, "host"))
     } else {
@@ -219,7 +207,7 @@ pub async fn trpc_handler(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|info| info.0);
 
-    let session = match resolve_session(&state.auth, &headers).await {
+    let session = match resolve_session(&state.services.auth, &headers).await {
         Ok(session) => session.as_ref().map(auth_session_to_json),
         Err(err) => {
             tracing::error!(error = %err, "failed to resolve session for tRPC request");
@@ -245,7 +233,7 @@ pub async fn trpc_handler(
         }
     };
 
-    let client_ip = extract_client_ip(&headers, connect_addr, state.trust_proxy);
+    let client_ip = extract_client_ip(&headers, connect_addr, state.services.trust_proxy);
     let ctx = TrpcContext {
         session,
         request_headers: headers,
@@ -316,24 +304,40 @@ mod tests {
         let pool = dogploy_db::PgPool::connect_lazy("postgres://u:p@127.0.0.1:5432/db")
             .expect("lazy pool");
         let auth = Arc::new(
-            AuthState::new(pool, "test-secret-0123456789abcdef0123456789", false)
-                .expect("auth state"),
+            dogploy_auth::AuthState::new(
+                pool.clone(),
+                "test-secret-0123456789abcdef0123456789",
+                false,
+            )
+            .expect("auth state"),
         );
         let secrets = dogploy_crypto::ResolvedSecrets {
             better_auth_secret: "test-secret-0123456789abcdef0123456789".to_owned(),
             encryption_secret: None,
             allow_legacy_decrypt: false,
         };
-        let cipher = Arc::new(FieldCipher::new(&secrets, None).expect("cipher"));
-        let state = AppState::new(
-            auth,
-            Arc::new(TrpcRouter::new()),
+        let cipher = dogploy_crypto::FieldCipher::new(&secrets, None).expect("cipher");
+        let ssh = dogploy_runtime::SshPool::new(dogploy_runtime::SshPoolConfig::default());
+        let queue = dogploy_queue::DeploymentQueue::new(
+            Arc::new(|_| 1),
+            Arc::new(|_| Box::pin(async { Err("not implemented".to_owned()) })),
+        );
+        let services = Arc::new(AppServices::new(
+            pool,
             cipher,
-            PathBuf::from("/tmp/dogploy-test"),
+            ssh,
+            None,
+            queue,
+            auth,
+            dogploy_runtime::BasePaths::new("/tmp/dogploy-test"),
+            false,
+        ));
+        let state = AppState::new(
+            services,
+            Arc::new(TrpcRouter::new()),
             None,
             "127.0.0.1".to_owned(),
             3000,
-            false,
         );
 
         let oversized = vec![b'a'; MAX_TRPC_BODY_BYTES + 1];

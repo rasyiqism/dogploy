@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use dogploy_db::PgPool;
 use thiserror::Error;
 
-pub use cookie::{sign_session_token, verify_signed_cookie, SESSION_COOKIE_NAME};
+pub use cookie::{hash_api_key, sign_session_token, verify_signed_cookie, SESSION_COOKIE_NAME};
 pub use password::{hash_password, verify_password, MAX_PASSWORD_BYTES};
 pub use permissions::{
     can_access_environment, can_access_project, can_access_server, can_manage_ssh_keys,

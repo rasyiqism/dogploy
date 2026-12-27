@@ -6,11 +6,12 @@ use clap::{Args, Parser, Subcommand};
 use dogploy_auth::AuthState;
 use dogploy_crypto::{CryptoError, FieldCipher};
 use dogploy_db::{apply_migrations, connect_pool, load_journal_migrations};
+use dogploy_queue::DeploymentQueue;
+use dogploy_runtime::{BasePaths, DockerClient, SshPool, SshPoolConfig};
 use dogploy_server::{
-    bind_listener, build_app, generate_secret_hex, load_migrate_config, load_serve_config,
-    AppState, ServerError,
+    bind_listener, build_app, build_trpc_router, generate_secret_hex, load_migrate_config,
+    load_serve_config, AppServices, AppState, ServerError,
 };
-use dogploy_trpc::TrpcRouter;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -116,7 +117,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), ServerError> {
     let cfg = load_serve_config(|key| env_with_serve_overrides(&args, key))?;
 
     let backup_key_path = cfg.base_path.join("encryption.key");
-    let cipher = Arc::new(FieldCipher::new(&cfg.secrets, Some(&backup_key_path))?);
+    let cipher = FieldCipher::new(&cfg.secrets, Some(&backup_key_path))?;
 
     let migrations = load_journal_migrations(&cfg.migrations_dir)?;
     let pool = connect_pool(&cfg.db_config()).await?;
@@ -124,26 +125,50 @@ async fn run_serve(args: ServeArgs) -> Result<(), ServerError> {
 
     let auth = Arc::new(
         AuthState::new(
-            pool,
+            pool.clone(),
             cfg.secrets.better_auth_secret.clone(),
             cfg.secure_cookies,
         )?
         .with_trust_proxy(cfg.trust_proxy),
     );
-    let trpc = Arc::new(TrpcRouter::new());
+    let ssh = SshPool::new(SshPoolConfig::default());
+    let docker = match DockerClient::connect_local() {
+        Ok(client) => Some(client),
+        Err(err) => {
+            tracing::warn!(error = %err, "local Docker client unavailable");
+            None
+        }
+    };
+    let queue = DeploymentQueue::new(
+        Arc::new(|_| 1),
+        Arc::new(|job| {
+            Box::pin(async move {
+                tracing::warn!(job_id = %job.id, "deployment processor is not yet wired");
+                Err("Deployment processor is not yet implemented".to_owned())
+            })
+        }),
+    );
+    let services = Arc::new(AppServices::new(
+        pool,
+        cipher,
+        ssh,
+        docker,
+        queue,
+        auth,
+        BasePaths::new(cfg.base_path.clone()),
+        cfg.trust_proxy,
+    ));
+    let trpc = Arc::new(build_trpc_router(Arc::clone(&services)));
 
     let listener = bind_listener(&cfg.host, cfg.port).await?;
     let local_addr = listener.local_addr()?;
 
     let state = AppState::new(
-        auth,
+        services,
         trpc,
-        cipher,
-        cfg.base_path.clone(),
         cfg.public_url.clone(),
         cfg.host.clone(),
         local_addr.port(),
-        cfg.trust_proxy,
     );
     let app = build_app(state);
 

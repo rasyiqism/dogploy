@@ -1,12 +1,13 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
 use dogploy_auth::{sign_session_token, AuthState, SESSION_COOKIE_NAME};
 use dogploy_crypto::{resolve_secrets, FieldCipher, HARDCODED_LEGACY_SECRET};
+use dogploy_queue::DeploymentQueue;
+use dogploy_runtime::{BasePaths, SshPool, SshPoolConfig};
 use dogploy_server::{
-    bind_listener, build_app, load_serve_config, normalize_bind_host, AppState,
+    bind_listener, build_app, load_serve_config, normalize_bind_host, AppServices, AppState,
 };
 use dogploy_trpc::TrpcRouter;
 use serde_json::Value;
@@ -69,7 +70,7 @@ fn test_state_with_proxy(public_url: Option<String>, trust_proxy: bool) -> AppSt
         .acquire_timeout(std::time::Duration::from_millis(200))
         .connect_lazy(TEST_DB_URL)
         .expect("lazy postgres pool");
-    let auth = Arc::new(AuthState::new(pool, TEST_SECRET, false).expect("valid auth state"));
+    let auth = Arc::new(AuthState::new(pool.clone(), TEST_SECRET, false).expect("valid auth state"));
     let secrets = resolve_secrets(
         |k| match k {
             "BETTER_AUTH_SECRET" => Some(TEST_SECRET.to_owned()),
@@ -78,19 +79,25 @@ fn test_state_with_proxy(public_url: Option<String>, trust_proxy: bool) -> AppSt
         false,
     )
     .expect("resolve test secrets");
-    let cipher = Arc::new(FieldCipher::new(&secrets, None).expect("build cipher"));
+    let cipher = FieldCipher::new(&secrets, None).expect("build cipher");
+    let ssh = SshPool::new(SshPoolConfig::default());
+    let queue = DeploymentQueue::new(
+        Arc::new(|_| 1),
+        Arc::new(|_| Box::pin(async { Err("unused".to_owned()) })),
+    );
+    let services = Arc::new(AppServices::new(
+        pool,
+        cipher,
+        ssh,
+        None,
+        queue,
+        auth,
+        BasePaths::new("/etc/dokploy"),
+        trust_proxy,
+    ));
     let trpc = Arc::new(TrpcRouter::new());
 
-    AppState::new(
-        auth,
-        trpc,
-        cipher,
-        PathBuf::from("/etc/dokploy"),
-        public_url,
-        "0.0.0.0".to_owned(),
-        3000,
-        trust_proxy,
-    )
+    AppState::new(services, trpc, public_url, "0.0.0.0".to_owned(), 3000)
 }
 
 fn test_state(public_url: Option<String>) -> AppState {

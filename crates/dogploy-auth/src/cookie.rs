@@ -64,7 +64,7 @@ pub fn verify_signed_cookie(raw_cookie_value: &str, secret: &str) -> Option<Stri
 
 /// Hashes an API key with SHA-256 encoded as base64url without padding,
 /// matching `@better-auth/api-key` 1.6.23 `defaultKeyHasher`.
-pub(crate) fn hash_api_key(raw_key: &str) -> String {
+pub fn hash_api_key(raw_key: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(raw_key.as_bytes()))
 }
 

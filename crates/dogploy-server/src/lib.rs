@@ -1,5 +1,6 @@
 //! Axum HTTP server, CLI entrypoint, security headers, and embedded SPA host for `dogploy`.
 
+pub mod api;
 pub mod config;
 pub mod headers;
 pub mod routes;
@@ -15,6 +16,7 @@ use dogploy_crypto::CryptoError;
 use dogploy_db::DbError;
 use thiserror::Error;
 
+pub use api::{build_trpc_router, AppServices};
 pub use config::{
     bind_listener, generate_secret_hex, load_migrate_config, load_serve_config,
     normalize_bind_host, MigrateConfig, ServerConfig, DEFAULT_BASE_PATH, DEFAULT_HOST,
@@ -37,7 +39,7 @@ pub enum ServerError {
 }
 
 pub fn build_app(state: AppState) -> Router {
-    let auth_state = Arc::clone(&state.auth);
+    let auth_state = Arc::clone(&state.services.auth);
     Router::new()
         .route("/api/health", get(routes::health))
         .route("/api/__document-props", get(routes::document_props))

@@ -6,7 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use dogploy_auth::{AuthState, SESSION_COOKIE_NAME};
 use dogploy_crypto::{resolve_secrets, FieldCipher};
 use dogploy_db::{apply_migrations, connect_pool, load_journal_migrations, DbConfig, PgPool};
-use dogploy_server::{build_app, AppState};
+use dogploy_queue::DeploymentQueue;
+use dogploy_runtime::{BasePaths, SshPool, SshPoolConfig};
+use dogploy_server::{build_app, AppServices, AppState};
 use dogploy_trpc::TrpcRouter;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -205,7 +207,7 @@ async fn teardown_temp_db(admin_url: &str, db_name: &str, pool: PgPool) {
 }
 
 async fn run_e2e_checks(pool: PgPool) {
-    let auth = Arc::new(AuthState::new(pool, TEST_SECRET, false).expect("auth state"));
+    let auth = Arc::new(AuthState::new(pool.clone(), TEST_SECRET, false).expect("auth state"));
     let secrets = resolve_secrets(
         |k| match k {
             "BETTER_AUTH_SECRET" => Some(TEST_SECRET.to_owned()),
@@ -214,7 +216,22 @@ async fn run_e2e_checks(pool: PgPool) {
         false,
     )
     .expect("resolve test secrets");
-    let cipher = Arc::new(FieldCipher::new(&secrets, None).expect("cipher"));
+    let cipher = FieldCipher::new(&secrets, None).expect("cipher");
+    let ssh = SshPool::new(SshPoolConfig::default());
+    let queue = DeploymentQueue::new(
+        Arc::new(|_| 1),
+        Arc::new(|_| Box::pin(async { Err("unused".to_owned()) })),
+    );
+    let services = Arc::new(AppServices::new(
+        pool,
+        cipher,
+        ssh,
+        None,
+        queue,
+        auth,
+        BasePaths::new("/etc/dokploy"),
+        false,
+    ));
     let trpc = Arc::new(TrpcRouter::new());
 
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -224,14 +241,11 @@ async fn run_e2e_checks(pool: PgPool) {
     let addr = format!("127.0.0.1:{}", local_addr.port());
 
     let state = AppState::new(
-        auth,
+        services,
         trpc,
-        cipher,
-        PathBuf::from("/etc/dokploy"),
         None,
         "127.0.0.1".to_owned(),
         local_addr.port(),
-        false,
     );
     let app = build_app(state);
     let server = tokio::spawn(async move {

@@ -390,6 +390,74 @@ impl SshPool {
         })
     }
 
+    /// Executes a command over SSH while streaming `stdin` over the SSH channel
+    /// (avoiding secrets in command lines or shell arguments), then sends EOF.
+    pub async fn exec_with_stdin(
+        &self,
+        target: &SshTarget,
+        command: &str,
+        stdin: &[u8],
+    ) -> Result<CommandOutput, RuntimeError> {
+        let timeout = self.inner.cfg.command_timeout;
+        let result = tokio::time::timeout(timeout, async {
+            let (mut channel, _lease) = self.open_channel_with_retry(target).await?;
+            channel
+                .exec(true, command)
+                .await
+                .map_err(|err| RuntimeError::Ssh {
+                    message: format!("failed to execute remote command: {err}"),
+                })?;
+
+            if !stdin.is_empty() {
+                channel
+                    .data(Cursor::new(stdin))
+                    .await
+                    .map_err(|err| RuntimeError::Ssh {
+                        message: format!("failed to write remote stdin: {err}"),
+                    })?;
+            }
+            channel.eof().await.map_err(|err| RuntimeError::Ssh {
+                message: format!("failed to send EOF to remote stdin: {err}"),
+            })?;
+
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut exit_code: Option<u32> = None;
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
+                    ChannelMsg::ExtendedData { data, ext: 1 } => stderr.extend_from_slice(&data),
+                    ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
+                    ChannelMsg::Failure => {
+                        return Err(RuntimeError::Ssh {
+                            message: "SSH server rejected exec request".to_owned(),
+                        });
+                    }
+                    ChannelMsg::Close => break,
+                    _ => continue,
+                }
+            }
+
+            let exit_code = exit_code.ok_or_else(|| RuntimeError::Ssh {
+                message: "SSH channel closed without exit status".to_owned(),
+            })?;
+            Ok(CommandOutput {
+                exit_code,
+                stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            })
+        })
+        .await;
+
+        match result {
+            Ok(inner) => inner,
+            Err(_) => Err(RuntimeError::SshTimeout {
+                operation: "exec_with_stdin",
+                timeout_ms: timeout_millis(timeout),
+            }),
+        }
+    }
+
     /// Executes a command over SSH and streams stdout/stderr chunks to `on_chunk`.
     ///
     /// Returns the remote process exit code.
