@@ -489,6 +489,127 @@ impl server::Handler for RecordingDockerSsh {
             format!("{}\n", BASE64.encode("hello volume"))
         } else if cmd.contains("busybox sh -c ") || cmd.contains("busybox rm -rf ") {
             String::new()
+        } else if cmd.starts_with("docker network ls ") {
+            "aaa111\nbbb222\nccc333\nddd444\n".to_owned()
+        } else if cmd.starts_with("docker network inspect ") {
+            if cmd.contains("aaa111") && cmd.contains("bbb222") {
+                json!([
+                    {
+                        "Id": "aaa111fullid",
+                        "Name": "bridge",
+                        "Driver": "bridge",
+                        "Internal": false,
+                        "Attachable": false,
+                        "Ingress": false,
+                        "EnableIPv4": true,
+                        "EnableIPv6": false,
+                        "Options": {},
+                        "IPAM": { "Driver": "default", "Config": [{ "Subnet": "172.17.0.0/16", "Gateway": "172.17.0.1" }] }
+                    },
+                    {
+                        "Id": "bbb222fullid",
+                        "Name": "ext-net",
+                        "Driver": "bridge",
+                        "Internal": true,
+                        "Attachable": true,
+                        "Ingress": false,
+                        "EnableIPv4": true,
+                        "EnableIPv6": false,
+                        "Options": { "com.docker.network.driver.mtu": "1450" },
+                        "IPAM": { "Driver": "default", "Config": [{ "Subnet": "10.20.0.0/16", "Gateway": "10.20.0.1" }] }
+                    },
+                    {
+                        "Id": "ccc333changedid",
+                        "Name": "changed-net",
+                        "Driver": "overlay",
+                        "Internal": false,
+                        "Attachable": true,
+                        "Ingress": false,
+                        "EnableIPv4": true,
+                        "EnableIPv6": false,
+                        "Options": {},
+                        "IPAM": { "Driver": "default", "Config": [{ "Subnet": "10.30.0.0/16" }] }
+                    },
+                    {
+                        "Id": "ddd444fullid",
+                        "Name": "dokploy-network",
+                        "Driver": "overlay",
+                        "Internal": false,
+                        "Attachable": true,
+                        "Ingress": false,
+                        "EnableIPv4": true,
+                        "EnableIPv6": false,
+                        "Options": {},
+                        "IPAM": { "Driver": "default", "Config": [] }
+                    }
+                ])
+                .to_string()
+                    + "\n"
+            } else if cmd.contains("'ext-net'") {
+                json!([{
+                    "Id": "bbb222fullid",
+                    "Name": "ext-net",
+                    "Driver": "bridge",
+                    "Internal": true,
+                    "Attachable": true,
+                    "Ingress": false,
+                    "EnableIPv4": true,
+                    "EnableIPv6": false,
+                    "Options": { "com.docker.network.driver.mtu": "1450" },
+                    "IPAM": { "Driver": "default", "Config": [{ "Subnet": "10.20.0.0/16", "Gateway": "10.20.0.1" }] }
+                }])
+                .to_string()
+                    + "\n"
+            } else if cmd.contains("'changed-net'") {
+                json!([{
+                    "Id": "ccc333changedid",
+                    "Name": "changed-net",
+                    "Driver": "overlay",
+                    "Internal": true,
+                    "Attachable": true,
+                    "Ingress": false,
+                    "EnableIPv4": true,
+                    "EnableIPv6": false,
+                    "Options": { "com.docker.network.driver.mtu": "1400" },
+                    "IPAM": { "Driver": "default", "Config": [{ "Subnet": "10.30.0.0/16" }] }
+                }])
+                .to_string()
+                    + "\n"
+            } else if cmd.contains("'dokploy-network'") {
+                json!([{
+                    "Id": "ddd444fullid",
+                    "Name": "dokploy-network",
+                    "Driver": "overlay",
+                    "Internal": false,
+                    "Attachable": true,
+                    "Ingress": false,
+                    "EnableIPv4": true,
+                    "EnableIPv6": false,
+                    "Options": {},
+                    "IPAM": { "Driver": "default", "Config": [] }
+                }])
+                .to_string()
+                    + "\n"
+            } else {
+                json!([{
+                    "Id": "inspected-net-id-123",
+                    "Name": "app-net",
+                    "Driver": "bridge",
+                    "Internal": false,
+                    "Attachable": true,
+                    "Ingress": false,
+                    "EnableIPv4": true,
+                    "EnableIPv6": false,
+                    "Options": { "com.docker.network.driver.mtu": "1500" },
+                    "IPAM": { "Driver": "default", "Config": [{ "Subnet": "10.10.0.0/16", "Gateway": "10.10.0.1" }] }
+                }])
+                .to_string()
+                    + "\n"
+            }
+        } else if cmd.starts_with("docker network create ") {
+            "created-docker-net-id-999\n".to_owned()
+        } else if cmd.starts_with("docker network rm ") {
+            String::new()
         } else if cmd.starts_with("docker builder prune --all --force") {
             "Total reclaimed space: 12MB\n".to_owned()
         } else if cmd.starts_with("docker ps -a --format") && cmd.contains("label=com.docker.compose.project=") {
@@ -1430,6 +1551,291 @@ async fn docker_router_rbac_validation_lifecycle_health_and_files() {
 
     // Confirm org_b cannot access org_a server
     let _ = org_b;
+
+    server_handle.abort();
+    ssh_handle.abort();
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}
+
+#[tokio::test]
+async fn network_router_rbac_isolation_validation_and_crud() {
+    let Some(admin_url) = std::env::var("TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping network_router_rbac_isolation_validation_and_crud: TEST_DATABASE_URL not set");
+        return;
+    };
+
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let (addr, services, server_handle) = spawn_test_server(pool.clone()).await;
+
+    let mut rng = ssh_key::rand_core::UnwrapErr(ssh_key::getrandom::SysRng);
+    let client_key =
+        PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).expect("client key");
+    let pub_openssh = client_key.public_key().to_openssh().expect("openssh pubkey");
+    let priv_pem = client_key
+        .to_openssh(ssh_key::LineEnding::LF)
+        .expect("priv pem")
+        .to_string();
+    let (ssh_port, ssh_commands, ssh_handle) = spawn_recording_ssh(&pub_openssh).await;
+
+    let (_owner_a, org_a, _sess_owner_a, cookie_owner_a) =
+        seed_org_and_user(&pool, "owner", None, true, &[]).await;
+    let (_no_docker, _org_a2, _sess_no_docker, cookie_no_docker) =
+        seed_org_and_user(&pool, "member", Some(&org_a), false, &[]).await;
+    let (_wrong_srv, _org_a3, _sess_wrong_srv, cookie_wrong_srv) =
+        seed_org_and_user(&pool, "member", Some(&org_a), true, &["other-server-id"]).await;
+    let (_owner_b, _org_b, _sess_owner_b, cookie_owner_b) =
+        seed_org_and_user(&pool, "owner", None, true, &[]).await;
+
+    let (server_id, _encrypted_key) =
+        seed_ssh_server(&pool, &services, &org_a, ssh_port, &priv_pem).await;
+
+    // 1. Create a network as Owner A
+    let created = trpc_mutation(
+        addr,
+        "network.create",
+        json!({
+            "name": "app-net",
+            "driver": "bridge",
+            "attachable": true,
+            "enableIPv4": true,
+            "enableIPv6": false,
+            "mtu": 1500,
+            "ipam": {
+                "driver": "default",
+                "config": [{ "subnet": "10.10.0.0/16", "gateway": "10.10.0.1" }]
+            },
+            "serverId": server_id
+        }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(created.status, 200, "{}", created.text());
+    let created_data = created.trpc_data();
+    let network_id = created_data["networkId"].as_str().expect("networkId").to_owned();
+    assert_eq!(created_data["name"], "app-net");
+    assert_eq!(created_data["driver"], "bridge");
+    assert_eq!(created_data["dockerId"], "created-docker-net-id-999");
+    assert_eq!(created_data["organizationId"], org_a);
+    assert_eq!(created_data["serverId"], server_id);
+    assert_eq!(created_data["mtu"], 1500);
+
+    // 2. RBAC denial before Docker/SSH
+    let before = ssh_commands.lock().unwrap().len();
+    for (proc_name, input, cookie) in [
+        ("network.networksToSync", json!({ "serverId": server_id }), &cookie_no_docker),
+        ("network.networksToSync", json!({ "serverId": server_id }), &cookie_wrong_srv),
+        ("network.networksToSync", json!({ "serverId": server_id }), &cookie_owner_b),
+        ("network.inspect", json!({ "networkId": network_id }), &cookie_no_docker),
+        ("network.inspect", json!({ "networkId": network_id }), &cookie_wrong_srv),
+    ] {
+        let resp = trpc_query(addr, proc_name, input, cookie).await;
+        assert_eq!(resp.status, 403, "{proc_name}: {}", resp.text());
+        assert_eq!(resp.trpc_error_code(), "FORBIDDEN");
+    }
+    for (proc_name, input, cookie) in [
+        ("network.create", json!({ "name": "x-net", "serverId": server_id }), &cookie_no_docker),
+        ("network.create", json!({ "name": "x-net", "serverId": server_id }), &cookie_wrong_srv),
+        ("network.create", json!({ "name": "x-net", "serverId": server_id }), &cookie_owner_b),
+        ("network.import", json!({ "serverId": server_id, "names": ["ext-net"] }), &cookie_no_docker),
+        ("network.import", json!({ "serverId": server_id, "names": ["ext-net"] }), &cookie_wrong_srv),
+        ("network.recreate", json!({ "networkId": network_id }), &cookie_no_docker),
+        ("network.recreate", json!({ "networkId": network_id }), &cookie_wrong_srv),
+        ("network.resync", json!({ "networkId": network_id }), &cookie_no_docker),
+        ("network.resync", json!({ "networkId": network_id }), &cookie_wrong_srv),
+        ("network.remove", json!({ "networkId": network_id }), &cookie_no_docker),
+        ("network.remove", json!({ "networkId": network_id }), &cookie_wrong_srv),
+    ] {
+        let resp = trpc_mutation(addr, proc_name, input, cookie).await;
+        assert_eq!(resp.status, 403, "{proc_name}: {}", resp.text());
+        assert_eq!(resp.trpc_error_code(), "FORBIDDEN");
+    }
+    assert_eq!(ssh_commands.lock().unwrap().len(), before, "SSH must not run on RBAC denial");
+
+    // 3. Cross-org isolation: Org B cannot read, inspect, recreate, resync, or remove Org A's network
+    let org_b_all = trpc_query(addr, "network.all", json!({ "serverId": server_id }), &cookie_owner_b).await;
+    assert_eq!(org_b_all.status, 200, "{}", org_b_all.text());
+    assert_eq!(org_b_all.trpc_data().as_array().unwrap().len(), 0);
+
+    let org_b_one = trpc_query(addr, "network.one", json!({ "networkId": network_id }), &cookie_owner_b).await;
+    assert_eq!(org_b_one.status, 404, "{}", org_b_one.text());
+    assert_eq!(org_b_one.trpc_error_code(), "NOT_FOUND");
+
+    let org_b_inspect = trpc_query(addr, "network.inspect", json!({ "networkId": network_id }), &cookie_owner_b).await;
+    assert_eq!(org_b_inspect.status, 404, "{}", org_b_inspect.text());
+
+    let org_b_recreate = trpc_mutation(addr, "network.recreate", json!({ "networkId": network_id }), &cookie_owner_b).await;
+    assert_eq!(org_b_recreate.status, 404, "{}", org_b_recreate.text());
+
+    let org_b_resync = trpc_mutation(addr, "network.resync", json!({ "networkId": network_id }), &cookie_owner_b).await;
+    assert_eq!(org_b_resync.status, 404, "{}", org_b_resync.text());
+
+    let org_b_remove = trpc_mutation(addr, "network.remove", json!({ "networkId": network_id }), &cookie_owner_b).await;
+    assert_eq!(org_b_remove.status, 403, "{}", org_b_remove.text());
+    assert_eq!(org_b_remove.trpc_error_code(), "FORBIDDEN");
+
+    assert_eq!(ssh_commands.lock().unwrap().len(), before, "SSH must not run on cross-org access");
+
+    // 4. Input validation (no SSH executed)
+    for bad_name in ["", "-bad", "net;id", "net$(id)", "net\0x", "net..x"] {
+        let resp = trpc_mutation(
+            addr,
+            "network.create",
+            json!({ "name": bad_name, "serverId": server_id }),
+            &cookie_owner_a,
+        )
+        .await;
+        assert_eq!(resp.status, 400, "bad_name={bad_name:?}: {}", resp.text());
+        assert_eq!(resp.trpc_error_code(), "BAD_REQUEST");
+    }
+    let bad_ip_ver = trpc_mutation(
+        addr,
+        "network.create",
+        json!({ "name": "no-ip", "enableIPv4": false, "enableIPv6": false, "serverId": server_id }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(bad_ip_ver.status, 400, "{}", bad_ip_ver.text());
+
+    let bad_ipam = trpc_mutation(
+        addr,
+        "network.create",
+        json!({
+            "name": "bad-ipam",
+            "ipam": { "config": [{ "gateway": "10.0.0.1" }] },
+            "serverId": server_id
+        }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(bad_ipam.status, 400, "{}", bad_ipam.text());
+
+    let bad_subnet = trpc_mutation(
+        addr,
+        "network.create",
+        json!({
+            "name": "bad-subnet",
+            "ipam": { "config": [{ "subnet": "10.0.0.0/16;id" }] },
+            "serverId": server_id
+        }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(bad_subnet.status, 400, "{}", bad_subnet.text());
+
+    let bad_mtu = trpc_mutation(
+        addr,
+        "network.create",
+        json!({ "name": "bad-mtu", "mtu": 10, "serverId": server_id }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(bad_mtu.status, 400, "{}", bad_mtu.text());
+
+    let bad_import = trpc_mutation(
+        addr,
+        "network.import",
+        json!({ "serverId": server_id, "names": ["--help"] }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(bad_import.status, 400, "{}", bad_import.text());
+
+    assert_eq!(ssh_commands.lock().unwrap().len(), before, "SSH must not run on invalid input");
+
+    // 5. all, one, inspect
+    let all_resp = trpc_query(addr, "network.all", json!({ "serverId": server_id }), &cookie_owner_a).await;
+    assert_eq!(all_resp.status, 200, "{}", all_resp.text());
+    assert_eq!(all_resp.trpc_data().as_array().unwrap().len(), 1);
+
+    let one_resp = trpc_query(addr, "network.one", json!({ "networkId": network_id }), &cookie_owner_a).await;
+    assert_eq!(one_resp.status, 200, "{}", one_resp.text());
+    assert_eq!(one_resp.trpc_data()["name"], "app-net");
+
+    let inspect_resp = trpc_query(addr, "network.inspect", json!({ "networkId": network_id }), &cookie_owner_a).await;
+    assert_eq!(inspect_resp.status, 200, "{}", inspect_resp.text());
+    assert_eq!(inspect_resp.trpc_data()["Id"], "inspected-net-id-123");
+
+    // 6. Seed a "changed" network row whose dockerId differs from Docker, then check networksToSync
+    let changed_id = rand_id();
+    sqlx::query(
+        r#"
+        INSERT INTO "network" ("networkId", "name", "dockerId", "driver", "internal", "attachable", "enableIPv4", "enableIPv6", "createdAt", "organizationId", "serverId")
+        VALUES ($1, 'changed-net', 'old-docker-id', 'overlay'::"networkDriver", false, true, true, false, $2, $3, $4)
+        "#,
+    )
+    .bind(&changed_id)
+    .bind(Utc::now().to_rfc3339())
+    .bind(&org_a)
+    .bind(&server_id)
+    .execute(&pool)
+    .await
+    .expect("insert changed-net");
+
+    let sync_resp = trpc_query(addr, "network.networksToSync", json!({ "serverId": server_id }), &cookie_owner_a).await;
+    assert_eq!(sync_resp.status, 200, "{}", sync_resp.text());
+    let sync = sync_resp.trpc_data();
+    assert_eq!(sync["importable"].as_array().unwrap().len(), 1);
+    assert_eq!(sync["importable"][0]["name"], "ext-net");
+    assert_eq!(sync["missing"].as_array().unwrap().len(), 1);
+    assert_eq!(sync["missing"][0]["name"], "app-net");
+    assert_eq!(sync["changed"].as_array().unwrap().len(), 1);
+    assert_eq!(sync["changed"][0]["name"], "changed-net");
+
+    // 7. import (valid + reserved + duplicate)
+    let import_resp = trpc_mutation(
+        addr,
+        "network.import",
+        json!({ "serverId": server_id, "names": ["ext-net", "dokploy-network", "changed-net"] }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(import_resp.status, 200, "{}", import_resp.text());
+    let imp = import_resp.trpc_data();
+    assert_eq!(imp["imported"], json!(["ext-net"]));
+    assert_eq!(imp["errors"].as_array().unwrap().len(), 2);
+
+    // 8. resync updates changed-net from Docker inspect
+    let resync_resp = trpc_mutation(
+        addr,
+        "network.resync",
+        json!({ "networkId": changed_id }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(resync_resp.status, 200, "{}", resync_resp.text());
+    let resynced = resync_resp.trpc_data();
+    assert_eq!(resynced["dockerId"], "ccc333changedid");
+    assert_eq!(resynced["internal"], true);
+    assert_eq!(resynced["mtu"], 1400);
+
+    // 9. recreate re-runs docker network create and updates dockerId
+    let recreate_resp = trpc_mutation(
+        addr,
+        "network.recreate",
+        json!({ "networkId": network_id }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(recreate_resp.status, 200, "{}", recreate_resp.text());
+    assert_eq!(recreate_resp.trpc_data()["dockerId"], "created-docker-net-id-999");
+
+    // 10. remove deletes from Docker and Postgres
+    let remove_resp = trpc_mutation(
+        addr,
+        "network.remove",
+        json!({ "networkId": network_id }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(remove_resp.status, 200, "{}", remove_resp.text());
+    assert_eq!(remove_resp.trpc_data()["networkId"], network_id);
+
+    let after_rm = trpc_query(addr, "network.one", json!({ "networkId": network_id }), &cookie_owner_a).await;
+    assert_eq!(after_rm.status, 404, "{}", after_rm.text());
+
+    let recorded = ssh_commands.lock().unwrap().clone();
+    assert!(recorded.iter().any(|c| c.starts_with("docker network create ") && c.contains("'app-net'")));
+    assert!(recorded.iter().any(|c| c.starts_with("docker network rm ") && c.contains("'app-net'")));
 
     server_handle.abort();
     ssh_handle.abort();
