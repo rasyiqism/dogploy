@@ -1714,8 +1714,8 @@ async fn run_all_tests(pool: PgPool, base_dir: PathBuf) {
     test_deployment_and_rollback(
         &addr,
         &pool,
-        &services,
         &base_dir,
+        &ssh_commands,
         &owner_a.cookie,
         &owner_b.cookie,
         &member_a.cookie,
@@ -1728,8 +1728,8 @@ async fn run_all_tests(pool: PgPool, base_dir: PathBuf) {
 async fn test_deployment_and_rollback(
     addr: &str,
     pool: &PgPool,
-    services: &Arc<AppServices>,
     base_dir: &std::path::Path,
+    ssh_commands: &Arc<Mutex<Vec<String>>>,
     owner_a_cookie: &str,
     owner_b_cookie: &str,
     member_a_cookie: &str,
@@ -2056,12 +2056,80 @@ async fn test_deployment_and_rollback(
         );
     }
 
-    // 7. deployment.queueList: live DeploymentQueue snapshot scoped to org
-    // Use a separate queue wait so jobs stay active while querying queueList
-    let notify = Arc::new(tokio::sync::Notify::new());
-    let notify_cb = Arc::clone(&notify);
-    let _job_a = services
-        .queue
+    // 6b. Remote deployment.readLogs anchors relative logPath under /etc/dokploy/logs/ and quotes via shell_quote
+    sqlx::query(
+        r#"INSERT INTO "deployment" ("deploymentId", "title", "status", "logPath", "createdAt", "applicationId") VALUES ('dep-remote-rel', 'Remote Rel Log', 'done', 'demo-remote-app/build.log', $1, 'app-remote')"#,
+    )
+    .bind(&now_s)
+    .execute(pool)
+    .await
+    .expect("insert dep-remote-rel");
+
+    ssh_commands.lock().unwrap().clear();
+    let res = trpc_query(
+        addr,
+        "deployment.readLogs",
+        Some(json!({ "deploymentId": "dep-remote-rel", "tail": 25 })),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200, "remote readLogs failed: {}", res.text());
+    let remote_cmds = ssh_commands.lock().unwrap().clone();
+    assert!(
+        remote_cmds
+            .iter()
+            .any(|c| c.contains("tail -n 25 '/etc/dokploy/logs/demo-remote-app/build.log'")),
+        "expected anchored shell_quoted remote tail command, got {remote_cmds:?}"
+    );
+
+    // 7. deployment.queueList: live DeploymentQueue snapshot scoped to org (with watch gate so jobs stay active/waiting)
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let gated_queue = DeploymentQueue::new(
+        Arc::new(|_| 1),
+        Arc::new(move |_| {
+            let mut rx = release_rx.clone();
+            Box::pin(async move {
+                let _ = rx.wait_for(|v| *v).await;
+                Ok(())
+            })
+        }),
+    );
+    let secrets = resolve_secrets(
+        |k| match k {
+            "BETTER_AUTH_SECRET" => Some(TEST_SECRET.to_owned()),
+            _ => None,
+        },
+        false,
+    )
+    .expect("secrets");
+    let cipher = FieldCipher::new(&secrets, None).expect("cipher");
+    let auth = Arc::new(AuthState::new(pool.clone(), TEST_SECRET, false).expect("auth"));
+    let gated_services = Arc::new(AppServices::new(
+        pool.clone(),
+        cipher,
+        SshPool::new(SshPoolConfig::default()),
+        None,
+        gated_queue.clone(),
+        auth,
+        BasePaths::new(base_dir.to_path_buf()),
+        false,
+    ));
+    let gated_trpc = Arc::new(build_trpc_router(Arc::clone(&gated_services)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gated");
+    let gated_port = listener.local_addr().expect("gated addr").port();
+    let gated_addr = format!("127.0.0.1:{gated_port}");
+    let gated_state = AppState::new(
+        gated_services,
+        gated_trpc,
+        None,
+        "127.0.0.1".to_owned(),
+        gated_port,
+    );
+    let gated_handle = tokio::spawn(async move {
+        axum::serve(listener, build_app(gated_state)).await.expect("serve gated");
+    });
+
+    gated_queue
         .add(
             "deploy-a".to_owned(),
             dogploy_queue::DeploymentJob {
@@ -2072,9 +2140,9 @@ async fn test_deployment_and_rollback(
                 payload: json!({ "applicationId": "app-a" }),
             },
         )
-        .await;
-    let _job_b = services
-        .queue
+        .await
+        .expect("enqueue app-a");
+    gated_queue
         .add(
             "deploy-b".to_owned(),
             dogploy_queue::DeploymentJob {
@@ -2085,18 +2153,30 @@ async fn test_deployment_and_rollback(
                 payload: json!({ "applicationId": "app-b" }),
             },
         )
-        .await;
-    // Also exercise queueList directly with empty/active queue
-    let res = trpc_query(addr, "deployment.queueList", None, owner_a_cookie).await;
+        .await
+        .expect("enqueue app-b");
+
+    let res = trpc_query(&gated_addr, "deployment.queueList", None, owner_a_cookie).await;
     assert_eq!(res.status, 200, "queueList failed: {}", res.text());
     let q_arr = res.trpc_data().as_array().cloned().expect("queueList array");
+    assert!(
+        q_arr.iter().any(|j| {
+            j.pointer("/data/applicationId").and_then(Value::as_str) == Some("app-a")
+                && j.pointer("/servicePath/href")
+                    .and_then(Value::as_str)
+                    .is_some_and(|h| h.contains("/services/application/app-a"))
+        }),
+        "queueList must include org-a's live job with servicePath: {q_arr:?}"
+    );
     assert!(
         !q_arr.iter().any(|j| {
             j.pointer("/data/applicationId").and_then(Value::as_str) == Some("app-b")
         }),
         "queueList must never leak org-b jobs to org-a: {q_arr:?}"
     );
-    notify_cb.notify_waiters();
+    let _ = release_tx.send(true);
+    gated_queue.close().await;
+    gated_handle.abort();
 
     // 8. deployment.killProcess: invalid PID rejected, cross-org rejected
     let res = trpc_mutation(
@@ -2239,9 +2319,15 @@ impl server::Handler for RecordingTraefikSsh {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let cmd = String::from_utf8_lossy(data).into_owned();
+        let expects_stdin = cmd.contains("cat >") || cmd.contains("cat>");
         self.commands.lock().unwrap().push(cmd);
         self.last_stdin.lock().unwrap().clear();
         session.channel_success(channel)?;
+        if !expects_stdin {
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+        }
         Ok(())
     }
 

@@ -281,17 +281,15 @@ async fn check_service_id_deployment_access(
     service_id: &str,
     action: &str,
 ) -> Result<(), TrpcError> {
-    if check_application_deployment_access(services, org_id, perms, service_id, action)
-        .await
-        .is_ok()
-    {
-        return Ok(());
+    match check_application_deployment_access(services, org_id, perms, service_id, action).await {
+        Ok(_) => return Ok(()),
+        Err(e) if e.code == TrpcErrorCode::NotFound => {}
+        Err(e) => return Err(e),
     }
-    if check_compose_deployment_access(services, org_id, perms, service_id, action)
-        .await
-        .is_ok()
-    {
-        return Ok(());
+    match check_compose_deployment_access(services, org_id, perms, service_id, action).await {
+        Ok(_) => return Ok(()),
+        Err(e) if e.code == TrpcErrorCode::NotFound => {}
+        Err(e) => return Err(e),
     }
     for (table, pk_col) in [
         ("postgres", "postgresId"),
@@ -1147,14 +1145,21 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
 
                 if let Some(srv_id) = server_id {
                     validate_log_path_syntax(&owner.log_path)?;
-                    if Path::new(&owner.log_path).is_absolute()
-                        && !Path::new(&owner.log_path).starts_with("/etc/dokploy/logs")
-                        && !Path::new(&owner.log_path).starts_with(s.paths.logs_path())
-                    {
-                        return Err(TrpcError::bad_request("Log path escapes logs directory"));
-                    }
+                    let remote_base = Path::new("/etc/dokploy/logs");
+                    let remote_path = if Path::new(&owner.log_path).is_absolute() {
+                        let p = Path::new(&owner.log_path);
+                        if !p.starts_with(remote_base) {
+                            return Err(TrpcError::bad_request("Log path escapes logs directory"));
+                        }
+                        p.to_path_buf()
+                    } else {
+                        remote_base.join(&owner.log_path)
+                    };
+                    let remote_path_str = remote_path
+                        .to_str()
+                        .ok_or_else(|| TrpcError::bad_request("Invalid log path"))?;
                     let target = load_ssh_target(&s, &org_id, &srv_id).await?;
-                    let quoted_path = shell_quote(&owner.log_path)
+                    let quoted_path = shell_quote(remote_path_str)
                         .map_err(|_| TrpcError::bad_request("Invalid log path"))?;
                     let cmd = format!("tail -n {tail} {quoted_path} 2>/dev/null || true");
                     let out = s
