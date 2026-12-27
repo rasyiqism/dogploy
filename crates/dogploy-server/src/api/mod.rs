@@ -2,6 +2,7 @@
 
 pub mod application;
 pub mod certificates;
+pub mod compose;
 pub mod connect;
 pub mod context;
 pub mod deployment;
@@ -61,6 +62,7 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     patch::register(&mut router, Arc::clone(&services));
     settings::register(&mut router, Arc::clone(&services));
     overview::register(&mut router, Arc::clone(&services));
+    compose::register(&mut router, Arc::clone(&services));
     application::register(&mut router, services);
     router
 }

@@ -1747,3 +1747,632 @@ async fn run_application_router_tests(pool: PgPool, base_dir: PathBuf) {
     release.notify_waiters();
     queue.close().await;
 }
+
+#[tokio::test]
+async fn test_compose_router_against_postgres16() {
+    use base64::Engine as _;
+    use dogploy_auth::AuthState;
+    use dogploy_server::api::{build_trpc_router, AppServices};
+    use dogploy_trpc::TrpcContext;
+    use tokio::sync::Notify;
+
+    let Some(admin_url) = std::env::var("TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping test_compose_router_against_postgres16: TEST_DATABASE_URL not set");
+        return;
+    };
+
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    run_compose_router_test(pool.clone()).await;
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+
+    async fn run_compose_router_test(pool: PgPool) {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let secrets = resolve_secrets(
+            |key| match key {
+                "BETTER_AUTH_SECRET" => Some(TEST_SECRET.to_owned()),
+                _ => None,
+            },
+            false,
+        )
+        .expect("secrets");
+        let cipher = FieldCipher::new(&secrets, None).expect("cipher");
+        let test_cipher = FieldCipher::new(&secrets, None).expect("test_cipher");
+        let paths = BasePaths::new(std::env::temp_dir().join(format!(
+            "dogploy-cmp-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        )));
+
+        // Gate so we can assert deploy/redeploy return non-blocking while job is in-flight
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let started_p = Arc::clone(&started);
+        let release_p = Arc::clone(&release);
+        let queue = DeploymentQueue::new(
+            Arc::new(|_| 1),
+            Arc::new(move |_job| {
+                let s = Arc::clone(&started_p);
+                let r = Arc::clone(&release_p);
+                Box::pin(async move {
+                    s.notify_one();
+                    r.notified().await;
+                    Ok(())
+                })
+            }),
+        );
+
+        let ssh = SshPool::new(SshPoolConfig::default());
+        let auth = Arc::new(AuthState::new(pool.clone(), TEST_SECRET, false).expect("auth"));
+        let services = Arc::new(AppServices::new(
+            pool.clone(),
+            cipher,
+            ssh,
+            None,
+            queue.clone(),
+            auth,
+            paths,
+            false,
+        ));
+        struct TestRouter(dogploy_trpc::TrpcRouter);
+        impl TestRouter {
+            async fn call_query(
+                &self,
+                path: &str,
+                input: serde_json::Value,
+                ctx: TrpcContext,
+            ) -> Result<serde_json::Value, (String, String)> {
+                let encoded = serde_json::to_string(&json!({ "json": input })).unwrap();
+                let query = format!("input={}", url_encode(&encoded));
+                let (_st, _hdr, body) = self
+                    .0
+                    .handle_http(axum::http::Method::GET, path, &query, &[], ctx)
+                    .await;
+                parse_trpc_body(&body)
+            }
+            async fn call_mutation(
+                &self,
+                path: &str,
+                input: serde_json::Value,
+                ctx: TrpcContext,
+            ) -> Result<serde_json::Value, (String, String)> {
+                let encoded = serde_json::to_vec(&json!({ "json": input })).unwrap();
+                let (_st, _hdr, body) = self
+                    .0
+                    .handle_http(axum::http::Method::POST, path, "", &encoded, ctx)
+                    .await;
+                parse_trpc_body(&body)
+            }
+        }
+        fn url_encode(s: &str) -> String {
+            let mut out = String::with_capacity(s.len() * 3);
+            for b in s.bytes() {
+                match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        out.push(b as char);
+                    }
+                    _ => out.push_str(&format!("%{b:02X}")),
+                }
+            }
+            out
+        }
+        fn parse_trpc_body(body: &[u8]) -> Result<serde_json::Value, (String, String)> {
+            let v: serde_json::Value = serde_json::from_slice(body).expect("valid json response");
+            if let Some(err) = v.get("error") {
+                let code = err
+                    .pointer("/json/data/code")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("UNKNOWN")
+                    .to_owned();
+                let msg = err
+                    .pointer("/json/message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                Err((code, msg))
+            } else {
+                Ok(v.pointer("/result/data/json")
+                    .or_else(|| v.pointer("/result/data"))
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null))
+            }
+        }
+        fn make_ctx(user_id: &str, org_id: &str, role: &str) -> TrpcContext {
+            TrpcContext {
+                session: Some(json!({
+                    "sessionId": format!("sess-{user_id}"),
+                    "userId": user_id,
+                    "email": format!("{user_id}@cmp.test"),
+                    "name": user_id,
+                    "role": role,
+                    "activeOrganizationId": org_id,
+                    "twoFactorEnabled": false,
+                    "expiresAt": (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                })),
+                request_headers: axum::http::HeaderMap::new(),
+                client_ip: Some("127.0.0.1".to_owned()),
+            }
+        }
+        let router = TestRouter(build_trpc_router(services));
+
+        // Seed org A, org B, users, sessions, projects, environments, ssh keys
+        let (org_a, org_b) = ("org-cmp-a", "org-cmp-b");
+        let (user_a, user_b, user_m) = ("u-cmp-a", "u-cmp-b", "u-cmp-m");
+        let (proj_a, proj_b) = ("proj-cmp-a", "proj-cmp-b");
+        let (env_a1, env_a2, env_b) = ("env-cmp-a1", "env-cmp-a2", "env-cmp-b");
+        let ssh_key_b = "ssh-cmp-b";
+
+        for (uid, email) in [
+            (user_a, "a@cmp.test"),
+            (user_b, "b@cmp.test"),
+            (user_m, "m@cmp.test"),
+        ] {
+            sqlx::query(
+                r#"INSERT INTO "user" (
+                    "id", "firstName", "lastName", "createdAt", "created_at",
+                    "email", "email_verified", "updated_at", "role", "two_factor_enabled"
+                ) VALUES ($1, $1, '', $2, $3, $4, true, $3, 'user', false)"#,
+            )
+            .bind(uid)
+            .bind(&now_str)
+            .bind(now.naive_utc())
+            .bind(email)
+            .execute(&pool)
+            .await
+            .expect("insert user");
+        }
+        for (oid, name, owner_id) in [(org_a, "Org A", user_a), (org_b, "Org B", user_b)] {
+            sqlx::query(
+                r#"INSERT INTO "organization" ("id", "name", "slug", "owner_id", "created_at") VALUES ($1, $2, $1, $3, $4)"#,
+            )
+            .bind(oid)
+            .bind(name)
+            .bind(owner_id)
+            .bind(now.naive_utc())
+            .execute(&pool)
+            .await
+            .expect("insert org");
+        }
+        for (mid, oid, uid, role) in [
+            ("m-cmp-a", org_a, user_a, "owner"),
+            ("m-cmp-b", org_b, user_b, "owner"),
+            ("m-cmp-m", org_a, user_m, "member"),
+        ] {
+            sqlx::query(
+                r#"INSERT INTO "member" (
+                    "id", "organization_id", "user_id", "role", "created_at", "is_default",
+                    "canCreateProjects", "canAccessToSSHKeys", "canCreateServices",
+                    "canDeleteProjects", "canDeleteServices", "canAccessToDocker",
+                    "canAccessToAPI", "canAccessToGitProviders", "canAccessToTraefikFiles",
+                    "canDeleteEnvironments", "canCreateEnvironments",
+                    "accesedProjects", "accessedEnvironments", "accesedServices"
+                ) VALUES (
+                    $1, $2, $3, $4, $5, true,
+                    true, true, true,
+                    true, true, true,
+                    true, true, true,
+                    true, true,
+                    ARRAY[$6]::text[], ARRAY[$7]::text[], ARRAY[]::text[]
+                )"#,
+            )
+            .bind(mid)
+            .bind(oid)
+            .bind(uid)
+            .bind(role)
+            .bind(now.naive_utc())
+            .bind(proj_a)
+            .bind(env_a1)
+            .execute(&pool)
+            .await
+            .expect("insert member");
+        }
+        for (pid, name, oid) in [(proj_a, "Proj A", org_a), (proj_b, "Proj B", org_b)] {
+            sqlx::query(
+                r#"INSERT INTO "project" ("projectId", "name", "createdAt", "organizationId") VALUES ($1, $2, $3, $4)"#,
+            )
+            .bind(pid)
+            .bind(name)
+            .bind(&now_str)
+            .bind(oid)
+            .execute(&pool)
+            .await
+            .expect("insert project");
+        }
+        for (eid, name, pid) in [
+            (env_a1, "prod", proj_a),
+            (env_a2, "staging", proj_a),
+            (env_b, "prod", proj_b),
+        ] {
+            sqlx::query(
+                r#"INSERT INTO "environment" ("environmentId", "name", "projectId", "createdAt") VALUES ($1, $2, $3, $4)"#,
+            )
+            .bind(eid)
+            .bind(name)
+            .bind(pid)
+            .bind(&now_str)
+            .execute(&pool)
+            .await
+            .expect("insert env");
+        }
+        sqlx::query(
+            r#"INSERT INTO "ssh-key" ("sshKeyId", "privateKey", "publicKey", "name", "createdAt", "organizationId")
+               VALUES ($1, $2, 'ssh-ed25519 AAAA', 'key-b', $3, $4)"#,
+        )
+        .bind(ssh_key_b)
+        .bind(test_cipher.encrypt("FAKE-KEY").expect("encrypt"))
+        .bind(&now_str)
+        .bind(org_b)
+        .execute(&pool)
+        .await
+        .expect("insert ssh key");
+
+        let owner_a = make_ctx(user_a, org_a, "owner");
+        let owner_b = make_ctx(user_b, org_b, "owner");
+        let member_a = make_ctx(user_m, org_a, "member");
+
+        // 1. Create compose in org A with env + raw compose file
+        let created = router
+            .call_mutation(
+                "compose.create",
+                json!({
+                    "name": "My_100% Stack",
+                    "description": "demo compose stack",
+                    "environmentId": env_a1,
+                    "sourceType": "raw",
+                    "composeType": "docker-compose",
+                    "composeFile": "services:\n  web:\n    image: nginx:alpine\n  worker:\n    image: busybox\n",
+                    "env": format!("SECRET_KEY={SECRET_COMPOSE_ENV}\nFOO=bar")
+                }),
+                owner_a.clone(),
+            )
+            .await
+            .expect("compose.create");
+        let cmp_id = created["composeId"].as_str().expect("composeId").to_owned();
+        assert_eq!(created["env"], format!("SECRET_KEY={SECRET_COMPOSE_ENV}\nFOO=bar"));
+
+        // Verify env is encrypted at rest with enc:v1:
+        let raw_env: String = sqlx::query_scalar(r#"SELECT "env" FROM "compose" WHERE "composeId" = $1"#)
+            .bind(&cmp_id)
+            .fetch_one(&pool)
+            .await
+            .expect("query raw env");
+        assert!(raw_env.starts_with("enc:v1:"), "expected enc:v1: prefix, got {raw_env}");
+        assert!(!raw_env.contains(SECRET_COMPOSE_ENV));
+
+        // 2. FK org check: cannot assign org B ssh key on create/update
+        let bad_fk = router
+            .call_mutation(
+                "compose.update",
+                json!({ "composeId": cmp_id, "customGitSSHKeyId": ssh_key_b }),
+                owner_a.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_fk.0, "FORBIDDEN");
+
+        // 3. Cross-org & member RBAC isolation
+        let cross_one = router
+            .call_query("compose.one", json!({ "composeId": cmp_id }), owner_b.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(cross_one.0, "FORBIDDEN");
+
+        let member_one_denied = router
+            .call_query("compose.one", json!({ "composeId": cmp_id }), member_a.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(member_one_denied.0, "FORBIDDEN");
+
+        // 4. loadServices parses YAML services
+        let svcs = router
+            .call_query(
+                "compose.loadServices",
+                json!({ "composeId": cmp_id, "type": "cache" }),
+                owner_a.clone(),
+            )
+            .await
+            .expect("loadServices");
+        let arr = svcs.as_array().expect("services array");
+        assert!(arr.iter().any(|v| v == "web"));
+        assert!(arr.iter().any(|v| v == "worker"));
+
+        // 5. search escapes SQL LIKE wildcards (% and _)
+        let found = router
+            .call_query(
+                "compose.search",
+                json!({ "q": "100%", "limit": 10, "offset": 0 }),
+                owner_a.clone(),
+            )
+            .await
+            .expect("search literal %");
+        assert_eq!(found["total"], 1);
+        let not_found = router
+            .call_query(
+                "compose.search",
+                json!({ "q": "MyX100", "limit": 10, "offset": 0 }),
+                owner_a.clone(),
+            )
+            .await
+            .expect("search escaped _");
+        assert_eq!(not_found["total"], 0);
+
+        // 6. Non-blocking deploy & redeploy enqueue onto DeploymentQueue
+        let dep_res = tokio::time::timeout(
+            Duration::from_secs(3),
+            router.call_mutation(
+                "compose.deploy",
+                json!({ "composeId": cmp_id, "title": "First deploy" }),
+                owner_a.clone(),
+            ),
+        )
+        .await
+        .expect("deploy must not block")
+        .expect("compose.deploy");
+        assert_eq!(dep_res["success"], true);
+        started.notified().await;
+
+        let redep_res = tokio::time::timeout(
+            Duration::from_secs(3),
+            router.call_mutation(
+                "compose.redeploy",
+                json!({ "composeId": cmp_id, "title": "Rebuild" }),
+                owner_a.clone(),
+            ),
+        )
+        .await
+        .expect("redeploy must not block")
+        .expect("compose.redeploy");
+        assert_eq!(redep_res["success"], true);
+
+        let dep_count: i64 =
+            sqlx::query_scalar(r#"SELECT COUNT(*) FROM "deployment" WHERE "composeId" = $1"#)
+                .bind(&cmp_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count deployments");
+        assert_eq!(dep_count, 2);
+
+        // 7. saveEnvironment encrypts env
+        let saved_env = router
+            .call_mutation(
+                "compose.saveEnvironment",
+                json!({ "composeId": cmp_id, "env": "API_KEY=NEW_SECRET_777", "createEnvFile": true }),
+                owner_a.clone(),
+            )
+            .await
+            .expect("saveEnvironment");
+        assert_eq!(saved_env, true);
+        let raw_env2: String = sqlx::query_scalar(r#"SELECT "env" FROM "compose" WHERE "composeId" = $1"#)
+            .bind(&cmp_id)
+            .fetch_one(&pool)
+            .await
+            .expect("raw env 2");
+        assert!(raw_env2.starts_with("enc:v1:"));
+        assert!(!raw_env2.contains("NEW_SECRET_777"));
+
+        // 8. randomizeCompose, isolatedDeployment, getDefaultCommand, getConvertedCompose, refreshToken
+        let randomized = router
+            .call_mutation(
+                "compose.randomizeCompose",
+                json!({ "composeId": cmp_id, "suffix": "abc123" }),
+                owner_a.clone(),
+            )
+            .await
+            .expect("randomizeCompose");
+        assert!(randomized.is_string());
+
+        let isolated = router
+            .call_mutation(
+                "compose.isolatedDeployment",
+                json!({ "composeId": cmp_id, "suffix": "iso99" }),
+                owner_a.clone(),
+            )
+            .await
+            .expect("isolatedDeployment");
+        assert!(isolated.is_string());
+
+        let def_cmd = router
+            .call_query(
+                "compose.getDefaultCommand",
+                json!({ "composeId": cmp_id }),
+                owner_a.clone(),
+            )
+            .await
+            .expect("getDefaultCommand");
+        assert!(def_cmd.as_str().unwrap_or("").starts_with("docker "));
+
+        let conv = router
+            .call_query(
+                "compose.getConvertedCompose",
+                json!({ "composeId": cmp_id }),
+                owner_a.clone(),
+            )
+            .await
+            .expect("getConvertedCompose");
+        assert!(conv.as_str().unwrap_or("").contains("services:"));
+
+        let refreshed = router
+            .call_mutation(
+                "compose.refreshToken",
+                json!({ "composeId": cmp_id }),
+                owner_a.clone(),
+            )
+            .await
+            .expect("refreshToken");
+        assert_eq!(refreshed, true);
+
+        // 9. processTemplate, previewTemplate, import, templates, getTags
+        let tpl_payload = base64::engine::general_purpose::STANDARD.encode(
+            serde_json::to_vec(&json!({
+                "compose": "services:\n  app:\n    image: alpine\n",
+                "config": "[variables]\nFOO = \"bar\"\n"
+            }))
+            .expect("encode"),
+        );
+        let processed = router
+            .call_mutation(
+                "compose.processTemplate",
+                json!({ "composeId": cmp_id, "base64": tpl_payload }),
+                owner_a.clone(),
+            )
+            .await
+            .expect("processTemplate");
+        assert!(processed["compose"].as_str().unwrap_or("").contains("alpine"));
+
+        let preview = router
+            .call_mutation(
+                "compose.previewTemplate",
+                json!({ "appName": "preview-app", "base64": tpl_payload }),
+                owner_a.clone(),
+            )
+            .await
+            .expect("previewTemplate");
+        assert!(preview["compose"].as_str().unwrap_or("").contains("alpine"));
+
+        let imported = router
+            .call_mutation(
+                "compose.import",
+                json!({ "composeId": cmp_id, "base64": tpl_payload }),
+                owner_a.clone(),
+            )
+            .await
+            .expect("import");
+        assert_eq!(imported["success"], true);
+
+        let templates = router
+            .call_query("compose.templates", json!({}), owner_a.clone())
+            .await
+            .expect("templates");
+        assert!(templates.is_array());
+
+        let tags = router
+            .call_query("compose.getTags", json!({}), owner_a.clone())
+            .await
+            .expect("getTags");
+        assert!(tags.is_array());
+
+        // 10. readLogs input validation (safe strip_suffix on multi-byte UTF-8)
+        let bad_since = router
+            .call_query(
+                "compose.readLogs",
+                json!({ "composeId": cmp_id, "containerId": "abc123", "since": "é" }),
+                owner_a.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_since.0, "BAD_REQUEST");
+
+        let bad_container = router
+            .call_query(
+                "compose.readLogs",
+                json!({ "composeId": cmp_id, "containerId": "abc;rm -rf /", "since": "all" }),
+                owner_a.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_container.0, "BAD_REQUEST");
+
+        // 11. move, disconnectGitProvider, cancelDeployment, cleanQueues, clearDeployments
+        let moved = router
+            .call_mutation(
+                "compose.move",
+                json!({ "composeId": cmp_id, "targetEnvironmentId": env_a2 }),
+                owner_a.clone(),
+            )
+            .await
+            .expect("move");
+        assert_eq!(moved["environmentId"], env_a2);
+
+        let disc = router
+            .call_mutation(
+                "compose.disconnectGitProvider",
+                json!({ "composeId": cmp_id }),
+                owner_a.clone(),
+            )
+            .await
+            .expect("disconnectGitProvider");
+        assert_eq!(disc, true);
+
+        let cancelled = router
+            .call_mutation(
+                "compose.cancelDeployment",
+                json!({ "composeId": cmp_id }),
+                owner_a.clone(),
+            )
+            .await
+            .expect("cancelDeployment");
+        assert_eq!(cancelled["success"], true);
+
+        let cleaned = router
+            .call_mutation(
+                "compose.cleanQueues",
+                json!({ "composeId": cmp_id }),
+                owner_a.clone(),
+            )
+            .await
+            .expect("cleanQueues");
+        assert_eq!(cleaned["success"], true);
+
+        let cleared = router
+            .call_mutation(
+                "compose.clearDeployments",
+                json!({ "composeId": cmp_id }),
+                owner_a.clone(),
+            )
+            .await
+            .expect("clearDeployments");
+        assert_eq!(cleared, true);
+
+        // 12. Decrypt failure fails closed with redacted error (never leaks enc:v1:)
+        sqlx::query(r#"UPDATE "compose" SET "env" = 'enc:v1:corrupted-ciphertext-data' WHERE "composeId" = $1"#)
+            .bind(&cmp_id)
+            .execute(&pool)
+            .await
+            .expect("corrupt env");
+        let err = router
+            .call_query("compose.one", json!({ "composeId": cmp_id }), owner_a.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, "INTERNAL_SERVER_ERROR");
+        assert!(!err.1.contains("enc:v1:"), "must not leak ciphertext: {}", err.1);
+
+        // 13. delete requires sensitive verification session, then removes compose row
+        sqlx::query(
+            r#"INSERT INTO "session" (
+                "id", "expires_at", "token", "created_at", "updated_at",
+                "user_id", "active_organization_id", "sensitive_verified_at"
+            ) VALUES ($1, $2, $3, $4, $4, $5, $6, $4)"#,
+        )
+        .bind(format!("sess-{user_a}"))
+        .bind((now + chrono::Duration::hours(1)).naive_utc())
+        .bind("tok-cmp-session-a")
+        .bind(now.naive_utc())
+        .bind(user_a)
+        .bind(org_a)
+        .execute(&pool)
+        .await
+        .expect("insert verified session");
+
+        let deleted = router
+            .call_mutation(
+                "compose.delete",
+                json!({ "composeId": cmp_id, "deleteVolumes": false }),
+                owner_a.clone(),
+            )
+            .await
+            .expect("delete");
+        assert_eq!(deleted["composeId"], cmp_id);
+
+        let gone = router
+            .call_query("compose.one", json!({ "composeId": cmp_id }), owner_a)
+            .await
+            .unwrap_err();
+        assert_eq!(gone.0, "NOT_FOUND");
+
+        release.notify_waiters();
+        queue.close().await;
+    }
+}
