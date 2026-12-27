@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/dogploy-crypto",
     "crates/dogploy-db",
+    "crates/dogploy-queue",
     "crates/dogploy-trpc",
     "crates/dogploy-auth",
     "crates/dogploy-server",
