@@ -1,6 +1,7 @@
 //! Core tRPC API routers for `dogploy`.
 
 pub mod application;
+pub mod azure_devops;
 pub mod bitbucket;
 pub mod certificates;
 pub mod compose;
@@ -13,6 +14,7 @@ pub mod domain;
 pub mod environment;
 pub mod git_http;
 pub mod git_provider;
+pub mod gitea;
 pub mod github;
 pub mod gitlab;
 pub mod mounts;
@@ -71,6 +73,8 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     github::register(&mut router, Arc::clone(&services));
     gitlab::register(&mut router, Arc::clone(&services));
     bitbucket::register(&mut router, Arc::clone(&services));
+    gitea::register(&mut router, Arc::clone(&services));
+    azure_devops::register(&mut router, Arc::clone(&services));
     compose::register(&mut router, Arc::clone(&services));
     application::register(&mut router, services);
     router

@@ -1488,4 +1488,488 @@ mod pg_integration {
         let pool = server.services.pool.clone();
         teardown_temp_db(&admin_url, &db_name, pool).await;
     }
+
+    #[tokio::test]
+    async fn gitea_and_azure_devops_ssrf_encryption_redaction_rbac_and_mock_http() {
+        let Some(admin_url) = std::env::var("TEST_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+            eprintln!("skipping test: TEST_DATABASE_URL not set");
+            return;
+        };
+
+        let (db_name, pool) = setup_temp_db(&admin_url).await;
+        let server = spawn_server(pool).await;
+
+        let owner_a = seed_user_and_session(&server, "gt-owner-a", "gt-org-a", "owner", true, &[]).await;
+        let shared_member = seed_user_and_session(&server, "gt-member-a", "gt-org-a", "member", true, &[]).await;
+        let owner_b = seed_user_and_session(&server, "gt-owner-b", "gt-org-b", "owner", true, &[]).await;
+
+        // Spin up local mock HTTP server serving both Gitea and Azure DevOps endpoints
+        let mock_app = axum::Router::new()
+            .route(
+                "/api/v1/user/repos",
+                axum::routing::get(|| async {
+                    axum::Json(json!([
+                        {
+                            "id": 101,
+                            "name": "gitea-alpha",
+                            "full_name": "acme/gitea-alpha",
+                            "owner": { "login": "acme" }
+                        },
+                        {
+                            "id": 102,
+                            "name": "gitea-beta",
+                            "full_name": "acme/gitea-beta",
+                            "owner": { "login": "acme" }
+                        }
+                    ]))
+                }),
+            )
+            .route(
+                "/api/v1/repos/acme/gitea-beta/branches",
+                axum::routing::get(|| async {
+                    axum::Json(json!([
+                        { "name": "main", "commit": { "id": "gt-sha-1" } },
+                        { "name": "dev", "commit": { "id": "gt-sha-2" } }
+                    ]))
+                }),
+            )
+            .route(
+                "/login/oauth/access_token",
+                axum::routing::post(|| async {
+                    axum::Json(json!({
+                        "access_token": "gt-access-refreshed",
+                        "refresh_token": "gt-refresh-refreshed",
+                        "expires_in": 3600
+                    }))
+                }),
+            )
+            .route(
+                "/acme-org/_apis/git/repositories",
+                axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth.contains("OmJhZC1wYXQ=") {
+                        // ":bad-pat" -> Azure returns HTTP 203 for invalid PAT
+                        return (
+                            axum::http::StatusCode::NON_AUTHORITATIVE_INFORMATION,
+                            "Sign in",
+                        )
+                            .into_response();
+                    }
+                    axum::Json(json!({
+                        "value": [
+                            {
+                                "id": "az-repo-1",
+                                "name": "web-app",
+                                "project": { "name": "CoreProject" }
+                            },
+                            {
+                                "id": "az-repo-2",
+                                "name": "api-svc",
+                                "project": { "name": "CoreProject" }
+                            }
+                        ]
+                    }))
+                    .into_response()
+                }),
+            )
+            .route(
+                "/acme-org/CoreProject/_apis/git/repositories/web-app/refs",
+                axum::routing::get(|| async {
+                    axum::Json(json!({
+                        "value": [
+                            { "name": "refs/heads/main", "objectId": "az-sha-1" },
+                            { "name": "refs/heads/release", "objectId": "az-sha-2" }
+                        ]
+                    }))
+                }),
+            );
+
+        use axum::response::IntoResponse as _;
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let mock_addr = mock_listener.local_addr().expect("mock addr");
+        let mock_base = format!("http://{mock_addr}");
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        // 1. SSRF rejection on giteaUrl and azureDevops organizationUrl
+        let ssrf_targets = [
+            "http://169.254.169.254",
+            "http://100.100.100.200",
+            "http://[64:ff9b::169.254.169.254]",
+            "http://2852039166",
+        ];
+        for bad_url in ssrf_targets {
+            let gt_res = trpc_mutate(
+                &server,
+                &owner_a,
+                "gitea.create",
+                json!({
+                    "name": "Evil Gitea",
+                    "giteaUrl": bad_url,
+                    "clientId": "cid",
+                    "clientSecret": "csec"
+                }),
+            )
+            .await;
+            assert_eq!(gt_res.trpc_error_code(), "BAD_REQUEST", "gitea SSRF {bad_url}");
+
+            let az_res = trpc_mutate(
+                &server,
+                &owner_a,
+                "azureDevops.create",
+                json!({
+                    "name": "Evil Azure",
+                    "organizationUrl": bad_url,
+                    "personalAccessToken": "pat"
+                }),
+            )
+            .await;
+            assert_eq!(az_res.trpc_error_code(), "BAD_REQUEST", "azure SSRF {bad_url}");
+        }
+
+        // 2. Gitea create encrypts secrets in DB and never returns them
+        let future_exp = (Utc::now().timestamp() + 3600) as i32;
+        let gt_create = trpc_mutate(
+            &server,
+            &owner_a,
+            "gitea.create",
+            json!({
+                "name": "Acme Gitea",
+                "giteaUrl": &mock_base,
+                "clientId": "gt-client-id",
+                "clientSecret": "gt-client-secret-plain",
+                "accessToken": "gt-access-plain",
+                "refreshToken": "gt-refresh-plain",
+                "expiresAt": future_exp
+            }),
+        )
+        .await;
+        assert_eq!(gt_create.status, 200, "body: {}", gt_create.text());
+        for forbidden in [
+            "gt-client-secret-plain",
+            "gt-access-plain",
+            "gt-refresh-plain",
+            ENCRYPTION_PREFIX,
+        ] {
+            assert!(!gt_create.text().contains(forbidden), "leaked {forbidden} in gitea.create");
+        }
+        let gt_id = gt_create.trpc_data()["giteaId"].as_str().unwrap().to_owned();
+
+        let gt_row = sqlx::query(
+            r#"SELECT "gitProviderId", "client_secret", "access_token", "refresh_token" FROM "gitea" WHERE "giteaId" = $1"#,
+        )
+        .bind(&gt_id)
+        .fetch_one(&server.services.pool)
+        .await
+        .expect("fetch gitea row");
+        let gt_gp_id: String = gt_row.get("gitProviderId");
+        let stored_cs: String = gt_row.get("client_secret");
+        let stored_at: String = gt_row.get("access_token");
+        let stored_rt: String = gt_row.get("refresh_token");
+        assert!(stored_cs.starts_with(ENCRYPTION_PREFIX));
+        assert!(stored_at.starts_with(ENCRYPTION_PREFIX));
+        assert!(stored_rt.starts_with(ENCRYPTION_PREFIX));
+        assert_eq!(server.services.cipher.decrypt(&stored_cs).unwrap(), "gt-client-secret-plain");
+        assert_eq!(server.services.cipher.decrypt(&stored_at).unwrap(), "gt-access-plain");
+        assert_eq!(server.services.cipher.decrypt(&stored_rt).unwrap(), "gt-refresh-plain");
+
+        // Share Gitea provider and exclude repo 101
+        sqlx::query(
+            r#"UPDATE "git_provider" SET "sharedWithOrganization" = true, "excludedRepositories" = $1::jsonb WHERE "gitProviderId" = $2"#,
+        )
+        .bind(json!([{ "id": "101", "name": "acme/gitea-alpha" }]).to_string())
+        .bind(&gt_gp_id)
+        .execute(&server.services.pool)
+        .await
+        .expect("share & exclude gitea provider");
+
+        // 3. Gitea secret redaction on one, giteaProviders, getGiteaUrl
+        let gt_one = trpc_query(&server, &owner_a, "gitea.one", json!({ "giteaId": &gt_id })).await;
+        assert_eq!(gt_one.status, 200);
+        for forbidden in [
+            "gt-client-secret-plain",
+            "gt-access-plain",
+            "gt-refresh-plain",
+            ENCRYPTION_PREFIX,
+        ] {
+            assert!(!gt_one.text().contains(forbidden), "leaked {forbidden} in gitea.one");
+        }
+        assert!(gt_one.trpc_data()["clientSecret"].is_null());
+        assert!(gt_one.trpc_data()["accessToken"].is_null());
+        assert!(gt_one.trpc_data()["refreshToken"].is_null());
+
+        let gt_list = trpc_query(&server, &owner_a, "gitea.giteaProviders", json!({})).await;
+        assert_eq!(gt_list.status, 200);
+        assert_eq!(gt_list.trpc_data().as_array().unwrap().len(), 1);
+        assert!(!gt_list.text().contains(ENCRYPTION_PREFIX));
+
+        let gt_url = trpc_query(&server, &owner_a, "gitea.getGiteaUrl", json!({ "giteaId": &gt_id })).await;
+        assert_eq!(gt_url.status, 200);
+        assert_eq!(gt_url.trpc_data(), json!(mock_base));
+
+        // 4. Gitea repos (excludedRepositories filtered), branches, testConnection
+        let gt_repos = trpc_query(
+            &server,
+            &owner_a,
+            "gitea.getGiteaRepositories",
+            json!({ "giteaId": &gt_id }),
+        )
+        .await;
+        assert_eq!(gt_repos.status, 200, "body: {}", gt_repos.text());
+        let gt_repos_arr = gt_repos.trpc_data();
+        assert_eq!(gt_repos_arr.as_array().unwrap().len(), 1);
+        assert_eq!(gt_repos_arr[0]["id"], 102);
+        assert_eq!(gt_repos_arr[0]["name"], "gitea-beta");
+
+        let gt_branches = trpc_query(
+            &server,
+            &owner_a,
+            "gitea.getGiteaBranches",
+            json!({ "giteaId": &gt_id, "owner": "acme", "repositoryName": "gitea-beta" }),
+        )
+        .await;
+        assert_eq!(gt_branches.status, 200, "body: {}", gt_branches.text());
+        assert_eq!(gt_branches.trpc_data().as_array().unwrap().len(), 2);
+        assert_eq!(gt_branches.trpc_data()[0]["name"], "main");
+        assert_eq!(gt_branches.trpc_data()[0]["commit"]["id"], "gt-sha-1");
+
+        let gt_test = trpc_mutate(
+            &server,
+            &owner_a,
+            "gitea.testConnection",
+            json!({ "giteaId": &gt_id }),
+        )
+        .await;
+        assert_eq!(gt_test.status, 200, "body: {}", gt_test.text());
+        assert_eq!(gt_test.trpc_data(), json!("Found 2 repositories"));
+
+        // 4b. Expired Gitea token refreshes during getGiteaBranches and persists encrypted tokens
+        let expired_at = (Utc::now().timestamp() - 120) as i32;
+        sqlx::query(r#"UPDATE "gitea" SET "expires_at" = $1 WHERE "giteaId" = $2"#)
+            .bind(expired_at)
+            .bind(&gt_id)
+            .execute(&server.services.pool)
+            .await
+            .expect("expire gitea token");
+
+        let gt_branches_ref = trpc_query(
+            &server,
+            &owner_a,
+            "gitea.getGiteaBranches",
+            json!({ "giteaId": &gt_id, "owner": "acme", "repositoryName": "gitea-beta" }),
+        )
+        .await;
+        assert_eq!(gt_branches_ref.status, 200, "body: {}", gt_branches_ref.text());
+
+        let refreshed_gt = sqlx::query(
+            r#"SELECT "access_token", "refresh_token", "expires_at" FROM "gitea" WHERE "giteaId" = $1"#,
+        )
+        .bind(&gt_id)
+        .fetch_one(&server.services.pool)
+        .await
+        .expect("fetch refreshed gitea");
+        let new_at: String = refreshed_gt.get("access_token");
+        let new_rt: String = refreshed_gt.get("refresh_token");
+        let new_exp: i32 = refreshed_gt.get("expires_at");
+        assert!(new_at.starts_with(ENCRYPTION_PREFIX));
+        assert!(new_rt.starts_with(ENCRYPTION_PREFIX));
+        assert_eq!(server.services.cipher.decrypt(&new_at).unwrap(), "gt-access-refreshed");
+        assert_eq!(server.services.cipher.decrypt(&new_rt).unwrap(), "gt-refresh-refreshed");
+        assert!(new_exp > Utc::now().timestamp() as i32);
+
+        // 5. Gitea cross-org NOT_FOUND + shared member FORBIDDEN on update + SSRF on update
+        assert_eq!(
+            trpc_query(&server, &owner_b, "gitea.one", json!({ "giteaId": &gt_id }))
+                .await
+                .trpc_error_code(),
+            "NOT_FOUND"
+        );
+        assert_eq!(
+            trpc_query(&server, &owner_b, "gitea.getGiteaUrl", json!({ "giteaId": &gt_id }))
+                .await
+                .trpc_error_code(),
+            "NOT_FOUND"
+        );
+        assert_eq!(
+            trpc_mutate(
+                &server,
+                &owner_b,
+                "gitea.update",
+                json!({ "giteaId": &gt_id, "name": "Evil", "giteaUrl": &mock_base }),
+            )
+            .await
+            .trpc_error_code(),
+            "NOT_FOUND"
+        );
+        assert_eq!(
+            trpc_mutate(
+                &server,
+                &shared_member,
+                "gitea.update",
+                json!({ "giteaId": &gt_id, "name": "Hijack", "giteaUrl": &mock_base, "clientSecret": "evil" }),
+            )
+            .await
+            .trpc_error_code(),
+            "FORBIDDEN"
+        );
+        assert_eq!(
+            trpc_mutate(
+                &server,
+                &owner_a,
+                "gitea.update",
+                json!({ "giteaId": &gt_id, "name": "SSRF", "giteaUrl": "http://169.254.169.254" }),
+            )
+            .await
+            .trpc_error_code(),
+            "BAD_REQUEST"
+        );
+
+        // 6. Azure DevOps create encrypts PAT in DB
+        let az_org_url = format!("{mock_base}/acme-org");
+        let az_create = trpc_mutate(
+            &server,
+            &owner_a,
+            "azureDevops.create",
+            json!({
+                "name": "Acme Azure",
+                "organizationUrl": &az_org_url,
+                "personalAccessToken": "az-pat-plain"
+            }),
+        )
+        .await;
+        assert_eq!(az_create.status, 200, "body: {}", az_create.text());
+        assert!(!az_create.text().contains("az-pat-plain"));
+
+        let az_row = sqlx::query(
+            r#"SELECT "azureDevopsId", "gitProviderId", "personalAccessToken" FROM "azure_devops" LIMIT 1"#,
+        )
+        .fetch_one(&server.services.pool)
+        .await
+        .expect("fetch azure row");
+        let az_id: String = az_row.get("azureDevopsId");
+        let az_gp_id: String = az_row.get("gitProviderId");
+        let stored_pat: String = az_row.get("personalAccessToken");
+        assert!(stored_pat.starts_with(ENCRYPTION_PREFIX));
+        assert_eq!(server.services.cipher.decrypt(&stored_pat).unwrap(), "az-pat-plain");
+
+        sqlx::query(
+            r#"UPDATE "git_provider" SET "sharedWithOrganization" = true WHERE "gitProviderId" = $1"#,
+        )
+        .bind(&az_gp_id)
+        .execute(&server.services.pool)
+        .await
+        .expect("share azure provider");
+
+        // 7. Azure DevOps secret redaction on one, azureDevopsProviders, gitProvider.getAll
+        let az_one = trpc_query(&server, &owner_a, "azureDevops.one", json!({ "azureDevopsId": &az_id })).await;
+        assert_eq!(az_one.status, 200);
+        for forbidden in ["az-pat-plain", ENCRYPTION_PREFIX, "personalAccessToken"] {
+            assert!(!az_one.text().contains(forbidden), "leaked {forbidden} in azureDevops.one");
+        }
+
+        let az_list = trpc_query(&server, &owner_a, "azureDevops.azureDevopsProviders", json!({})).await;
+        assert_eq!(az_list.status, 200);
+        assert_eq!(az_list.trpc_data().as_array().unwrap().len(), 1);
+        assert!(!az_list.text().contains(ENCRYPTION_PREFIX));
+
+        let gp_all = trpc_query(&server, &owner_a, "gitProvider.getAll", json!({})).await;
+        assert_eq!(gp_all.status, 200);
+        assert!(!gp_all.text().contains(ENCRYPTION_PREFIX));
+        assert!(!gp_all.text().contains("az-pat-plain"));
+        assert!(!gp_all.text().contains("gt-client-secret-plain"));
+
+        // 8. Azure DevOps repos, branches, testConnection (valid + HTTP 203 invalid PAT)
+        let az_repos = trpc_query(
+            &server,
+            &owner_a,
+            "azureDevops.getRepositories",
+            json!({ "azureDevopsId": &az_id }),
+        )
+        .await;
+        assert_eq!(az_repos.status, 200, "body: {}", az_repos.text());
+        assert_eq!(az_repos.trpc_data().as_array().unwrap().len(), 2);
+        assert_eq!(az_repos.trpc_data()[0]["project"], "CoreProject");
+
+        let az_branches = trpc_query(
+            &server,
+            &owner_a,
+            "azureDevops.getBranches",
+            json!({ "azureDevopsId": &az_id, "project": "CoreProject", "repository": "web-app" }),
+        )
+        .await;
+        assert_eq!(az_branches.status, 200, "body: {}", az_branches.text());
+        assert_eq!(az_branches.trpc_data().as_array().unwrap().len(), 2);
+        assert_eq!(az_branches.trpc_data()[0]["name"], "main");
+        assert_eq!(az_branches.trpc_data()[0]["commit"]["id"], "az-sha-1");
+
+        let az_test_ok = trpc_mutate(
+            &server,
+            &owner_a,
+            "azureDevops.testConnection",
+            json!({ "azureDevopsId": &az_id, "organizationUrl": &az_org_url }),
+        )
+        .await;
+        assert_eq!(az_test_ok.status, 200, "body: {}", az_test_ok.text());
+        assert_eq!(az_test_ok.trpc_data(), json!("Found 2 repositories"));
+
+        let az_test_203 = trpc_mutate(
+            &server,
+            &owner_a,
+            "azureDevops.testConnection",
+            json!({ "organizationUrl": &az_org_url, "personalAccessToken": "bad-pat" }),
+        )
+        .await;
+        assert_eq!(az_test_203.trpc_error_code(), "BAD_REQUEST");
+
+        // 9. Azure DevOps cross-org NOT_FOUND + shared member FORBIDDEN on update + owner update
+        assert_eq!(
+            trpc_query(&server, &owner_b, "azureDevops.one", json!({ "azureDevopsId": &az_id }))
+                .await
+                .trpc_error_code(),
+            "NOT_FOUND"
+        );
+        assert_eq!(
+            trpc_mutate(
+                &server,
+                &shared_member,
+                "azureDevops.update",
+                json!({ "azureDevopsId": &az_id, "name": "Hijack", "organizationUrl": &az_org_url, "personalAccessToken": "evil" }),
+            )
+            .await
+            .trpc_error_code(),
+            "FORBIDDEN"
+        );
+        let az_upd = trpc_mutate(
+            &server,
+            &owner_a,
+            "azureDevops.update",
+            json!({
+                "azureDevopsId": &az_id,
+                "name": "Acme Azure Updated",
+                "organizationUrl": &az_org_url,
+                "personalAccessToken": "az-pat-updated"
+            }),
+        )
+        .await;
+        assert_eq!(az_upd.status, 200, "body: {}", az_upd.text());
+        let updated_pat: String = sqlx::query_scalar(
+            r#"SELECT "personalAccessToken" FROM "azure_devops" WHERE "azureDevopsId" = $1"#,
+        )
+        .bind(&az_id)
+        .fetch_one(&server.services.pool)
+        .await
+        .expect("fetch updated pat");
+        assert!(updated_pat.starts_with(ENCRYPTION_PREFIX));
+        assert_eq!(server.services.cipher.decrypt(&updated_pat).unwrap(), "az-pat-updated");
+
+        mock_handle.abort();
+        server.handle.abort();
+        let pool = server.services.pool.clone();
+        teardown_temp_db(&admin_url, &db_name, pool).await;
+    }
 }
