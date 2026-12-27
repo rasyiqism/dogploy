@@ -4,6 +4,7 @@ pub mod connect;
 pub mod context;
 pub mod environment;
 pub mod org;
+pub mod overview;
 pub mod project;
 pub mod registry;
 pub mod sensitive_action;
@@ -29,6 +30,7 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     environment::register(&mut router, Arc::clone(&services));
     tag::register(&mut router, Arc::clone(&services));
     ssh_key::register(&mut router, Arc::clone(&services));
-    server::register(&mut router, services);
+    server::register(&mut router, Arc::clone(&services));
+    overview::register(&mut router, services);
     router
 }
