@@ -1,5 +1,6 @@
 //! Core tRPC API routers for `dogploy`.
 
+pub mod certificates;
 pub mod connect;
 pub mod context;
 pub mod docker;
@@ -8,8 +9,11 @@ pub mod environment;
 pub mod network;
 pub mod org;
 pub mod overview;
+pub mod port;
 pub mod project;
+pub mod redirects;
 pub mod registry;
+pub mod security;
 pub mod sensitive_action;
 pub mod server;
 pub mod server_security;
@@ -40,6 +44,10 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     docker::register(&mut router, Arc::clone(&services));
     docker_resources::register(&mut router, Arc::clone(&services));
     network::register(&mut router, Arc::clone(&services));
+    certificates::register(&mut router, Arc::clone(&services));
+    redirects::register(&mut router, Arc::clone(&services));
+    security::register(&mut router, Arc::clone(&services));
+    port::register(&mut router, Arc::clone(&services));
     settings::register(&mut router, Arc::clone(&services));
     overview::register(&mut router, services);
     router
