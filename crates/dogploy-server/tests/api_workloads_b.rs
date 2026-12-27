@@ -102,6 +102,7 @@ struct SshBehavior {
     fail_on_service_cmd: bool,
     fail_stderr: String,
     service_exists: bool,
+    service_ls_stdout: String,
     delay_on_service_ms: u64,
     events: Arc<Mutex<Vec<String>>>,
 }
@@ -188,14 +189,23 @@ impl server::Handler for RecordingDeploySsh {
             behavior.events.lock().unwrap().push(format!("end:{cmd}"));
         }
 
-        let (exit_code, stderr) = if cmd.contains("docker service inspect") {
-            (if behavior.service_exists { 0 } else { 1 }, String::new())
+        let (exit_code, stdout, stderr) = if cmd.contains("docker service inspect") {
+            (
+                if behavior.service_exists { 0 } else { 1 },
+                String::new(),
+                String::new(),
+            )
+        } else if cmd.contains("docker service ls") {
+            (0, behavior.service_ls_stdout.clone(), String::new())
         } else if is_service_cmd && behavior.fail_on_service_cmd {
-            (1, behavior.fail_stderr.clone())
+            (1, String::new(), behavior.fail_stderr.clone())
         } else {
-            (0, String::new())
+            (0, String::new(), String::new())
         };
 
+        if !stdout.is_empty() {
+            session.data(channel, stdout.into_bytes())?;
+        }
         if !stderr.is_empty() {
             session.extended_data(channel, 1, stderr.into_bytes())?;
         }
@@ -667,6 +677,8 @@ async fn run_all_tests(pool: PgPool, base_dir: PathBuf) {
         let mut b = ssh_server.behavior.lock().unwrap();
         b.fail_on_service_cmd = false;
         b.fail_stderr.clear();
+        // Unrelated service name must NOT trigger a conflict.
+        b.service_ls_stdout = "other-app\n".to_owned();
     }
     ssh_server.commands.lock().unwrap().clear();
     ssh_server.stdins.lock().unwrap().clear();
@@ -728,6 +740,10 @@ async fn run_all_tests(pool: PgPool, base_dir: PathBuf) {
 
     let cmp_log = std::fs::read_to_string(&cmp_log_path).expect("read compose log");
     assert!(!cmp_log.contains(SECRET_COMPOSE_ENV), "compose secret leaked into log!");
+    assert!(
+        !cmp_log.contains("conflict"),
+        "unrelated service 'other-app' must not emit conflict warning: {cmp_log}"
+    );
 
     let cmp_cmds = ssh_server.commands.lock().unwrap().clone();
     let cmp_stdins = ssh_server.stdins.lock().unwrap().clone();
@@ -743,9 +759,10 @@ async fn run_all_tests(pool: PgPool, base_dir: PathBuf) {
         cmp_stdins
             .iter()
             .any(|s| s.command.starts_with("umask 077 &&")
+                && s.command.contains("chmod 600")
                 && s.command.contains(".env")
                 && s.stdin.contains(SECRET_COMPOSE_ENV)),
-        "expected .env sent via stdin with umask 077, got {cmp_stdins:?}"
+        "expected .env sent via stdin with umask 077 && chmod 600, got {cmp_stdins:?}"
     );
     let conflict_idx = cmp_cmds
         .iter()
@@ -759,6 +776,47 @@ async fn run_all_tests(pool: PgPool, base_dir: PathBuf) {
         conflict_idx < up_idx,
         "Swarm conflict check ({conflict_idx}) must run before docker compose up ({up_idx}): {cmp_cmds:?}"
     );
+    assert!(
+        cmp_cmds[conflict_idx].contains("$1 == app"),
+        "conflict awk must match exact service name ($1 == app), got: {}",
+        cmp_cmds[conflict_idx]
+    );
+
+    // 5a. Exact-name Swarm service conflict fails cleanly BEFORE docker compose up.
+    ssh_server.commands.lock().unwrap().clear();
+    ssh_server.behavior.lock().unwrap().service_ls_stdout = format!("{cmp_name}\n");
+    queue
+        .add(
+            "deploy".to_owned(),
+            DeploymentJob {
+                server_id: Some(fixture.server_id.clone()),
+                target: DeploymentTarget::Compose {
+                    compose_id: cmp_id.to_owned(),
+                },
+                payload: json!({ "deploymentId": "dep-cmp-conflict-1", "type": "deploy" }),
+            },
+        )
+        .await
+        .expect("enqueue conflicting compose deploy");
+
+    let (conf_status, _, conf_err) = wait_for_deployment_terminal(&pool, "dep-cmp-conflict-1").await;
+    assert_eq!(conf_status, "error");
+    assert!(
+        conf_err
+            .unwrap_or_default()
+            .contains("Swarm service conflict detected"),
+        "expected Swarm service conflict error"
+    );
+    assert!(
+        ssh_server
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| !c.contains("'docker' 'compose'")),
+        "docker compose up must NOT run when Swarm conflict is detected"
+    );
+    ssh_server.behavior.lock().unwrap().service_ls_stdout.clear();
 
     // 5b. dockerContextPath ("./apps/web") is resolved relative to build_dir.
     ssh_server.commands.lock().unwrap().clear();

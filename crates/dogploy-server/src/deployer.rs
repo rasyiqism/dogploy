@@ -598,7 +598,7 @@ async fn write_file_target(
         let q_parent = shell_quote(parent).map_err(|e| e.to_string())?;
         let q_path = shell_quote(path).map_err(|e| e.to_string())?;
         let cmd = if mode_0600 {
-            format!("umask 077 && mkdir -p {q_parent} && cat > {q_path}")
+            format!("umask 077 && mkdir -p {q_parent} && cat > {q_path} && chmod 600 {q_path}")
         } else {
             format!("mkdir -p {q_parent} && cat > {q_path}")
         };
@@ -1745,7 +1745,7 @@ async fn run_compose_job(
         }
 
         // Swarm conflict check prior to compose/stack deploy (matches upstream compose.ts).
-        check_swarm_conflicts(deps, target.as_ref(), &cmp.app_name, &log).await;
+        check_swarm_conflicts(deps, target.as_ref(), &cmp.app_name, &log).await?;
 
         if cmp.compose_type == "stack" {
             log.write_line(&format!("Deploying Swarm stack {}...", cmp.app_name));
@@ -1812,36 +1812,35 @@ async fn check_swarm_conflicts(
     target: Option<&SshTarget>,
     app_name: &str,
     log: &LogSink,
-) {
+) -> Result<(), String> {
     if let Some(ssh_target) = target {
-        let q_app_arg = match shell_quote(&format!("app={app_name}")) {
-            Ok(q) => q,
-            Err(_) => return,
-        };
+        let q_app_arg = shell_quote(&format!("app={app_name}")).map_err(|e| e.to_string())?;
         let cmd = format!(
-            r#"{{ docker ps --format '{{{{.Label "com.docker.compose.project"}}}}{{{{.Label "com.docker.stack.namespace"}}}}|{{{{.Label "com.docker.compose.service"}}}}|{{{{.Label "com.docker.swarm.service.name"}}}}|{{{{.Networks}}}}'; docker service ls --format '{{{{.Name}}}}' 2>/dev/null; }} 2>/dev/null | awk -v {q_app_arg} 'BEGIN{{FS="|"}} $1!="" && $1!=app {{print "WARN:" $1 ":" $2}}' || true"#
+            r#"docker service ls --format '{{{{.Name}}}}' 2>/dev/null | awk -v {q_app_arg} '$1 == app {{ print $1 }}' || true"#
         );
         if let Ok(out) = deps.ssh.exec(ssh_target, &cmd).await {
-            if !out.stdout.trim().is_empty() {
-                log.write_line(&format!(
-                    "Warning: Swarm/compose service check output: {}",
-                    out.stdout.trim()
-                ));
+            if out.stdout.lines().any(|line| line.trim() == app_name) {
+                let msg = format!("Swarm service conflict detected: {app_name} already exists");
+                log.write_line(&format!("ERROR: {msg}"));
+                return Err(msg);
             }
         }
     } else if let Some(ref docker) = deps.docker {
         if let Ok(services) = docker.list_services().await {
             for svc in services {
                 if let Some(name) = svc.spec.and_then(|s| s.name) {
-                    if name == app_name || name.starts_with(&format!("{app_name}_")) {
-                        log.write_line(&format!(
-                            "Warning: existing Swarm service '{name}' shares namespace with compose project '{app_name}'"
-                        ));
+                    if name == app_name {
+                        let msg = format!(
+                            "Swarm service conflict detected: {app_name} already exists"
+                        );
+                        log.write_line(&format!("ERROR: {msg}"));
+                        return Err(msg);
                     }
                 }
             }
         }
     }
+    Ok(())
 }
 
 /// Executes a single queued deployment job against local Docker/FS or remote SSH.
