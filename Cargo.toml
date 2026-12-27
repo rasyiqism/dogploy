@@ -6,6 +6,7 @@ members = [
     "crates/dogploy-queue",
     "crates/dogploy-trpc",
     "crates/dogploy-auth",
+    "crates/dogploy-runtime",
     "crates/dogploy-server",
 ]
 
@@ -35,3 +36,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
 urlencoding = "2"
+bollard = "0.22"
