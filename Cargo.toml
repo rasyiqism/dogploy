@@ -37,3 +37,6 @@ thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
 urlencoding = "2"
 bollard = "0.22"
+russh = { version = "0.67", default-features = false, features = ["flate2", "ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+ssh-key = { version = "0.7", features = ["ed25519", "rsa", "rand_core", "getrandom", "std"] }
+subtle = "2.6"
