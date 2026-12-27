@@ -999,4 +999,419 @@ mod pg_integration {
         let pool = server.services.pool.clone();
         teardown_temp_db(&admin_url, &db_name, pool).await;
     }
+
+    #[tokio::test]
+    async fn gitlab_and_bitbucket_security_rbac_ssrf_and_mock_http_flow() {
+        use axum::extract::{Path, Query};
+        use axum::routing::get;
+        use axum::{http::HeaderMap, Json, Router};
+        use dogploy_server::api::bitbucket::{
+            fetch_bitbucket_branches_with_base, fetch_bitbucket_repositories_with_base,
+        };
+        use std::collections::HashMap;
+
+        let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("skipping pg_integration test: TEST_DATABASE_URL not set");
+            return;
+        };
+
+        let (db_name, pool) = setup_temp_db(&admin_url).await;
+        let server = spawn_server(pool).await;
+
+        let owner_a = seed_user_and_session(&server, "u-gl-owner-a", "org-gl-a", "owner", true, &[]).await;
+        let owner_b = seed_user_and_session(&server, "u-gl-owner-b", "org-gl-b", "owner", true, &[]).await;
+        let shared_member = seed_user_and_session(&server, "u-gl-mem-a", "org-gl-a", "member", true, &[]).await;
+
+        // Spawn local mock GitLab & Bitbucket HTTP server on 127.0.0.1:0
+        let mock_app = Router::new()
+            .route(
+                "/api/v4/projects",
+                get(|headers: HeaderMap, Query(params): Query<HashMap<String, String>>| async move {
+                    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    if auth != "Bearer gl-access-plain" {
+                        return (axum::http::StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+                    }
+                    let page = params.get("page").map(String::as_str).unwrap_or("1");
+                    let body = if page == "1" {
+                        json!([
+                            {
+                                "id": 10,
+                                "name": "alpha",
+                                "path_with_namespace": "alice/alpha",
+                                "namespace": { "path": "alice", "full_path": "alice", "kind": "user" }
+                            },
+                            {
+                                "id": 11,
+                                "name": "beta",
+                                "path_with_namespace": "team-x/beta",
+                                "namespace": { "path": "team-x", "full_path": "team-x", "kind": "group" }
+                            },
+                            {
+                                "id": 12,
+                                "name": "excluded-repo",
+                                "path_with_namespace": "team-x/excluded-repo",
+                                "namespace": { "path": "team-x", "full_path": "team-x", "kind": "group" }
+                            }
+                        ])
+                    } else {
+                        json!([])
+                    };
+                    (axum::http::StatusCode::OK, Json(body))
+                }),
+            )
+            .route(
+                "/api/v4/projects/{id}/repository/branches",
+                get(|headers: HeaderMap, Path(id): Path<i64>, Query(params): Query<HashMap<String, String>>| async move {
+                    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    if auth != "Bearer gl-access-plain" || id != 11 {
+                        return (axum::http::StatusCode::NOT_FOUND, Json(json!([])));
+                    }
+                    let page = params.get("page").map(String::as_str).unwrap_or("1");
+                    let body = if page == "1" {
+                        json!([
+                            { "name": "main", "commit": { "id": "abc123" } },
+                            { "name": "develop", "commit": { "id": "def456" } }
+                        ])
+                    } else {
+                        json!([])
+                    };
+                    (axum::http::StatusCode::OK, Json(body))
+                }),
+            )
+            .route(
+                "/2.0/repositories/{workspace}",
+                get(|headers: HeaderMap, Path(workspace): Path<String>| async move {
+                    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    if !auth.starts_with("Basic ") || workspace != "acme-ws" {
+                        return (axum::http::StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({
+                            "values": [
+                                {
+                                    "uuid": "{repo-1}",
+                                    "name": "bb-app",
+                                    "slug": "bb-app",
+                                    "links": { "html": { "href": "https://bitbucket.org/acme-ws/bb-app" } },
+                                    "workspace": { "slug": "acme-ws" }
+                                }
+                            ]
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/2.0/repositories/{workspace}/{repo}/refs/branches",
+                get(|headers: HeaderMap, Path((workspace, repo)): Path<(String, String)>| async move {
+                    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    if !auth.starts_with("Basic ") || workspace != "acme-ws" || repo != "bb-app" {
+                        return (axum::http::StatusCode::NOT_FOUND, Json(json!({ "values": [] })));
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({
+                            "values": [
+                                { "name": "main", "target": { "hash": "bb-sha-1" } }
+                            ]
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/2.0/repositories/evil-origin",
+                get(|| async {
+                    Json(json!({
+                        "values": [],
+                        "next": "http://169.254.169.254/latest/meta-data/"
+                    }))
+                }),
+            );
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let mock_addr = mock_listener.local_addr().expect("mock addr");
+        let mock_base = format!("http://{mock_addr}");
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        // 1. SSRF rejection on gitlab.create
+        for bad_url in [
+            "http://169.254.169.254",
+            "http://100.100.100.200",
+            "http://[64:ff9b::169.254.169.254]",
+            "http://2852039166",
+        ] {
+            let r = trpc_mutate(
+                &server,
+                &owner_a,
+                "gitlab.create",
+                json!({
+                    "authId": "auth-1",
+                    "name": "Bad GitLab",
+                    "gitlabUrl": bad_url,
+                    "secret": "gl-sec"
+                }),
+            )
+            .await;
+            assert_eq!(r.trpc_error_code(), "BAD_REQUEST", "expected SSRF block for {bad_url}: {}", r.text());
+        }
+
+        // 2. gitlab.create with valid local mock URL encrypts secret in DB
+        let gl_create = trpc_mutate(
+            &server,
+            &owner_a,
+            "gitlab.create",
+            json!({
+                "authId": "auth-1",
+                "name": "Local GitLab",
+                "gitlabUrl": &mock_base,
+                "applicationId": "gl-app-id",
+                "secret": "gl-secret-plain",
+                "groupName": "team-x"
+            }),
+        )
+        .await;
+        assert_eq!(gl_create.status, 200, "body: {}", gl_create.text());
+        assert!(!gl_create.text().contains("gl-secret-plain"));
+
+        let gl_row = sqlx::query(
+            r#"SELECT "gitlabId", "gitProviderId", "secret" FROM "gitlab" LIMIT 1"#,
+        )
+        .fetch_one(&server.services.pool)
+        .await
+        .expect("fetch gitlab row");
+        let gl_id: String = gl_row.get("gitlabId");
+        let gl_gp_id: String = gl_row.get("gitProviderId");
+        let stored_gl_secret: String = gl_row.get("secret");
+        assert!(stored_gl_secret.starts_with(ENCRYPTION_PREFIX));
+        assert_eq!(server.services.cipher.decrypt(&stored_gl_secret).unwrap(), "gl-secret-plain");
+
+        // Seed encrypted access_token & refresh_token (far future expiry so no refresh needed)
+        let enc_access = server.services.cipher.encrypt("gl-access-plain").unwrap();
+        let enc_refresh = server.services.cipher.encrypt("gl-refresh-plain").unwrap();
+        let far_future = (Utc::now().timestamp() + 3600) as i32;
+        sqlx::query(
+            r#"UPDATE "gitlab" SET "access_token" = $1, "refresh_token" = $2, "expires_at" = $3 WHERE "gitlabId" = $4"#,
+        )
+        .bind(&enc_access)
+        .bind(&enc_refresh)
+        .bind(far_future)
+        .bind(&gl_id)
+        .execute(&server.services.pool)
+        .await
+        .expect("update gitlab tokens");
+
+        // Share provider so we can test shared non-owner member CANNOT call update
+        sqlx::query(
+            r#"UPDATE "git_provider" SET "sharedWithOrganization" = true, "excludedRepositories" = $1::jsonb WHERE "gitProviderId" = $2"#,
+        )
+        .bind(json!([{ "id": "12", "name": "team-x/excluded-repo" }]).to_string())
+        .bind(&gl_gp_id)
+        .execute(&server.services.pool)
+        .await
+        .expect("share gitlab provider");
+
+        // 3. GitLab secret redaction
+        let gl_one = trpc_query(&server, &owner_a, "gitlab.one", json!({ "gitlabId": &gl_id })).await;
+        assert_eq!(gl_one.status, 200);
+        for forbidden in ["gl-secret-plain", "gl-access-plain", "gl-refresh-plain", ENCRYPTION_PREFIX] {
+            assert!(!gl_one.text().contains(forbidden), "leaked {forbidden} in gitlab.one");
+        }
+        assert!(gl_one.trpc_data()["secret"].is_null());
+        assert!(gl_one.trpc_data()["accessToken"].is_null());
+        assert!(gl_one.trpc_data()["refreshToken"].is_null());
+
+        let gl_list = trpc_query(&server, &owner_a, "gitlab.gitlabProviders", json!({})).await;
+        assert_eq!(gl_list.status, 200);
+        assert_eq!(gl_list.trpc_data().as_array().unwrap().len(), 1);
+        assert!(!gl_list.text().contains(ENCRYPTION_PREFIX));
+
+        // 4. GitLab repos (group filtered + excludedRepositories filtered), branches, testConnection
+        let gl_repos = trpc_query(&server, &owner_a, "gitlab.getGitlabRepositories", json!({ "gitlabId": &gl_id })).await;
+        assert_eq!(gl_repos.status, 200, "body: {}", gl_repos.text());
+        let repos_arr = gl_repos.trpc_data();
+        assert_eq!(repos_arr.as_array().unwrap().len(), 1);
+        assert_eq!(repos_arr[0]["id"], 11);
+        assert_eq!(repos_arr[0]["name"], "beta");
+
+        let gl_branches = trpc_query(
+            &server,
+            &owner_a,
+            "gitlab.getGitlabBranches",
+            json!({ "gitlabId": &gl_id, "id": 11, "owner": "team-x", "repo": "beta" }),
+        )
+        .await;
+        assert_eq!(gl_branches.status, 200, "body: {}", gl_branches.text());
+        assert_eq!(gl_branches.trpc_data().as_array().unwrap().len(), 2);
+
+        let gl_test = trpc_mutate(
+            &server,
+            &owner_a,
+            "gitlab.testConnection",
+            json!({ "gitlabId": &gl_id, "groupName": "team-x" }),
+        )
+        .await;
+        assert_eq!(gl_test.status, 200, "body: {}", gl_test.text());
+        assert_eq!(gl_test.trpc_data(), json!("Found 2 repositories"));
+
+        // 5. GitLab cross-org NOT_FOUND + shared member FORBIDDEN on update + SSRF on update
+        let gl_cross = trpc_query(&server, &owner_b, "gitlab.one", json!({ "gitlabId": &gl_id })).await;
+        assert_eq!(gl_cross.trpc_error_code(), "NOT_FOUND");
+        let gl_cross_upd = trpc_mutate(
+            &server,
+            &owner_b,
+            "gitlab.update",
+            json!({ "gitlabId": &gl_id, "gitProviderId": &gl_gp_id, "name": "Evil", "gitlabUrl": &mock_base }),
+        )
+        .await;
+        assert_eq!(gl_cross_upd.trpc_error_code(), "NOT_FOUND");
+        let gl_mem_upd = trpc_mutate(
+            &server,
+            &shared_member,
+            "gitlab.update",
+            json!({ "gitlabId": &gl_id, "gitProviderId": &gl_gp_id, "name": "Hijack", "gitlabUrl": &mock_base, "secret": "evil" }),
+        )
+        .await;
+        assert_eq!(gl_mem_upd.trpc_error_code(), "FORBIDDEN");
+        let gl_ssrf_upd = trpc_mutate(
+            &server,
+            &owner_a,
+            "gitlab.update",
+            json!({ "gitlabId": &gl_id, "gitProviderId": &gl_gp_id, "name": "SSRF", "gitlabUrl": "http://169.254.169.254" }),
+        )
+        .await;
+        assert_eq!(gl_ssrf_upd.trpc_error_code(), "BAD_REQUEST");
+
+        // 6. Bitbucket create encrypts secrets in DB
+        let bb_create = trpc_mutate(
+            &server,
+            &owner_a,
+            "bitbucket.create",
+            json!({
+                "authId": "auth-1",
+                "name": "Acme Bitbucket",
+                "bitbucketUsername": "acme-user",
+                "bitbucketEmail": "dev@acme.example",
+                "bitbucketWorkspaceName": "acme-ws",
+                "apiToken": "bb-api-token-plain",
+                "appPassword": "bb-app-password-plain"
+            }),
+        )
+        .await;
+        assert_eq!(bb_create.status, 200, "body: {}", bb_create.text());
+        assert!(!bb_create.text().contains("bb-api-token-plain"));
+        assert!(!bb_create.text().contains("bb-app-password-plain"));
+
+        let bb_row = sqlx::query(
+            r#"SELECT "bitbucketId", "gitProviderId", "apiToken", "appPassword" FROM "bitbucket" LIMIT 1"#,
+        )
+        .fetch_one(&server.services.pool)
+        .await
+        .expect("fetch bitbucket row");
+        let bb_id: String = bb_row.get("bitbucketId");
+        let bb_gp_id: String = bb_row.get("gitProviderId");
+        let stored_api_tok: String = bb_row.get("apiToken");
+        let stored_app_pw: String = bb_row.get("appPassword");
+        assert!(stored_api_tok.starts_with(ENCRYPTION_PREFIX));
+        assert!(stored_app_pw.starts_with(ENCRYPTION_PREFIX));
+        assert_eq!(server.services.cipher.decrypt(&stored_api_tok).unwrap(), "bb-api-token-plain");
+        assert_eq!(server.services.cipher.decrypt(&stored_app_pw).unwrap(), "bb-app-password-plain");
+
+        sqlx::query(
+            r#"UPDATE "git_provider" SET "sharedWithOrganization" = true WHERE "gitProviderId" = $1"#,
+        )
+        .bind(&bb_gp_id)
+        .execute(&server.services.pool)
+        .await
+        .expect("share bitbucket provider");
+
+        // 7. Bitbucket secret redaction + gitProvider.getAll reports bitbucket.isConfigured = true
+        let bb_one = trpc_query(&server, &owner_a, "bitbucket.one", json!({ "bitbucketId": &bb_id })).await;
+        assert_eq!(bb_one.status, 200);
+        for forbidden in ["bb-api-token-plain", "bb-app-password-plain", ENCRYPTION_PREFIX] {
+            assert!(!bb_one.text().contains(forbidden), "leaked {forbidden} in bitbucket.one");
+        }
+        assert!(bb_one.trpc_data()["apiToken"].is_null());
+        assert!(bb_one.trpc_data()["appPassword"].is_null());
+
+        let bb_list = trpc_query(&server, &owner_a, "bitbucket.bitbucketProviders", json!({})).await;
+        assert_eq!(bb_list.status, 200);
+        assert_eq!(bb_list.trpc_data().as_array().unwrap().len(), 1);
+        assert!(!bb_list.text().contains(ENCRYPTION_PREFIX));
+
+        let gp_all = trpc_query(&server, &owner_a, "gitProvider.getAll", json!({})).await;
+        assert_eq!(gp_all.status, 200);
+        assert!(!gp_all.text().contains(ENCRYPTION_PREFIX));
+        let bb_entry = gp_all
+            .trpc_data()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["gitProviderId"] == bb_gp_id)
+            .cloned()
+            .expect("bitbucket entry in gitProvider.getAll");
+        assert_eq!(bb_entry["bitbucket"]["isConfigured"], true);
+
+        // 8. Bitbucket cross-org NOT_FOUND + shared member FORBIDDEN on update + owner update redacts secrets
+        let bb_cross = trpc_query(&server, &owner_b, "bitbucket.one", json!({ "bitbucketId": &bb_id })).await;
+        assert_eq!(bb_cross.trpc_error_code(), "NOT_FOUND");
+        let bb_mem_upd = trpc_mutate(
+            &server,
+            &shared_member,
+            "bitbucket.update",
+            json!({ "bitbucketId": &bb_id, "name": "Hijack", "apiToken": "evil" }),
+        )
+        .await;
+        assert_eq!(bb_mem_upd.trpc_error_code(), "FORBIDDEN");
+
+        let bb_owner_upd = trpc_mutate(
+            &server,
+            &owner_a,
+            "bitbucket.update",
+            json!({
+                "bitbucketId": &bb_id,
+                "name": "Acme Bitbucket Updated",
+                "apiToken": "bb-api-token-updated"
+            }),
+        )
+        .await;
+        assert_eq!(bb_owner_upd.status, 200, "body: {}", bb_owner_upd.text());
+        assert!(!bb_owner_upd.text().contains("bb-api-token-updated"));
+        assert!(!bb_owner_upd.text().contains(ENCRYPTION_PREFIX));
+        assert!(bb_owner_upd.trpc_data()["apiToken"].is_null());
+
+        // 9. Bitbucket mock HTTP server repo/branch fetch + pagination origin check
+        let bb_repos = fetch_bitbucket_repositories_with_base(&server.services, &bb_id, &mock_base, true)
+            .await
+            .expect("fetch bb repos");
+        assert_eq!(bb_repos.len(), 1);
+        assert_eq!(bb_repos[0]["uuid"], "{repo-1}");
+        assert_eq!(bb_repos[0]["slug"], "bb-app");
+
+        let bb_branches = fetch_bitbucket_branches_with_base(&server.services, &bb_id, "acme-ws", "bb-app", &mock_base, true)
+            .await
+            .expect("fetch bb branches");
+        assert_eq!(bb_branches.len(), 1);
+        assert_eq!(bb_branches[0]["name"], "main");
+        assert_eq!(bb_branches[0]["commit"]["sha"], "bb-sha-1");
+
+        // Pagination `next` pointing to metadata IP must be rejected
+        sqlx::query(
+            r#"UPDATE "bitbucket" SET "bitbucketWorkspaceName" = 'evil-origin' WHERE "bitbucketId" = $1"#,
+        )
+        .bind(&bb_id)
+        .execute(&server.services.pool)
+        .await
+        .expect("set evil workspace");
+        let evil_err = fetch_bitbucket_repositories_with_base(&server.services, &bb_id, &mock_base, true)
+            .await
+            .expect_err("evil pagination origin must fail");
+        assert_eq!(evil_err.code, dogploy_trpc::TrpcErrorCode::BadRequest);
+
+        mock_handle.abort();
+        server.handle.abort();
+        let pool = server.services.pool.clone();
+        teardown_temp_db(&admin_url, &db_name, pool).await;
+    }
 }

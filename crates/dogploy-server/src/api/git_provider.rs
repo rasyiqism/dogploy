@@ -295,6 +295,20 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                         bb."bitbucketId",
                         bb."bitbucketUsername",
                         (
+                            (
+                                bb."apiToken" IS NOT NULL
+                                AND bb."apiToken" <> ''
+                                AND bb."bitbucketEmail" IS NOT NULL
+                                AND bb."bitbucketEmail" <> ''
+                            )
+                            OR (
+                                bb."appPassword" IS NOT NULL
+                                AND bb."appPassword" <> ''
+                                AND bb."bitbucketUsername" IS NOT NULL
+                                AND bb."bitbucketUsername" <> ''
+                            )
+                        ) AS "bitbucketIsConfigured",
+                        (
                             bb."appPassword" IS NOT NULL
                             AND bb."appPassword" <> ''
                             AND (bb."apiToken" IS NULL OR bb."apiToken" = '')
@@ -363,7 +377,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                             "bitbucket": bitbucket_id.map(|id| json!({
                                 "bitbucketId": id,
                                 "bitbucketUsername": r.get::<Option<String>, _>("bitbucketUsername"),
-                                "isConfigured": false,
+                                "isConfigured": r.get::<Option<bool>, _>("bitbucketIsConfigured").unwrap_or(false),
                                 "isDeprecated": r.get::<Option<bool>, _>("bitbucketIsDeprecated").unwrap_or(false),
                             })),
                             "gitea": gitea_id.map(|id| json!({
