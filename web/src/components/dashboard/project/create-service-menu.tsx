@@ -13,6 +13,7 @@ import {
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
+import { PHASE_FLAGS } from "~/lib/phase-flags";
 import { api } from "~/utils/api";
 
 interface Props {
@@ -47,11 +48,13 @@ export const CreateServiceMenu = ({
 					projectName={projectName}
 					onClose={close}
 				/>
-				<AddDatabase
-					environmentId={environmentId}
-					projectName={projectName}
-					onClose={close}
-				/>
+				{PHASE_FLAGS.managedDatabases && (
+					<AddDatabase
+						environmentId={environmentId}
+						projectName={projectName}
+						onClose={close}
+					/>
+				)}
 				<AddCompose
 					environmentId={environmentId}
 					projectName={projectName}

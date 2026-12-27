@@ -9,6 +9,7 @@ import { AssignNetworks } from "~/components/dashboard/networks/assign-networks"
 import { ShowCustomCommand } from "~/components/dashboard/postgres/advanced/show-custom-command";
 import { RebuildDatabase } from "~/components/dashboard/shared/rebuild-database";
 import { TransferService } from "~/components/dashboard/shared/transfer-service";
+import { PHASE_FLAGS } from "~/lib/phase-flags";
 import { api } from "~/utils/api";
 import { DATABASES } from "./databases";
 import { ServiceMonitoring } from "./service-monitoring";
@@ -92,7 +93,7 @@ export const DatabasePanel = ({ service, type }: Props) => {
 					content: (
 						<>
 							<ShowCustomCommand id={service.id} type={type} />
-							{type !== "libsql" && (
+							{PHASE_FLAGS.clusterSwarm && type !== "libsql" && (
 								<ShowClusterSettings id={service.id} type={type} />
 							)}
 							<ShowResources id={service.id} type={type} />

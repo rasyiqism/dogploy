@@ -22,6 +22,7 @@ import { UpdateApplication } from "~/components/dashboard/application/update-app
 import { ShowVolumeBackups } from "~/components/dashboard/application/volume-backups/show-volume-backups";
 import { AssignNetworks } from "~/components/dashboard/networks/assign-networks";
 import { TransferService } from "~/components/dashboard/shared/transfer-service";
+import { PHASE_FLAGS } from "~/lib/phase-flags";
 import { api } from "~/utils/api";
 import { ServiceMonitoring } from "./service-monitoring";
 import { ServicePanel } from "./service-panel";
@@ -154,7 +155,9 @@ export const ApplicationPanel = ({ service }: { service: CanvasService }) => {
 							<AddCommand applicationId={applicationId} />
 							<ShowResources id={applicationId} type="application" />
 							<ShowHighAvailability applicationId={applicationId} />
-							<ShowClusterSettings id={applicationId} type="application" />
+							{PHASE_FLAGS.clusterSwarm && (
+								<ShowClusterSettings id={applicationId} type="application" />
+							)}
 						</>
 					),
 				},
@@ -169,7 +172,7 @@ export const ApplicationPanel = ({ service }: { service: CanvasService }) => {
 					id: "preview-deployments",
 					label: "Preview deployments",
 					settings: true,
-					hidden: !permissions?.deployment.read,
+					hidden: !PHASE_FLAGS.previews || !permissions?.deployment.read,
 					content: <ShowPreviewDeployments applicationId={applicationId} />,
 				},
 				{

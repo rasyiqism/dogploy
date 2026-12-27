@@ -13,6 +13,7 @@ import { AddCompose } from "~/components/dashboard/project/add-compose";
 import { AddDatabase } from "~/components/dashboard/project/add-database";
 import { AddImport } from "~/components/dashboard/project/add-import";
 import { AddTemplate } from "~/components/dashboard/project/add-template";
+import { PHASE_FLAGS } from "~/lib/phase-flags";
 import { api } from "~/utils/api";
 
 interface Props {
@@ -44,7 +45,13 @@ export const EmptyCanvas = ({ environmentId, projectName }: Props) => {
 				</div>
 				{canCreate && (
 					<>
-						<div className="grid gap-3 sm:grid-cols-3">
+						<div
+							className={
+								PHASE_FLAGS.managedDatabases
+									? "grid gap-3 sm:grid-cols-3"
+									: "grid gap-3 sm:grid-cols-2"
+							}
+						>
 							<AddApplication
 								environmentId={environmentId}
 								projectName={projectName}
@@ -56,17 +63,19 @@ export const EmptyCanvas = ({ environmentId, projectName }: Props) => {
 									/>
 								}
 							/>
-							<AddDatabase
-								environmentId={environmentId}
-								projectName={projectName}
-								trigger={
-									<ServiceCard
-										icon={Database}
-										title="Database"
-										description="Postgres, MySQL, MariaDB, Mongo, Redis or libSQL."
-									/>
-								}
-							/>
+							{PHASE_FLAGS.managedDatabases && (
+								<AddDatabase
+									environmentId={environmentId}
+									projectName={projectName}
+									trigger={
+										<ServiceCard
+											icon={Database}
+											title="Database"
+											description="Postgres, MySQL, MariaDB, Mongo, Redis or libSQL."
+										/>
+									}
+								/>
+							)}
 							<AddCompose
 								environmentId={environmentId}
 								projectName={projectName}

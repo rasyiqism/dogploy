@@ -29,7 +29,7 @@ import {
 
 const getWsUrl = () => {
 	const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-	return `${protocol}${window.location.host}/drawer-logs`;
+	return `${protocol}//${window.location.host}/drawer-logs`;
 };
 
 let wsClientSingleton: ReturnType<typeof createWSClient> | null = null;
