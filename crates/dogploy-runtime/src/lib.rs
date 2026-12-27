@@ -9,7 +9,8 @@ use thiserror::Error;
 
 pub use docker::{
     ContainerSummary, DockerClient, DockerCredentials, ImageSummary, Network, NetworkSummary,
-    Service, ServiceSpec, SystemDataUsageResponse, Volume, VolumeSummary,
+    Service, ServiceSpec, ServiceSpecMode, ServiceSpecModeReplicated, SystemDataUsageResponse,
+    TaskSpec, TaskSpecContainerSpec, Volume, VolumeSummary,
 };
 pub use paths::{BasePaths, DEFAULT_BASE_PATH};
 pub use shell::{shell_join, shell_quote};

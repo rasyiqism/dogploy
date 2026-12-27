@@ -149,14 +149,18 @@ async fn run_serve(args: ServeArgs) -> Result<(), ServerError> {
             None
         }
     };
+    let deployer_cipher = FieldCipher::new(&cfg.secrets, Some(&backup_key_path))?;
+    let paths = BasePaths::new(cfg.base_path.clone());
+    let deployer_deps = dogploy_server::deployer::DeployerDeps::new(
+        pool.clone(),
+        deployer_cipher,
+        ssh.clone(),
+        docker.clone(),
+        paths.clone(),
+    );
     let queue = DeploymentQueue::new(
         Arc::new(|_| 1),
-        Arc::new(|job| {
-            Box::pin(async move {
-                tracing::warn!(job_id = %job.id, "deployment processor is not yet wired");
-                Err("Deployment processor is not yet implemented".to_owned())
-            })
-        }),
+        dogploy_server::deployer::make_processor(deployer_deps),
     );
     let services = Arc::new(AppServices::new(
         pool,
@@ -165,7 +169,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), ServerError> {
         docker,
         queue,
         auth,
-        BasePaths::new(cfg.base_path.clone()),
+        paths,
         cfg.trust_proxy,
     ));
     let trpc = Arc::new(build_trpc_router(Arc::clone(&services)));

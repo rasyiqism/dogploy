@@ -8,7 +8,8 @@ const DEFAULT_SOCKET_TIMEOUT_SECS: u64 = 120;
 
 pub use bollard::auth::DockerCredentials;
 pub use bollard::models::{
-    ContainerSummary, ImageSummary, Network, Service, ServiceSpec, SystemDataUsageResponse, Volume,
+    ContainerSummary, ImageSummary, Network, Service, ServiceSpec, ServiceSpecMode,
+    ServiceSpecModeReplicated, SystemDataUsageResponse, TaskSpec, TaskSpecContainerSpec, Volume,
 };
 
 /// Alias for [`bollard::models::Volume`] returned by `list_volumes`.

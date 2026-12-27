@@ -258,13 +258,34 @@ async fn sync_app_traefik_yaml(
     app_name: &str,
     server_id: Option<&str>,
 ) {
+    sync_app_traefik_yaml_with_deps(
+        &services.pool,
+        &services.cipher,
+        &services.ssh,
+        &services.paths,
+        application_id,
+        app_name,
+        server_id,
+    )
+    .await;
+}
+
+pub(crate) async fn sync_app_traefik_yaml_with_deps(
+    pool: &dogploy_db::PgPool,
+    cipher: &dogploy_crypto::FieldCipher,
+    ssh: &dogploy_runtime::SshPool,
+    paths: &dogploy_runtime::BasePaths,
+    application_id: &str,
+    app_name: &str,
+    server_id: Option<&str>,
+) {
     let rows = match sqlx::query(
         &format!(
             r#"SELECT {DOMAIN_COLS} FROM "domain" WHERE "applicationId" = $1 AND "enabled" = true ORDER BY "uniqueConfigKey" ASC"#
         ),
     )
     .bind(application_id)
-    .fetch_all(&services.pool)
+    .fetch_all(pool)
     .await
     {
         Ok(r) => r,
@@ -274,16 +295,16 @@ async fn sync_app_traefik_yaml(
         }
     };
 
-    let dynamic_dir = services.paths.dynamic_traefik_path();
+    let dynamic_dir = paths.dynamic_traefik_path();
     let file_name = format!("{app_name}.yml");
 
     if rows.is_empty() {
         if let Some(sid) = server_id {
-            if let Ok(Some(target)) = load_server_target_unchecked(services, sid).await {
+            if let Ok(Some(target)) = load_server_target_with_deps(pool, cipher, sid).await {
                 let remote_path = format!("/etc/dokploy/traefik/dynamic/{file_name}");
                 if let Ok(q_path) = shell_quote(&remote_path) {
                     let cmd = format!("rm -f {q_path}");
-                    if let Err(err) = services.ssh.exec(&target, &cmd).await {
+                    if let Err(err) = ssh.exec(&target, &cmd).await {
                         tracing::warn!(error = %err, server_id = %sid, "failed to remove remote Traefik YAML");
                     }
                 }
@@ -330,7 +351,7 @@ async fn sync_app_traefik_yaml(
         r#"SELECT "uniqueConfigKey", "regex", "replacement", "permanent" FROM "redirect" WHERE "applicationId" = $1 ORDER BY "uniqueConfigKey" ASC"#,
     )
     .bind(application_id)
-    .fetch_all(&services.pool)
+    .fetch_all(pool)
     .await
     .unwrap_or_default()
     .into_iter()
@@ -346,7 +367,7 @@ async fn sync_app_traefik_yaml(
         r#"SELECT "username", "password" FROM "security" WHERE "applicationId" = $1 ORDER BY "securityId" ASC"#,
     )
     .bind(application_id)
-    .fetch_all(&services.pool)
+    .fetch_all(pool)
     .await
     .unwrap_or_default();
 
@@ -375,13 +396,12 @@ async fn sync_app_traefik_yaml(
     };
 
     if let Some(sid) = server_id {
-        if let Ok(Some(target)) = load_server_target_unchecked(services, sid).await {
+        if let Ok(Some(target)) = load_server_target_with_deps(pool, cipher, sid).await {
             let remote_dir = "/etc/dokploy/traefik/dynamic";
             let remote_path = format!("{remote_dir}/{file_name}");
             if let (Ok(q_dir), Ok(q_path)) = (shell_quote(remote_dir), shell_quote(&remote_path)) {
                 let cmd = format!("mkdir -p {q_dir} && cat > {q_path}");
-                if let Err(err) = services
-                    .ssh
+                if let Err(err) = ssh
                     .exec_with_stdin(&target, &cmd, yaml.as_bytes())
                     .await
                 {
@@ -401,8 +421,9 @@ async fn sync_app_traefik_yaml(
     }
 }
 
-async fn load_server_target_unchecked(
-    services: &AppServices,
+async fn load_server_target_with_deps(
+    pool: &dogploy_db::PgPool,
+    cipher: &dogploy_crypto::FieldCipher,
     server_id: &str,
 ) -> Result<Option<SshTarget>, TrpcError> {
     let row = sqlx::query(
@@ -415,7 +436,7 @@ async fn load_server_target_unchecked(
         "#,
     )
     .bind(server_id)
-    .fetch_optional(&services.pool)
+    .fetch_optional(pool)
     .await
     .map_err(map_db_err)?;
 
@@ -426,7 +447,7 @@ async fn load_server_target_unchecked(
     let Some(enc) = enc.filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let Ok(pem) = services.cipher.decrypt(&enc) else {
+    let Ok(pem) = cipher.decrypt(&enc) else {
         return Ok(None);
     };
     let Ok(port) = u16::try_from(row.get::<i32, _>("port")) else {

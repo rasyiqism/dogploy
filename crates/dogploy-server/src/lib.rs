@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod config;
+pub mod deployer;
 pub mod headers;
 pub mod routes;
 pub mod spa;
