@@ -297,11 +297,21 @@ pub(crate) async fn is_sso_enforced(pool: &PgPool) -> Result<bool, AuthError> {
     Ok(enforced.unwrap_or(false))
 }
 
-async fn has_owner_member(pool: &PgPool) -> Result<bool, AuthError> {
-    let exists: bool =
-        sqlx::query_scalar(r#"SELECT EXISTS (SELECT 1 FROM "member" WHERE "role" = 'owner')"#)
-            .fetch_one(pool)
-            .await?;
+async fn is_instance_initialized<'e, E>(executor: E) -> Result<bool, AuthError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let exists: bool = sqlx::query_scalar(
+        r#"
+        SELECT (
+            EXISTS (SELECT 1 FROM "member" WHERE "role" = 'owner')
+            OR EXISTS (SELECT 1 FROM "user")
+            OR EXISTS (SELECT 1 FROM "webServerSettings" WHERE "instanceOwnerId" IS NOT NULL)
+        )
+        "#,
+    )
+    .fetch_one(executor)
+    .await?;
     Ok(exists)
 }
 
@@ -319,7 +329,7 @@ pub(crate) async fn sign_up_first_owner(
     if is_sso_enforced(pool).await? {
         return Err(AuthError::SsoEnforced);
     }
-    if has_owner_member(pool).await? {
+    if is_instance_initialized(pool).await? {
         return Err(AuthError::RegistrationDisabled);
     }
 
@@ -347,11 +357,7 @@ pub(crate) async fn sign_up_first_owner(
         return Err(AuthError::SsoEnforced);
     }
 
-    let owner_exists: bool =
-        sqlx::query_scalar(r#"SELECT EXISTS (SELECT 1 FROM "member" WHERE "role" = 'owner')"#)
-            .fetch_one(&mut *tx)
-            .await?;
-    if owner_exists {
+    if is_instance_initialized(&mut *tx).await? {
         return Err(AuthError::RegistrationDisabled);
     }
 
@@ -436,11 +442,11 @@ pub(crate) async fn sign_up_first_owner(
     .await?;
 
     if let Some(id) = settings_id {
-        sqlx::query(
+        let updated = sqlx::query(
             r#"
             UPDATE "webServerSettings"
             SET "instanceOwnerId" = $1, "updated_at" = $2
-            WHERE "id" = $3
+            WHERE "id" = $3 AND "instanceOwnerId" IS NULL
             "#,
         )
         .bind(&user_id)
@@ -448,6 +454,9 @@ pub(crate) async fn sign_up_first_owner(
         .bind(id)
         .execute(&mut *tx)
         .await?;
+        if updated.rows_affected() != 1 {
+            return Err(AuthError::RegistrationDisabled);
+        }
     } else {
         sqlx::query(
             r#"

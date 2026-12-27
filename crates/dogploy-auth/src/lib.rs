@@ -100,7 +100,10 @@ pub async fn resolve_session(
 ) -> Result<Option<AuthSession>, AuthError> {
     validate_secret(&state.secret)?;
 
-    if let Some(api_key) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+    if let Some(raw_header) = headers.get("x-api-key") {
+        let Ok(api_key) = raw_header.to_str() else {
+            return Ok(None);
+        };
         return find_session_by_api_key(&state.pool, api_key.trim()).await;
     }
 

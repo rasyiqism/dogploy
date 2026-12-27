@@ -366,6 +366,20 @@ async fn test_resolve_session_expired_row_returns_none() {
     assert_eq!(resolved.active_organization_id.as_deref(), Some(org_id));
     assert!(resolved.two_factor_enabled);
 
+    // Non-UTF-8 x-api-key must fail closed instead of falling through to a valid session cookie.
+    let mut mixed_headers = valid_headers.clone();
+    mixed_headers.insert(
+        "x-api-key",
+        HeaderValue::from_bytes(b"\xff\xfe").expect("non-utf8 header value"),
+    );
+    assert!(
+        resolve_session(&state, &mixed_headers)
+            .await
+            .expect("resolve non-utf8 x-api-key")
+            .is_none(),
+        "non-utf8 x-api-key must fail closed and not fall through to cookie auth"
+    );
+
     // Mutated legacy secret must fail closed
     let bad_state = AuthState {
         pool: pool.clone(),
@@ -698,4 +712,101 @@ async fn test_sign_up_sign_in_get_session_set_active_org_sign_out_roundtrip() {
     .await;
     assert_eq!(res.status, 400);
     assert_eq!(res.json()["error"], "access_denied");
+}
+
+#[tokio::test]
+async fn test_onboarding_refused_when_user_or_instance_owner_exists() {
+    let Some((pool, _guard)) = setup_migrated_pool("onboarding_guard").await else {
+        eprintln!("skipping postgres test: TEST_DATABASE_URL not set");
+        return;
+    };
+
+    let state = Arc::new(AuthState::new(pool.clone(), TEST_SECRET, false).expect("state"));
+    let app = Router::new().nest("/api/auth", auth_router(state));
+
+    let now = Utc::now().naive_utc();
+    let existing_user_id = "existing-user-no-owner";
+    sqlx::query(
+        r#"INSERT INTO "user" ("id", "firstName", "lastName", "createdAt", "created_at", "email", "email_verified", "updated_at", "role")
+           VALUES ($1, 'Existing', 'User', $2, $3, 'existing@example.com', true, $3, 'user')"#,
+    )
+    .bind(existing_user_id)
+    .bind(Utc::now().to_rfc3339())
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("insert existing user");
+
+    sqlx::query(
+        r#"INSERT INTO "webServerSettings" ("id", "instanceOwnerId", "created_at", "updated_at")
+           VALUES ('settings-1', NULL, $1, $1)"#,
+    )
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("insert settings with null instanceOwnerId");
+
+    // Existing user row with no 'owner' member must block onboarding.
+    let res = send_request(
+        &app,
+        "POST",
+        "/api/auth/sign-up/email",
+        None,
+        Some(json!({
+            "email": "attacker@example.com",
+            "password": TEST_PASSWORD,
+            "name": "Attacker"
+        })),
+    )
+    .await;
+    assert_eq!(res.status, 403, "expected 403 when user already exists: {}", res.body);
+    let user_count: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "user""#)
+        .fetch_one(&pool)
+        .await
+        .expect("count users");
+    assert_eq!(user_count, 1);
+    let owner_id: Option<String> =
+        sqlx::query_scalar(r#"SELECT "instanceOwnerId" FROM "webServerSettings" WHERE "id" = 'settings-1'"#)
+            .fetch_one(&pool)
+            .await
+            .expect("fetch instanceOwnerId");
+    assert_eq!(owner_id, None);
+
+    // Non-NULL instanceOwnerId must also block onboarding and stay untouched.
+    sqlx::query(
+        r#"UPDATE "webServerSettings" SET "instanceOwnerId" = $1 WHERE "id" = 'settings-1'"#,
+    )
+    .bind(existing_user_id)
+    .execute(&pool)
+    .await
+    .expect("set instanceOwnerId");
+
+    let res = send_request(
+        &app,
+        "POST",
+        "/api/auth/sign-up/email",
+        None,
+        Some(json!({
+            "email": "attacker2@example.com",
+            "password": TEST_PASSWORD,
+            "name": "Attacker2"
+        })),
+    )
+    .await;
+    assert_eq!(
+        res.status, 403,
+        "expected 403 when instanceOwnerId is already set: {}",
+        res.body
+    );
+    let user_count: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "user""#)
+        .fetch_one(&pool)
+        .await
+        .expect("count users");
+    assert_eq!(user_count, 1);
+    let owner_id: Option<String> =
+        sqlx::query_scalar(r#"SELECT "instanceOwnerId" FROM "webServerSettings" WHERE "id" = 'settings-1'"#)
+            .fetch_one(&pool)
+            .await
+            .expect("fetch instanceOwnerId");
+    assert_eq!(owner_id.as_deref(), Some(existing_user_id));
 }
