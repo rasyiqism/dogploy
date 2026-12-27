@@ -1003,7 +1003,7 @@ mod pg_integration {
     #[tokio::test]
     async fn gitlab_and_bitbucket_security_rbac_ssrf_and_mock_http_flow() {
         use axum::extract::{Path, Query};
-        use axum::routing::get;
+        use axum::routing::{get, post};
         use axum::{http::HeaderMap, Json, Router};
         use dogploy_server::api::bitbucket::{
             fetch_bitbucket_branches_with_base, fetch_bitbucket_repositories_with_base,
@@ -1024,6 +1024,27 @@ mod pg_integration {
 
         // Spawn local mock GitLab & Bitbucket HTTP server on 127.0.0.1:0
         let mock_app = Router::new()
+            .route(
+                "/oauth/token",
+                post(|body: String| async move {
+                    if !body.contains("grant_type=refresh_token")
+                        || !body.contains("refresh_token=gl-refresh-plain")
+                    {
+                        return (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": "invalid_grant" })),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({
+                            "access_token": "gl-access-refreshed",
+                            "refresh_token": "gl-refresh-refreshed",
+                            "expires_in": 7200
+                        })),
+                    )
+                }),
+            )
             .route(
                 "/api/v4/projects",
                 get(|headers: HeaderMap, Query(params): Query<HashMap<String, String>>| async move {
@@ -1051,6 +1072,12 @@ mod pg_integration {
                                 "name": "excluded-repo",
                                 "path_with_namespace": "team-x/excluded-repo",
                                 "namespace": { "path": "team-x", "full_path": "team-x", "kind": "group" }
+                            },
+                            {
+                                "id": 13,
+                                "name": "sibling-prefix-repo",
+                                "path_with_namespace": "team-x-other/sibling",
+                                "namespace": { "path": "team-x-other", "full_path": "team-x-other", "kind": "group" }
                             }
                         ])
                     } else {
@@ -1063,7 +1090,7 @@ mod pg_integration {
                 "/api/v4/projects/{id}/repository/branches",
                 get(|headers: HeaderMap, Path(id): Path<i64>, Query(params): Query<HashMap<String, String>>| async move {
                     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
-                    if auth != "Bearer gl-access-plain" || id != 11 {
+                    if (auth != "Bearer gl-access-plain" && auth != "Bearer gl-access-refreshed") || id != 11 {
                         return (axum::http::StatusCode::NOT_FOUND, Json(json!([])));
                     }
                     let page = params.get("page").map(String::as_str).unwrap_or("1");
@@ -1254,6 +1281,53 @@ mod pg_integration {
         .await;
         assert_eq!(gl_test.status, 200, "body: {}", gl_test.text());
         assert_eq!(gl_test.trpc_data(), json!("Found 2 repositories"));
+
+        // 4b. Regression: expired GitLab token refreshes during getGitlabBranches and persists encrypted tokens
+        let expired_at = (Utc::now().timestamp() - 120) as i32;
+        sqlx::query(
+            r#"UPDATE "gitlab" SET "expires_at" = $1 WHERE "gitlabId" = $2"#,
+        )
+        .bind(expired_at)
+        .bind(&gl_id)
+        .execute(&server.services.pool)
+        .await
+        .expect("expire gitlab token");
+
+        let gl_branches_refreshed = trpc_query(
+            &server,
+            &owner_a,
+            "gitlab.getGitlabBranches",
+            json!({ "gitlabId": &gl_id, "id": 11, "owner": "team-x", "repo": "beta" }),
+        )
+        .await;
+        assert_eq!(
+            gl_branches_refreshed.status, 200,
+            "body: {}",
+            gl_branches_refreshed.text()
+        );
+        assert_eq!(gl_branches_refreshed.trpc_data().as_array().unwrap().len(), 2);
+
+        let refreshed_row = sqlx::query(
+            r#"SELECT "access_token", "refresh_token", "expires_at" FROM "gitlab" WHERE "gitlabId" = $1"#,
+        )
+        .bind(&gl_id)
+        .fetch_one(&server.services.pool)
+        .await
+        .expect("fetch refreshed gitlab row");
+        let stored_access_ref: String = refreshed_row.get("access_token");
+        let stored_refresh_ref: String = refreshed_row.get("refresh_token");
+        let stored_exp_ref: i32 = refreshed_row.get("expires_at");
+        assert!(stored_access_ref.starts_with(ENCRYPTION_PREFIX));
+        assert!(stored_refresh_ref.starts_with(ENCRYPTION_PREFIX));
+        assert_eq!(
+            server.services.cipher.decrypt(&stored_access_ref).unwrap(),
+            "gl-access-refreshed"
+        );
+        assert_eq!(
+            server.services.cipher.decrypt(&stored_refresh_ref).unwrap(),
+            "gl-refresh-refreshed"
+        );
+        assert!(stored_exp_ref > Utc::now().timestamp() as i32);
 
         // 5. GitLab cross-org NOT_FOUND + shared member FORBIDDEN on update + SSRF on update
         let gl_cross = trpc_query(&server, &owner_b, "gitlab.one", json!({ "gitlabId": &gl_id })).await;

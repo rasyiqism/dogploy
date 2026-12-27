@@ -438,7 +438,7 @@ fn filter_gitlab_projects(projects: Vec<Value>, group_name: Option<&str>) -> Vec
     let group_prefixes: Vec<String> = group_trimmed
         .map(|g| {
             g.split(',')
-                .map(|part| part.trim().to_ascii_lowercase())
+                .map(|part| part.trim().trim_end_matches('/').to_ascii_lowercase())
                 .filter(|s| !s.is_empty())
                 .collect()
         })
@@ -454,9 +454,9 @@ fn filter_gitlab_projects(projects: Vec<Value>, group_name: Option<&str>) -> Vec
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                group_prefixes
-                    .iter()
-                    .any(|prefix| full_path.starts_with(prefix.as_str()))
+                group_prefixes.iter().any(|prefix| {
+                    full_path == *prefix || full_path.starts_with(&format!("{prefix}/"))
+                })
             } else {
                 ns.and_then(|n| n.get("kind")).and_then(Value::as_str) == Some("user")
             }
@@ -842,7 +842,8 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 )
                 .await?;
 
-                let creds = load_gitlab_credentials(&services, &gitlab_id).await?;
+                let mut creds = load_gitlab_credentials(&services, &gitlab_id).await?;
+                refresh_gitlab_token_if_expired(&services, &mut creds).await?;
                 let path = format!("/api/v4/projects/{project_id}/repository/branches");
                 let branches = gitlab_get_paginated(&creds, &path).await?;
                 Ok(Value::Array(branches))
