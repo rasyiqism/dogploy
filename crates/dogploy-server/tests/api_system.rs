@@ -1604,3 +1604,274 @@ async fn server_security_all_12_procedures_and_security_guards() {
     server_handle.abort();
     teardown_temp_db(&admin_url, &db_name, pool).await;
 }
+
+#[tokio::test]
+async fn settings_batch1_status_rbac_redaction_and_traefik_confinement() {
+    let admin_url = match std::env::var("TEST_DATABASE_URL") {
+        Ok(v) if !v.is_empty() => v,
+        _ => {
+            eprintln!("skipping settings_batch1_status_rbac_redaction_and_traefik_confinement: TEST_DATABASE_URL not set");
+            return;
+        }
+    };
+
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let (addr, services, server_handle) = spawn_test_server(pool.clone()).await;
+
+    // 1. Public flags & health before any owner exists.
+    let health = trpc_query(&addr, "settings.health", None, None).await;
+    assert_eq!(health.status, 200, "{}", health.text());
+    assert_eq!(health.trpc_data(), json!({ "status": "ok" }));
+
+    let is_cloud = trpc_query(&addr, "settings.isCloud", None, None).await;
+    assert_eq!(is_cloud.status, 200, "{}", is_cloud.text());
+    assert_eq!(is_cloud.trpc_data(), json!(false));
+
+    let demo = trpc_query(&addr, "settings.demo", None, None).await;
+    assert_eq!(demo.status, 200, "{}", demo.text());
+    assert_eq!(demo.trpc_data(), json!(false));
+
+    let posthog = trpc_query(&addr, "settings.getPostHogConfig", None, None).await;
+    assert_eq!(posthog.status, 200, "{}", posthog.text());
+    assert!(posthog.trpc_data().is_null());
+
+    let admin_present_before = trpc_query(&addr, "settings.isAdminPresent", None, None).await;
+    assert_eq!(admin_present_before.status, 200, "{}", admin_present_before.text());
+    assert_eq!(admin_present_before.trpc_data(), json!(false));
+
+    // Seed org, owner, plain member, and member with traefikFiles read permission.
+    seed_user(&pool, "set_owner", "set-owner@example.com").await;
+    seed_user(&pool, "set_member", "set-member@example.com").await;
+    seed_user(&pool, "set_traefik_member", "set-traefik@example.com").await;
+    seed_org(&pool, "set_org", "Settings Org", "settings-org", "set_owner").await;
+
+    let c_owner = seed_member_session(&pool, "set_owner", "set_org", "owner", &[]).await;
+    let c_member = seed_member_session(&pool, "set_member", "set_org", "member", &[]).await;
+    let c_traefik =
+        seed_member_session(&pool, "set_traefik_member", "set_org", "member", &[]).await;
+    sqlx::query(r#"UPDATE "member" SET "canAccessToTraefikFiles" = true WHERE "user_id" = 'set_traefik_member'"#)
+        .execute(&pool)
+        .await
+        .expect("grant traefikFiles");
+
+    // Seed project so isUserSubscribed must STILL be false for self-hosted OSS.
+    seed_project_env(&pool, "set_org", "set_proj", "Proj", "set_env", "prod").await;
+
+    let admin_present_after = trpc_query(&addr, "settings.isAdminPresent", None, None).await;
+    assert_eq!(admin_present_after.status, 200);
+    assert_eq!(admin_present_after.trpc_data(), json!(true));
+
+    // Seed webServerSettings with sensitive values that must never leak.
+    sqlx::query(r#"DELETE FROM "webServerSettings""#)
+        .execute(&pool)
+        .await
+        .expect("clear default webServerSettings");
+    sqlx::query(
+        r#"INSERT INTO "webServerSettings" (
+               "id", "serverIp", "host", "https", "certificateType",
+               "sshPrivateKey", "agentConfig", "enableDockerCleanup", "logCleanupCron"
+           ) VALUES (
+               'ws_1', '203.0.113.42', 'panel.example.com', true, 'letsencrypt',
+               'enc:v1:super-secret-ssh-ciphertext',
+               '{"token":"super-secret-agent-token","interval":60,"retentionDays":30,"thresholds":{"cpu":0,"memory":0}}'::jsonb,
+               true, '0 0 * * *'
+           )"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed webServerSettings");
+
+    // 2. Protected & self-hosted endpoints.
+    let unauth = trpc_query(&addr, "settings.getWebServerSettings", None, None).await;
+    assert_eq!(unauth.trpc_error_code(), "UNAUTHORIZED");
+
+    let subscribed = trpc_query(&addr, "settings.isUserSubscribed", None, Some(&c_owner)).await;
+    assert_eq!(subscribed.status, 200, "{}", subscribed.text());
+    assert_eq!(subscribed.trpc_data(), json!(false));
+
+    let version = trpc_query(&addr, "settings.getDokployVersion", None, Some(&c_owner)).await;
+    assert_eq!(version.status, 200, "{}", version.text());
+    assert!(!version.trpc_data().as_str().unwrap_or_default().is_empty());
+
+    let release_tag = trpc_query(&addr, "settings.getReleaseTag", None, Some(&c_owner)).await;
+    assert_eq!(release_tag.status, 200, "{}", release_tag.text());
+    assert!(!release_tag.trpc_data().as_str().unwrap_or_default().is_empty());
+
+    let update_data = trpc_mutate(&addr, "settings.getUpdateData", None, Some(&c_owner)).await;
+    assert_eq!(update_data.status, 200, "{}", update_data.text());
+    assert_eq!(update_data.trpc_data()["updateAvailable"], json!(false));
+
+    let cloud_ips = trpc_query(&addr, "settings.getDokployCloudIps", None, Some(&c_owner)).await;
+    assert_eq!(cloud_ips.status, 200, "{}", cloud_ips.text());
+    assert_eq!(cloud_ips.trpc_data(), json!([]));
+
+    let ip = trpc_query(&addr, "settings.getIp", None, Some(&c_owner)).await;
+    assert_eq!(ip.status, 200, "{}", ip.text());
+    assert_eq!(ip.trpc_data(), json!("203.0.113.42"));
+
+    let log_status = trpc_query(&addr, "settings.getLogCleanupStatus", None, Some(&c_owner)).await;
+    assert_eq!(log_status.status, 200, "{}", log_status.text());
+    assert_eq!(log_status.trpc_data()["cronExpression"], json!("0 0 * * *"));
+
+    // 3. getWebServerSettings redaction.
+    let ws = trpc_query(&addr, "settings.getWebServerSettings", None, Some(&c_owner)).await;
+    assert_eq!(ws.status, 200, "{}", ws.text());
+    let ws_raw = ws.text();
+    for forbidden in [
+        "sshPrivateKey",
+        "agentConfig",
+        "enc:v1:",
+        "super-secret-ssh-ciphertext",
+        "super-secret-agent-token",
+    ] {
+        assert!(!ws_raw.contains(forbidden), "leaked secret field/value {forbidden} in {ws_raw}");
+    }
+    let ws_d = ws.trpc_data();
+    assert_eq!(ws_d["serverIp"], json!("203.0.113.42"));
+    assert_eq!(ws_d["host"], json!("panel.example.com"));
+
+    // 4. Prepare local traefik files + an outside secret + symlink escape.
+    let traefik_dir = services.paths.traefik_path();
+    let dynamic_dir = services.paths.dynamic_traefik_path();
+    std::fs::create_dir_all(&dynamic_dir).expect("mkdir dynamic");
+    let main_yml = traefik_dir.join("traefik.yml");
+    let app_yml = dynamic_dir.join("app.yml");
+    let dokploy_yml = dynamic_dir.join("dokploy.yml");
+    let mw_yml = dynamic_dir.join("middlewares.yml");
+    std::fs::write(&main_yml, "accessLog:\n  filePath: /etc/dokploy/traefik/dynamic/access.log\n").expect("write traefik.yml");
+    std::fs::write(&app_yml, "http:\n  routers: {}\n").expect("write app.yml");
+    std::fs::write(&dokploy_yml, "http:\n  services: {}\n").expect("write dokploy.yml");
+    std::fs::write(&mw_yml, "http:\n  middlewares: {}\n").expect("write middlewares.yml");
+    let outside_secret = services.paths.base_path.join("outside-secret.txt");
+    std::fs::write(&outside_secret, "TOP_SECRET_OUTSIDE").expect("write outside secret");
+    let symlink_path = dynamic_dir.join("escape.yml");
+    let _ = std::fs::remove_file(&symlink_path);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_secret, &symlink_path).expect("create symlink");
+
+    // haveActivateRequests sees accessLog.filePath.
+    let active_req = trpc_query(&addr, "settings.haveActivateRequests", None, Some(&c_owner)).await;
+    assert_eq!(active_req.status, 200, "{}", active_req.text());
+    assert_eq!(active_req.trpc_data(), json!(true));
+
+    // Owner can read Traefik configs.
+    let main_cfg = trpc_query(&addr, "settings.readTraefikConfig", None, Some(&c_owner)).await;
+    assert_eq!(main_cfg.status, 200, "{}", main_cfg.text());
+    assert!(main_cfg.trpc_data().as_str().unwrap().contains("accessLog"));
+
+    let ws_cfg = trpc_query(&addr, "settings.readWebServerTraefikConfig", None, Some(&c_owner)).await;
+    assert_eq!(ws_cfg.status, 200, "{}", ws_cfg.text());
+    assert!(ws_cfg.trpc_data().as_str().unwrap().contains("services"));
+
+    let mw_cfg = trpc_query(&addr, "settings.readMiddlewareTraefikConfig", None, Some(&c_owner)).await;
+    assert_eq!(mw_cfg.status, 200, "{}", mw_cfg.text());
+    assert!(mw_cfg.trpc_data().as_str().unwrap().contains("middlewares"));
+
+    // Valid readTraefikFile and readDirectories succeed for owner & traefik member.
+    let dirs = trpc_query(&addr, "settings.readDirectories", None, Some(&c_traefik)).await;
+    assert_eq!(dirs.status, 200, "{}", dirs.text());
+    assert!(dirs.trpc_data().is_array());
+
+    let valid_file = trpc_query(
+        &addr,
+        "settings.readTraefikFile",
+        Some(json!({ "path": "dynamic/app.yml" })),
+        Some(&c_traefik),
+    )
+    .await;
+    assert_eq!(valid_file.status, 200, "{}", valid_file.text());
+    assert!(valid_file.trpc_data().as_str().unwrap().contains("routers"));
+
+    // 5. Path traversal, encoded traversal, NUL byte, absolute escape, and symlink escape MUST fail.
+    for bad_path in [
+        "../outside-secret.txt",
+        "../../etc/passwd",
+        "%2e%2e/outside-secret.txt",
+        "%2e./outside-secret.txt",
+        ".%2e/outside-secret.txt",
+        "dynamic/..%2f..%2foutside-secret.txt",
+        "dynamic/app.yml\0.txt",
+        "/etc/passwd",
+        "dynamic/escape.yml",
+    ] {
+        let res = trpc_query(
+            &addr,
+            "settings.readTraefikFile",
+            Some(json!({ "path": bad_path })),
+            Some(&c_owner),
+        )
+        .await;
+        assert_ne!(res.status, 200, "expected rejection for path {bad_path:?}, got {}", res.text());
+        assert!(
+            !res.text().contains("TOP_SECRET_OUTSIDE"),
+            "leaked outside secret for path {bad_path:?}"
+        );
+    }
+
+    // 6. RBAC denials for member without traefikFiles and for non-admin on admin endpoints.
+    let m_file = trpc_query(
+        &addr,
+        "settings.readTraefikFile",
+        Some(json!({ "path": "dynamic/app.yml" })),
+        Some(&c_member),
+    )
+    .await;
+    assert_eq!(m_file.trpc_error_code(), "FORBIDDEN");
+
+    let m_dirs = trpc_query(&addr, "settings.readDirectories", None, Some(&c_member)).await;
+    assert_eq!(m_dirs.trpc_error_code(), "FORBIDDEN");
+
+    for admin_proc in [
+        "settings.readTraefikConfig",
+        "settings.readWebServerTraefikConfig",
+        "settings.readMiddlewareTraefikConfig",
+        "settings.getDokployCloudIps",
+        "settings.getPanelPortStatus",
+        "settings.certificateConflicts",
+    ] {
+        let res = trpc_query(&addr, admin_proc, None, Some(&c_traefik)).await;
+        assert_eq!(
+            res.trpc_error_code(),
+            "FORBIDDEN",
+            "expected FORBIDDEN for member on {admin_proc}"
+        );
+    }
+
+    let m_clean_q = trpc_mutate(&addr, "settings.cleanAllDeploymentQueue", None, Some(&c_member)).await;
+    assert_eq!(m_clean_q.trpc_error_code(), "FORBIDDEN");
+
+    let m_clean_ssh = trpc_mutate(&addr, "settings.cleanSSHPrivateKey", None, Some(&c_member)).await;
+    assert_eq!(m_clean_ssh.trpc_error_code(), "FORBIDDEN");
+
+    // 7. cleanAllDeploymentQueue & cleanSSHPrivateKey succeed for owner.
+    let clean_q = trpc_mutate(&addr, "settings.cleanAllDeploymentQueue", None, Some(&c_owner)).await;
+    assert_eq!(clean_q.status, 200, "{}", clean_q.text());
+    assert_eq!(clean_q.trpc_data(), json!(true));
+
+    let clean_ssh = trpc_mutate(&addr, "settings.cleanSSHPrivateKey", None, Some(&c_owner)).await;
+    assert_eq!(clean_ssh.status, 200, "{}", clean_ssh.text());
+    assert_eq!(clean_ssh.trpc_data(), json!(true));
+    let remaining_key: Option<String> =
+        sqlx::query_scalar(r#"SELECT "sshPrivateKey" FROM "webServerSettings" WHERE "id" = 'ws_1'"#)
+            .fetch_one(&pool)
+            .await
+            .expect("query sshPrivateKey");
+    assert!(remaining_key.is_none(), "expected sshPrivateKey to be cleared");
+
+    // 8. Verify excluded procedures are NOT registered (501).
+    for excluded in [
+        "settings.updateEnforceSSO",
+        "settings.updateRemoteServersOnly",
+        "settings.pullUpdateImage",
+        "settings.getOpenApiDocument",
+    ] {
+        let res = trpc_query(&addr, excluded, None, Some(&c_owner)).await;
+        assert_eq!(res.status, 501, "expected 501 for excluded {excluded}, got {} {}", res.status, res.text());
+    }
+
+    // Cleanup temp traefik test files.
+    let _ = std::fs::remove_dir_all(&services.paths.base_path);
+
+    server_handle.abort();
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}
