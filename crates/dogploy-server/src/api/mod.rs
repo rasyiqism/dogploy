@@ -11,6 +11,8 @@ pub mod docker_resources;
 pub mod domain;
 pub mod environment;
 pub mod git_http;
+pub mod git_provider;
+pub mod github;
 pub mod mounts;
 pub mod network;
 pub mod org;
@@ -63,6 +65,8 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     patch::register(&mut router, Arc::clone(&services));
     settings::register(&mut router, Arc::clone(&services));
     overview::register(&mut router, Arc::clone(&services));
+    git_provider::register(&mut router, Arc::clone(&services));
+    github::register(&mut router, Arc::clone(&services));
     compose::register(&mut router, Arc::clone(&services));
     application::register(&mut router, services);
     router

@@ -233,3 +233,741 @@ fn decrypt_secret_opt_roundtrips_and_redacts_errors() {
     assert!(!err.message.contains(&enc));
     assert!(!err.message.contains("ghp_super_secret_token"));
 }
+
+// ============================================================================
+// Unit tests for GitHub URL derivation and RS256 JWT signing
+// ============================================================================
+
+#[test]
+fn derive_github_api_url_handles_dotcom_ghe_and_ghes() {
+    use dogploy_server::api::github::{derive_github_api_url, normalize_github_url};
+
+    assert_eq!(
+        normalize_github_url(None).expect("default"),
+        "https://github.com"
+    );
+    assert_eq!(
+        derive_github_api_url(Some("https://github.com")).expect("dotcom"),
+        "https://api.github.com"
+    );
+    assert_eq!(
+        derive_github_api_url(Some("https://www.github.com")).expect("www"),
+        "https://api.github.com"
+    );
+    assert_eq!(
+        derive_github_api_url(Some("https://acme.ghe.com")).expect("ghe"),
+        "https://api.acme.ghe.com"
+    );
+    assert_eq!(
+        derive_github_api_url(Some("git.corp.example.com")).expect("ghes bare"),
+        "https://git.corp.example.com/api/v3"
+    );
+    assert_eq!(
+        derive_github_api_url(Some("https://git.corp.example.com:8443")).expect("ghes port"),
+        "https://git.corp.example.com:8443/api/v3"
+    );
+
+    assert!(normalize_github_url(Some("http://github.com")).is_err());
+    assert!(normalize_github_url(Some("https://user:pass@github.com")).is_err());
+    assert!(normalize_github_url(Some("https://localhost")).is_err());
+}
+
+#[test]
+fn create_github_app_jwt_signs_valid_rs256_token() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    use dogploy_server::api::github::create_github_app_jwt;
+    use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+    use rsa::RsaPrivateKey;
+    use serde_json::Value;
+
+    let mut rng = rand::thread_rng();
+    let key = RsaPrivateKey::new(&mut rng, 2048).expect("generate 2048-bit rsa key");
+    let pem = key
+        .to_pkcs8_pem(LineEnding::LF)
+        .expect("encode pkcs8 pem")
+        .to_string();
+
+    let jwt = create_github_app_jwt(123456, &pem).expect("sign jwt");
+    let parts: Vec<&str> = jwt.split('.').collect();
+    assert_eq!(parts.len(), 3, "JWT must have 3 dot-separated parts");
+
+    let header: Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).expect("header b64"))
+            .expect("header json");
+    assert_eq!(header["alg"], "RS256");
+    assert_eq!(header["typ"], "JWT");
+
+    let payload: Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).expect("payload b64"))
+            .expect("payload json");
+    assert_eq!(payload["iss"], 123456);
+    assert!(payload["exp"].as_i64().unwrap() > payload["iat"].as_i64().unwrap());
+    assert!(!parts[2].is_empty());
+}
+
+// ============================================================================
+// Postgres 16 Integration Tests for gitProvider & github routers
+// ============================================================================
+
+#[cfg(test)]
+mod pg_integration {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    use chrono::{Duration as ChronoDuration, Utc};
+    use dogploy_auth::{sign_session_token, AuthState, SESSION_COOKIE_NAME};
+    use dogploy_crypto::{resolve_secrets, FieldCipher, ENCRYPTION_PREFIX};
+    use dogploy_db::{apply_migrations, connect_pool, load_journal_migrations, DbConfig, PgPool};
+    use dogploy_queue::DeploymentQueue;
+    use dogploy_runtime::{BasePaths, SshPool, SshPoolConfig};
+    use dogploy_server::api::{build_trpc_router, AppServices};
+    use dogploy_server::{build_app, AppState};
+    use serde_json::{json, Value};
+    use sqlx::Row;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    const TEST_SECRET: &str =
+        "api-git-providers-test-secret-do-not-use-in-production-0123456789";
+
+    struct RawResponse {
+        status: u16,
+        body: Vec<u8>,
+    }
+
+    impl RawResponse {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.body).into_owned()
+        }
+
+        fn json(&self) -> Value {
+            serde_json::from_slice(&self.body)
+                .unwrap_or_else(|e| panic!("expected JSON body, got {:?}: {e}", self.text()))
+        }
+
+        fn trpc_data(&self) -> Value {
+            let v = self.json();
+            v.pointer("/result/data/json")
+                .or_else(|| v.pointer("/result/data"))
+                .cloned()
+                .unwrap_or_else(|| panic!("expected tRPC result envelope, got {v}"))
+        }
+
+        fn trpc_error_code(&self) -> String {
+            let v = self.json();
+            v.pointer("/error/json/data/code")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| panic!("expected tRPC error code, got {}", self.text()))
+        }
+    }
+
+    fn replace_database_in_url(base_url: &str, db_name: &str) -> String {
+        let (without_query, query) = match base_url.split_once('?') {
+            Some((prefix, q)) => (prefix, Some(q)),
+            None => (base_url, None),
+        };
+        let Some((authority_and_scheme, _)) = without_query.rsplit_once('/') else {
+            panic!("TEST_DATABASE_URL must contain a database path: {base_url}");
+        };
+        match query {
+            Some(q) => format!("{authority_and_scheme}/{db_name}?{q}"),
+            None => format!("{authority_and_scheme}/{db_name}"),
+        }
+    }
+
+    async fn setup_temp_db(admin_url: &str) -> (String, PgPool) {
+        let admin_pool = connect_pool(&DbConfig {
+            database_url: admin_url.to_owned(),
+            min_connections: 1,
+            max_connections: 2,
+            allow_schema_mismatch: false,
+        })
+        .await
+        .expect("connect to TEST_DATABASE_URL");
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let db_name = format!("dogploy_api_git_{}_{}", std::process::id(), nanos);
+
+        sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
+            .execute(&admin_pool)
+            .await
+            .expect("create temp database");
+        admin_pool.close().await;
+
+        let db_url = replace_database_in_url(admin_url, &db_name);
+        let pool = connect_pool(&DbConfig {
+            database_url: db_url,
+            min_connections: 1,
+            max_connections: 8,
+            allow_schema_mismatch: false,
+        })
+        .await
+        .expect("connect to temp database");
+
+        let migrations_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../migrations-upstream");
+        let migrations = load_journal_migrations(&migrations_dir).expect("load migrations");
+        apply_migrations(&pool, &migrations, false)
+            .await
+            .expect("apply migrations");
+
+        (db_name, pool)
+    }
+
+    async fn teardown_temp_db(admin_url: &str, db_name: &str, pool: PgPool) {
+        pool.close().await;
+        let admin_pool = connect_pool(&DbConfig {
+            database_url: admin_url.to_owned(),
+            min_connections: 1,
+            max_connections: 2,
+            allow_schema_mismatch: false,
+        })
+        .await
+        .expect("reconnect admin pool");
+
+        let _ = sqlx::query(
+            r#"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()"#,
+        )
+        .bind(db_name)
+        .execute(&admin_pool)
+        .await;
+        let _ = sqlx::query(&format!(r#"DROP DATABASE IF EXISTS "{db_name}""#))
+            .execute(&admin_pool)
+            .await;
+        admin_pool.close().await;
+    }
+
+    struct TestServer {
+        addr: std::net::SocketAddr,
+        services: Arc<AppServices>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    async fn spawn_server(pool: PgPool) -> TestServer {
+        let secrets = resolve_secrets(
+            |k| match k {
+                "BETTER_AUTH_SECRET" => Some(TEST_SECRET.to_owned()),
+                _ => None,
+            },
+            false,
+        )
+        .expect("resolve test secrets");
+        let cipher = FieldCipher::new(&secrets, None).expect("cipher");
+        let auth = Arc::new(AuthState::new(pool.clone(), TEST_SECRET, false).expect("auth"));
+        let paths = BasePaths::new(std::env::temp_dir().join("dogploy-test-git"));
+        let queue = DeploymentQueue::new(
+            Arc::new(|_| 1),
+            Arc::new(|_| Box::pin(async { Err("unused in test".to_owned()) })),
+        );
+        let services = Arc::new(AppServices::new(
+            pool,
+            cipher,
+            SshPool::new(SshPoolConfig::default()),
+            None,
+            queue,
+            auth,
+            paths,
+            false,
+        ));
+        let trpc_router = Arc::new(build_trpc_router(Arc::clone(&services)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let state = AppState::new(
+            Arc::clone(&services),
+            trpc_router,
+            None,
+            "127.0.0.1".to_owned(),
+            addr.port(),
+        );
+        let app = build_app(state);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        TestServer {
+            addr,
+            services,
+            handle,
+        }
+    }
+
+    async fn raw_request(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> RawResponse {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        let body_bytes = body.map(str::as_bytes).unwrap_or(b"");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body_bytes.len()
+        );
+        if body.is_some() {
+            req.push_str("Content-Type: application/json\r\n");
+        }
+        if let Some(c) = cookie {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.expect("write headers");
+        if !body_bytes.is_empty() {
+            stream.write_all(body_bytes).await.expect("write body");
+        }
+
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.expect("read response");
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        let header_str = String::from_utf8_lossy(&raw[..split]);
+        let status: u16 = header_str
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .expect("HTTP status");
+        RawResponse {
+            status,
+            body: raw[split + 4..].to_vec(),
+        }
+    }
+
+    async fn trpc_query(
+        server: &TestServer,
+        cookie: &str,
+        proc_name: &str,
+        input: Value,
+    ) -> RawResponse {
+        let envelope = json!({ "json": input }).to_string();
+        let encoded = urlencoding::encode(&envelope);
+        let path = format!("/api/trpc/{proc_name}?input={encoded}");
+        raw_request(server.addr, "GET", &path, Some(cookie), None).await
+    }
+
+    async fn trpc_mutate(
+        server: &TestServer,
+        cookie: &str,
+        proc_name: &str,
+        input: Value,
+    ) -> RawResponse {
+        let body = json!({ "json": input }).to_string();
+        let path = format!("/api/trpc/{proc_name}");
+        raw_request(server.addr, "POST", &path, Some(cookie), Some(&body)).await
+    }
+
+    async fn seed_user_and_session(
+        server: &TestServer,
+        user_id: &str,
+        org_id: &str,
+        role: &str,
+        can_git_providers: bool,
+        accessed_git_providers: &[&str],
+    ) -> String {
+        let now = Utc::now().naive_utc();
+        let email = format!("{user_id}@example.com");
+
+        let created_str = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO "user" (
+                "id", "firstName", "lastName", "email", "email_verified",
+                "createdAt", "created_at", "updated_at", "role", "two_factor_enabled"
+            )
+            VALUES ($1, 'Test', 'User', $2, true, $3, $4, $4, $5, false)
+            ON CONFLICT ("id") DO NOTHING
+            "#,
+        )
+        .bind(user_id)
+        .bind(&email)
+        .bind(&created_str)
+        .bind(now)
+        .bind(if role == "owner" { "owner" } else { "user" })
+        .execute(&server.services.pool)
+        .await
+        .expect("insert user");
+
+        sqlx::query(
+            r#"
+            INSERT INTO "organization" ("id", "name", "slug", "created_at", "owner_id")
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT ("id") DO NOTHING
+            "#,
+        )
+        .bind(org_id)
+        .bind(format!("Org {org_id}"))
+        .bind(org_id)
+        .bind(now)
+        .bind(user_id)
+        .execute(&server.services.pool)
+        .await
+        .expect("insert org");
+
+        let member_id = format!("mem-{user_id}-{org_id}");
+        let accessed: Vec<String> = accessed_git_providers
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        sqlx::query(
+            r#"
+            INSERT INTO "member" ("id", "organization_id", "user_id", "role", "created_at", "canAccessToGitProviders", "accessedGitProviders")
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            "#,
+        )
+        .bind(&member_id)
+        .bind(org_id)
+        .bind(user_id)
+        .bind(role)
+        .bind(now)
+        .bind(can_git_providers)
+        .bind(&accessed)
+        .execute(&server.services.pool)
+        .await
+        .expect("insert member");
+
+        let session_id = format!("sess-{user_id}-{org_id}");
+        let token = URL_SAFE_NO_PAD.encode(format!("tok-{user_id}-{org_id}"));
+        let expires = (Utc::now() + ChronoDuration::hours(24)).naive_utc();
+        sqlx::query(
+            r#"
+            INSERT INTO "session" ("id", "expires_at", "token", "created_at", "updated_at", "user_id", "active_organization_id")
+            VALUES ($1, $2, $3, $4, $4, $5, $6)
+            "#,
+        )
+        .bind(&session_id)
+        .bind(expires)
+        .bind(&token)
+        .bind(now)
+        .bind(user_id)
+        .bind(org_id)
+        .execute(&server.services.pool)
+        .await
+        .expect("insert session");
+
+        let signed = sign_session_token(&token, TEST_SECRET);
+        format!("{SESSION_COOKIE_NAME}={signed}")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_github_provider(
+        server: &TestServer,
+        gp_id: &str,
+        gh_id: &str,
+        org_id: &str,
+        user_id: &str,
+        name: &str,
+        shared: bool,
+        priv_key_plain: &str,
+        webhook_plain: &str,
+        client_secret_plain: &str,
+    ) {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO "git_provider" ("gitProviderId", "name", "providerType", "createdAt", "organizationId", "userId", "sharedWithOrganization", "excludedRepositories")
+            VALUES ($1, $2, 'github', $3, $4, $5, $6, '[]'::jsonb)
+            "#,
+        )
+        .bind(gp_id)
+        .bind(name)
+        .bind(&now)
+        .bind(org_id)
+        .bind(user_id)
+        .bind(shared)
+        .execute(&server.services.pool)
+        .await
+        .expect("insert git_provider");
+
+        let enc_priv = server.services.cipher.encrypt(priv_key_plain).expect("enc priv");
+        let enc_wh = server.services.cipher.encrypt(webhook_plain).expect("enc wh");
+        let enc_cs = server.services.cipher.encrypt(client_secret_plain).expect("enc cs");
+
+        sqlx::query(
+            r#"
+            INSERT INTO "github" ("githubId", "githubAppName", "githubAppId", "githubClientId", "githubClientSecret", "githubInstallationId", "githubPrivateKey", "githubWebhookSecret", "githubUrl", "gitProviderId")
+            VALUES ($1, 'my-gh-app', 4242, 'cid-123', $2, 'inst-99', $3, $4, 'https://github.com', $5)
+            "#,
+        )
+        .bind(gh_id)
+        .bind(&enc_cs)
+        .bind(&enc_priv)
+        .bind(&enc_wh)
+        .bind(gp_id)
+        .execute(&server.services.pool)
+        .await
+        .expect("insert github");
+    }
+
+    #[tokio::test]
+    async fn git_provider_and_github_full_security_and_rbac_flow() {
+        let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("skipping pg_integration test: TEST_DATABASE_URL not set");
+            return;
+        };
+
+        let (db_name, pool) = setup_temp_db(&admin_url).await;
+        let server = spawn_server(pool).await;
+
+        let owner_a = seed_user_and_session(&server, "u-owner-a", "org-a", "owner", true, &[]).await;
+        let owner_b = seed_user_and_session(&server, "u-owner-b", "org-b", "owner", true, &[]).await;
+
+        seed_github_provider(
+            &server,
+            "gp-a1",
+            "gh-a1",
+            "org-a",
+            "u-owner-a",
+            "Org A Primary",
+            false,
+            "SUPER-SECRET-PRIVATE-KEY-VALUE",
+            "SUPER-SECRET-WEBHOOK-VALUE",
+            "SUPER-SECRET-CLIENT-VALUE",
+        )
+        .await;
+
+        seed_github_provider(
+            &server,
+            "gp-a2",
+            "gh-a2",
+            "org-a",
+            "u-owner-a",
+            "Org A Assigned",
+            false,
+            "ANOTHER-SECRET-PRIVATE-KEY",
+            "ANOTHER-SECRET-WEBHOOK",
+            "ANOTHER-SECRET-CLIENT",
+        )
+        .await;
+
+        let member_none =
+            seed_user_and_session(&server, "u-mem-none", "org-a", "member", true, &[]).await;
+        let member_assigned = seed_user_and_session(
+            &server,
+            "u-mem-assigned",
+            "org-a",
+            "member",
+            true,
+            &["gp-a2"],
+        )
+        .await;
+
+        // 1. Secret redaction: github.one, github.githubProviders, gitProvider.getAll NEVER return secrets or enc:v1:
+        let one_res = trpc_query(&server, &owner_a, "github.one", json!({ "githubId": "gh-a1" })).await;
+        assert_eq!(one_res.status, 200, "body: {}", one_res.text());
+        let one_text = one_res.text();
+        for forbidden in [
+            "SUPER-SECRET-PRIVATE-KEY-VALUE",
+            "SUPER-SECRET-WEBHOOK-VALUE",
+            "SUPER-SECRET-CLIENT-VALUE",
+            ENCRYPTION_PREFIX,
+        ] {
+            assert!(!one_text.contains(forbidden), "leaked {forbidden} in github.one: {one_text}");
+        }
+        let one_data = one_res.trpc_data();
+        assert!(one_data["githubPrivateKey"].is_null());
+        assert!(one_data["githubWebhookSecret"].is_null());
+        assert!(one_data["githubClientSecret"].is_null());
+
+        let ghp_res = trpc_query(&server, &owner_a, "github.githubProviders", json!({})).await;
+        assert_eq!(ghp_res.status, 200);
+        let ghp_text = ghp_res.text();
+        assert!(!ghp_text.contains("SUPER-SECRET"));
+        assert!(!ghp_text.contains(ENCRYPTION_PREFIX));
+        assert_eq!(ghp_res.trpc_data().as_array().unwrap().len(), 2);
+
+        let all_res = trpc_query(&server, &owner_a, "gitProvider.getAll", json!({})).await;
+        assert_eq!(all_res.status, 200);
+        let all_text = all_res.text();
+        assert!(!all_text.contains("SUPER-SECRET"));
+        assert!(!all_text.contains(ENCRYPTION_PREFIX));
+        assert_eq!(all_res.trpc_data().as_array().unwrap().len(), 2);
+
+        // 2. Cross-org denial (NOT_FOUND)
+        for (proc_name, input) in [
+            ("github.one", json!({ "githubId": "gh-a1" })),
+            ("github.getGithubRepositories", json!({ "githubId": "gh-a1" })),
+            ("github.getGithubBranches", json!({ "githubId": "gh-a1", "owner": "octocat", "repo": "hello" })),
+            ("gitProvider.repositoryExclusions", json!({ "gitProviderId": "gp-a1" })),
+        ] {
+            let r = trpc_query(&server, &owner_b, proc_name, input).await;
+            assert_eq!(r.trpc_error_code(), "NOT_FOUND", "cross-org {proc_name}: {}", r.text());
+        }
+        for (proc_name, input) in [
+            ("github.testConnection", json!({ "githubId": "gh-a1" })),
+            ("github.update", json!({ "githubId": "gh-a1", "name": "Hacked", "gitProviderId": "gp-a1" })),
+            ("gitProvider.toggleShare", json!({ "gitProviderId": "gp-a1", "sharedWithOrganization": true })),
+            ("gitProvider.updateRepositoryExclusions", json!({ "gitProviderId": "gp-a1", "excludedRepositories": [] })),
+            ("gitProvider.remove", json!({ "gitProviderId": "gp-a1" })),
+        ] {
+            let r = trpc_mutate(&server, &owner_b, proc_name, input).await;
+            assert_eq!(r.trpc_error_code(), "NOT_FOUND", "cross-org {proc_name}: {}", r.text());
+        }
+
+        // 3. accessedGitProviders RBAC
+        let mem_none_all = trpc_query(&server, &member_none, "gitProvider.getAll", json!({})).await;
+        assert_eq!(mem_none_all.trpc_data(), json!([]));
+        let mem_none_one = trpc_query(&server, &member_none, "github.one", json!({ "githubId": "gh-a1" })).await;
+        assert_eq!(mem_none_one.trpc_error_code(), "FORBIDDEN");
+
+        let mem_assigned_all = trpc_query(&server, &member_assigned, "gitProvider.getAll", json!({})).await;
+        let assigned_arr = mem_assigned_all.trpc_data();
+        assert_eq!(assigned_arr.as_array().unwrap().len(), 1);
+        assert_eq!(assigned_arr[0]["gitProviderId"], "gp-a2");
+        let mem_assigned_one = trpc_query(&server, &member_assigned, "github.one", json!({ "githubId": "gh-a2" })).await;
+        assert_eq!(mem_assigned_one.status, 200);
+        assert!(mem_assigned_one.trpc_data()["githubPrivateKey"].is_null());
+
+        // 4. allForPermissions: owner allowed, member forbidden
+        let afp_owner = trpc_query(&server, &owner_a, "gitProvider.allForPermissions", json!({})).await;
+        assert_eq!(afp_owner.status, 200);
+        assert_eq!(afp_owner.trpc_data().as_array().unwrap().len(), 2);
+        let afp_mem = trpc_query(&server, &member_assigned, "gitProvider.allForPermissions", json!({})).await;
+        assert_eq!(afp_mem.trpc_error_code(), "FORBIDDEN");
+
+        // 5. toggleShare: non-owner forbidden, owner succeeds and exposes to org members
+        let ts_mem = trpc_mutate(
+            &server,
+            &member_assigned,
+            "gitProvider.toggleShare",
+            json!({ "gitProviderId": "gp-a2", "sharedWithOrganization": true }),
+        )
+        .await;
+        assert_eq!(ts_mem.trpc_error_code(), "FORBIDDEN");
+
+        let ts_owner = trpc_mutate(
+            &server,
+            &owner_a,
+            "gitProvider.toggleShare",
+            json!({ "gitProviderId": "gp-a1", "sharedWithOrganization": true }),
+        )
+        .await;
+        assert_eq!(ts_owner.status, 200);
+        assert_eq!(ts_owner.trpc_data()["sharedWithOrganization"], true);
+
+        let mem_none_after = trpc_query(&server, &member_none, "gitProvider.getAll", json!({})).await;
+        assert_eq!(mem_none_after.trpc_data().as_array().unwrap().len(), 1);
+        assert_eq!(mem_none_after.trpc_data()[0]["gitProviderId"], "gp-a1");
+
+        // 6. repositoryExclusions & updateRepositoryExclusions
+        let excl_mem = trpc_mutate(
+            &server,
+            &member_none,
+            "gitProvider.updateRepositoryExclusions",
+            json!({ "gitProviderId": "gp-a1", "excludedRepositories": [{ "id": "1", "name": "org/a" }] }),
+        )
+        .await;
+        assert_eq!(excl_mem.trpc_error_code(), "FORBIDDEN");
+
+        let excl_upd = trpc_mutate(
+            &server,
+            &owner_a,
+            "gitProvider.updateRepositoryExclusions",
+            json!({
+                "gitProviderId": "gp-a1",
+                "excludedRepositories": [
+                    { "id": "101", "name": "acme/old-name" },
+                    { "id": "102", "name": "acme/secret" },
+                    { "id": "101", "name": "acme/new-name" }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(excl_upd.status, 200, "body: {}", excl_upd.text());
+        assert_eq!(
+            excl_upd.trpc_data(),
+            json!([
+                { "id": "101", "name": "acme/new-name" },
+                { "id": "102", "name": "acme/secret" }
+            ])
+        );
+
+        let excl_get = trpc_query(
+            &server,
+            &owner_a,
+            "gitProvider.repositoryExclusions",
+            json!({ "gitProviderId": "gp-a1" }),
+        )
+        .await;
+        assert_eq!(excl_get.status, 200);
+        assert_eq!(excl_get.trpc_data()["excludedRepositories"].as_array().unwrap().len(), 2);
+        // Provider has a fake private key so upstream fetch fails cleanly with listError populated
+        assert!(excl_get.trpc_data()["listError"].is_string());
+
+        // 7. github.update encrypts secrets on write & never returns them
+        let upd_res = trpc_mutate(
+            &server,
+            &owner_a,
+            "github.update",
+            json!({
+                "githubId": "gh-a1",
+                "name": "Org A Renamed",
+                "gitProviderId": "gp-wrong-id",
+                "githubAppName": "renamed-app",
+                "githubPrivateKey": "UPDATED-PRIV-KEY",
+                "githubWebhookSecret": "UPDATED-WEBHOOK-SECRET"
+            }),
+        )
+        .await;
+        assert_eq!(upd_res.status, 200, "body: {}", upd_res.text());
+        assert!(!upd_res.text().contains("UPDATED-PRIV-KEY"));
+        assert!(!upd_res.text().contains("UPDATED-WEBHOOK-SECRET"));
+
+        let row = sqlx::query(
+            r#"SELECT "githubPrivateKey", "githubWebhookSecret", "githubAppName" FROM "github" WHERE "githubId" = 'gh-a1'"#,
+        )
+        .fetch_one(&server.services.pool)
+        .await
+        .expect("fetch updated github");
+        let stored_priv: String = row.get("githubPrivateKey");
+        let stored_wh: String = row.get("githubWebhookSecret");
+        let stored_app: String = row.get("githubAppName");
+        assert!(stored_priv.starts_with(ENCRYPTION_PREFIX));
+        assert!(stored_wh.starts_with(ENCRYPTION_PREFIX));
+        assert_eq!(server.services.cipher.decrypt(&stored_priv).unwrap(), "UPDATED-PRIV-KEY");
+        assert_eq!(server.services.cipher.decrypt(&stored_wh).unwrap(), "UPDATED-WEBHOOK-SECRET");
+        assert_eq!(stored_app, "renamed-app");
+
+        // 8. gitProvider.remove: member cannot delete owner's provider, owner can
+        let rm_mem = trpc_mutate(
+            &server,
+            &member_assigned,
+            "gitProvider.remove",
+            json!({ "gitProviderId": "gp-a2" }),
+        )
+        .await;
+        assert_eq!(rm_mem.trpc_error_code(), "FORBIDDEN");
+
+        let rm_owner = trpc_mutate(
+            &server,
+            &owner_a,
+            "gitProvider.remove",
+            json!({ "gitProviderId": "gp-a2" }),
+        )
+        .await;
+        assert_eq!(rm_owner.status, 200, "body: {}", rm_owner.text());
+        assert_eq!(rm_owner.trpc_data()["gitProviderId"], "gp-a2");
+
+        let rm_missing = trpc_mutate(
+            &server,
+            &owner_a,
+            "gitProvider.remove",
+            json!({ "gitProviderId": "gp-a2" }),
+        )
+        .await;
+        assert_eq!(rm_missing.trpc_error_code(), "NOT_FOUND");
+
+        server.handle.abort();
+        let pool = server.services.pool.clone();
+        teardown_temp_db(&admin_url, &db_name, pool).await;
+    }
+}
