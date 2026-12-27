@@ -15,10 +15,13 @@ use dogploy_auth::{
     can_access_server, load_member_permissions, require_org_session, resolve_session, AuthSession,
     MemberPermissions,
 };
-use dogploy_runtime::SshTarget;
+use dogploy_runtime::{shell_quote, SshTarget};
 use dogploy_trpc::TrpcErrorCode;
 use serde::Deserialize;
 use sqlx::Row;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::Command;
 
 use crate::api::context::{has_permission, AppServices};
 use crate::api::deployment::{
@@ -192,12 +195,23 @@ pub async fn load_ws_ssh_target(
         .map_err(|err| ws_error(map_trpc_code(err.code), err.message))
 }
 
-async fn check_service_access_ws(
+const INSPECT_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTAINER_OWNERSHIP_FORMAT: &str = r#"{{.Name}}|{{index .Config.Labels "com.docker.swarm.service.name"}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.stack.namespace"}}"#;
+const SERVICE_OWNERSHIP_FORMAT: &str =
+    r#"{{.Spec.Name}}|{{index .Spec.Labels "com.docker.stack.namespace"}}"#;
+
+#[derive(Debug)]
+struct AuthorizedService {
+    app_name: String,
+    server_id: Option<String>,
+}
+
+async fn lookup_authorized_service_ws(
     services: &AppServices,
     org_id: &str,
     perms: &MemberPermissions,
     service_id: &str,
-) -> Result<bool, Response> {
+) -> Result<Option<AuthorizedService>, Response> {
     const TABLES: &[(&str, &str)] = &[
         ("application", "applicationId"),
         ("compose", "composeId"),
@@ -212,7 +226,7 @@ async fn check_service_access_ws(
     for (table, pk_col) in TABLES {
         let sql = format!(
             r#"
-            SELECT e."environmentId", p."projectId", p."organizationId"
+            SELECT s."appName", s."serverId", e."environmentId", p."projectId", p."organizationId"
             FROM "{table}" s
             INNER JOIN "environment" e ON e."environmentId" = s."environmentId"
             INNER JOIN "project" p ON p."projectId" = e."projectId"
@@ -232,21 +246,132 @@ async fn check_service_access_ws(
         if let Some(row) = row {
             let svc_org: String = row.get("organizationId");
             if svc_org != org_id {
-                return Ok(false);
+                return Ok(None);
             }
             let project_id: String = row.get("projectId");
             let env_id: String = row.get("environmentId");
-            return Ok(check_member_service_allowlist(perms, &project_id, &env_id, service_id).is_ok());
+            if check_member_service_allowlist(perms, &project_id, &env_id, service_id).is_err() {
+                return Ok(None);
+            }
+            return Ok(Some(AuthorizedService {
+                app_name: row.get("appName"),
+                server_id: row.get("serverId"),
+            }));
         }
     }
 
-    Ok(false)
+    Ok(None)
+}
+
+async fn run_docker_inspect(
+    services: &AppServices,
+    ssh_target: Option<&SshTarget>,
+    args: &[&str],
+) -> Option<String> {
+    if let Some(target) = ssh_target {
+        let mut quoted = Vec::with_capacity(args.len() + 2);
+        quoted.push("docker".to_owned());
+        quoted.push("inspect".to_owned());
+        for arg in args {
+            quoted.push(shell_quote(arg).ok()?);
+        }
+        let cmd = quoted.join(" ");
+        let out = tokio::time::timeout(INSPECT_TIMEOUT, services.ssh.exec(target, &cmd))
+            .await
+            .ok()?
+            .ok()?;
+        if out.exit_code != 0 {
+            return None;
+        }
+        Some(out.stdout.trim().to_owned())
+    } else {
+        let mut cmd = Command::new("docker");
+        cmd.arg("inspect")
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(INSPECT_TIMEOUT, cmd.output())
+            .await
+            .ok()?
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+}
+
+/// Verifies via `docker inspect` that `container_id` (or Swarm task ID) belongs
+/// to `app_name`. Fails closed with HTTP 403 on any mismatch, timeout, or error.
+pub async fn verify_container_belongs_to_service(
+    services: &AppServices,
+    ssh_target: Option<&SshTarget>,
+    container_id: &str,
+    app_name: &str,
+    is_swarm: bool,
+) -> Result<(), Response> {
+    if is_swarm {
+        let task_svc_id = run_docker_inspect(
+            services,
+            ssh_target,
+            &["--type", "task", "--format", "{{.ServiceID}}", "--", container_id],
+        )
+        .await
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        .ok_or_else(|| ws_error(StatusCode::FORBIDDEN, "Not authorized"))?;
+
+        let raw = run_docker_inspect(
+            services,
+            ssh_target,
+            &[
+                "--type",
+                "service",
+                "--format",
+                SERVICE_OWNERSHIP_FORMAT,
+                "--",
+                &task_svc_id,
+            ],
+        )
+        .await
+        .ok_or_else(|| ws_error(StatusCode::FORBIDDEN, "Not authorized"))?;
+
+        let mut parts = raw.splitn(2, '|');
+        let svc_name = parts.next().unwrap_or("").trim();
+        let stack_ns = parts.next().unwrap_or("").trim();
+        if svc_name == app_name || stack_ns == app_name {
+            return Ok(());
+        }
+        return Err(ws_error(StatusCode::FORBIDDEN, "Not authorized"));
+    }
+
+    let raw = run_docker_inspect(
+        services,
+        ssh_target,
+        &["--format", CONTAINER_OWNERSHIP_FORMAT, "--", container_id],
+    )
+    .await
+    .ok_or_else(|| ws_error(StatusCode::FORBIDDEN, "Not authorized"))?;
+
+    let mut parts = raw.splitn(4, '|');
+    let _name = parts.next().unwrap_or("").trim();
+    let swarm_svc = parts.next().unwrap_or("").trim();
+    let compose_proj = parts.next().unwrap_or("").trim();
+    let stack_ns = parts.next().unwrap_or("").trim();
+
+    if swarm_svc == app_name || compose_proj == app_name || stack_ns == app_name {
+        return Ok(());
+    }
+    Err(ws_error(StatusCode::FORBIDDEN, "Not authorized"))
 }
 
 /// Authorizes Docker container logs / terminal WebSocket upgrades.
 ///
 /// Mirrors upstream `canAccessDockerOverWss`:
-/// - With `service_id`: checks service access in the caller's org.
+/// - With `service_id`: checks service access in the caller's org, verifies the
+///   target server matches the service's server, and returns the service's
+///   `appName` so the caller MUST verify container ownership via `docker inspect`
+///   before upgrading.
 /// - Without `service_id`: requires `docker:read` and (for remote servers) server access.
 pub async fn ensure_docker_access_ws(
     services: &AppServices,
@@ -254,22 +379,26 @@ pub async fn ensure_docker_access_ws(
     perms: &MemberPermissions,
     server_id: Option<&str>,
     service_id: Option<&str>,
-) -> Result<(), Response> {
+) -> Result<Option<String>, Response> {
     if let Some(srv_id) = server_id.filter(|s| !s.is_empty() && *s != "local") {
         ensure_server_access_ws(services, org_id, perms, srv_id).await?;
     }
 
     if let Some(svc_id) = service_id.filter(|s| !s.is_empty()) {
-        if check_service_access_ws(services, org_id, perms, svc_id).await? {
-            return Ok(());
+        let Some(svc) = lookup_authorized_service_ws(services, org_id, perms, svc_id).await? else {
+            return Err(ws_error(StatusCode::FORBIDDEN, "Not authorized"));
+        };
+        let target_server = server_id.filter(|s| !s.is_empty() && *s != "local");
+        if svc.server_id.as_deref() != target_server {
+            return Err(ws_error(StatusCode::FORBIDDEN, "Not authorized"));
         }
-        return Err(ws_error(StatusCode::FORBIDDEN, "Not authorized"));
+        return Ok(Some(svc.app_name));
     }
 
     if !has_permission(perms, "docker", "read") {
         return Err(ws_error(StatusCode::FORBIDDEN, "Not authorized"));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Authorizes host/server SSH terminal WebSocket upgrades.
@@ -370,7 +499,7 @@ pub fn is_valid_since(since: &str) -> bool {
     if since == "all" {
         return true;
     }
-    if since.is_empty() || since.len() > 64 {
+    if since.is_empty() || since.len() > 64 || since.starts_with('-') {
         return false;
     }
     let bytes = since.as_bytes();

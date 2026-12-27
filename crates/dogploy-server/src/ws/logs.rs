@@ -24,7 +24,7 @@ use crate::routes::AppState;
 use crate::ws::authorize::{
     authorize_deployment_log_ws, ensure_docker_access_ws, ensure_server_access_ws,
     is_valid_container_id, is_valid_search, is_valid_since, is_valid_tail, load_ws_ssh_target,
-    require_org_ctx_ws, ws_error,
+    require_org_ctx_ws, verify_container_belongs_to_service, ws_error,
 };
 
 const STREAM_CHANNEL_CAPACITY: usize = 128;
@@ -258,7 +258,7 @@ pub async fn docker_container_logs_ws(
         .filter(|s| !s.is_empty());
     let is_swarm = params.get("runType").map(String::as_str) == Some("swarm");
 
-    if let Err(resp) = ensure_docker_access_ws(
+    let service_app_name = match ensure_docker_access_ws(
         &state.services,
         &auth.org_id,
         &auth.perms,
@@ -267,8 +267,9 @@ pub async fn docker_container_logs_ws(
     )
     .await
     {
-        return resp;
-    }
+        Ok(name) => name,
+        Err(resp) => return resp,
+    };
 
     let ssh_target = if let Some(srv_id) = server_id {
         match load_ws_ssh_target(&state.services, &auth.org_id, srv_id).await {
@@ -278,6 +279,20 @@ pub async fn docker_container_logs_ws(
     } else {
         None
     };
+
+    if let Some(ref app_name) = service_app_name {
+        if let Err(resp) = verify_container_belongs_to_service(
+            &state.services,
+            ssh_target.as_ref(),
+            container_id,
+            app_name,
+            is_swarm,
+        )
+        .await
+        {
+            return resp;
+        }
+    }
 
     let container_id = container_id.to_owned();
     let tail = tail.to_owned();

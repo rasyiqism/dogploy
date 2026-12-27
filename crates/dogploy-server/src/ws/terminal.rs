@@ -19,7 +19,8 @@ use crate::api::AppServices;
 use crate::routes::AppState;
 use crate::ws::authorize::{
     ensure_docker_access_ws, ensure_terminal_access_ws, is_valid_container_id, is_valid_shell,
-    load_ws_ssh_target, parse_resize_message, parse_terminal_size, require_org_ctx_ws, ws_error,
+    load_ws_ssh_target, parse_resize_message, parse_terminal_size, require_org_ctx_ws,
+    verify_container_belongs_to_service, ws_error,
 };
 
 const IO_BUF_BYTES: usize = 4096;
@@ -65,7 +66,7 @@ pub async fn docker_container_terminal_ws(
         params.get("rows").map(String::as_str),
     );
 
-    if let Err(resp) = ensure_docker_access_ws(
+    let service_app_name = match ensure_docker_access_ws(
         &state.services,
         &auth.org_id,
         &auth.perms,
@@ -74,8 +75,9 @@ pub async fn docker_container_terminal_ws(
     )
     .await
     {
-        return resp;
-    }
+        Ok(name) => name,
+        Err(resp) => return resp,
+    };
 
     let ssh_target = if let Some(srv_id) = server_id {
         match load_ws_ssh_target(&state.services, &auth.org_id, srv_id).await {
@@ -85,6 +87,20 @@ pub async fn docker_container_terminal_ws(
     } else {
         None
     };
+
+    if let Some(ref app_name) = service_app_name {
+        if let Err(resp) = verify_container_belongs_to_service(
+            &state.services,
+            ssh_target.as_ref(),
+            container_id,
+            app_name,
+            false,
+        )
+        .await
+        {
+            return resp;
+        }
+    }
 
     let container_id = container_id.to_owned();
     let shell = shell.to_owned();

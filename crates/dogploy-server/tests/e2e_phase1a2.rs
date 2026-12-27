@@ -388,6 +388,7 @@ struct PtyEchoSshServer {
     pty_requested: Arc<AtomicBool>,
     shell_requested: Arc<AtomicBool>,
     resized: Arc<AtomicBool>,
+    commands: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl server::Server for PtyEchoSshServer {
@@ -464,6 +465,43 @@ impl server::Handler for PtyEchoSshServer {
         Ok(())
     }
 
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let cmd = String::from_utf8_lossy(data).into_owned();
+        self.commands.lock().unwrap().push(cmd.clone());
+        session.channel_success(channel)?;
+
+        if cmd.contains("docker inspect") {
+            let reply = if cmd.contains("own-cid") {
+                "/own|ws-app-app-remote||"
+            } else {
+                "/foreign|other-tenant-app||"
+            };
+            session.data(channel, reply.as_bytes().to_vec())?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+            return Ok(());
+        }
+
+        if cmd.contains("docker") && cmd.contains("logs") {
+            session.data(channel, b"OWN_LOG_LINE\n".to_vec())?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+            return Ok(());
+        }
+
+        session.exit_status_request(channel, 0)?;
+        session.eof(channel)?;
+        session.close(channel)?;
+        Ok(())
+    }
+
     async fn data(
         &mut self,
         channel: ChannelId,
@@ -477,6 +515,7 @@ impl server::Handler for PtyEchoSshServer {
     }
 }
 
+#[allow(clippy::type_complexity)]
 async fn spawn_pty_ssh_server(
     authorized_key: russh::keys::PublicKey,
 ) -> (
@@ -484,6 +523,7 @@ async fn spawn_pty_ssh_server(
     Arc<AtomicBool>,
     Arc<AtomicBool>,
     Arc<AtomicBool>,
+    Arc<std::sync::Mutex<Vec<String>>>,
     tokio::task::JoinHandle<()>,
 ) {
     let mut rng = ssh_key::rand_core::UnwrapErr(ssh_key::getrandom::SysRng);
@@ -500,16 +540,18 @@ async fn spawn_pty_ssh_server(
     let pty_requested = Arc::new(AtomicBool::new(false));
     let shell_requested = Arc::new(AtomicBool::new(false));
     let resized = Arc::new(AtomicBool::new(false));
+    let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut handler = PtyEchoSshServer {
         authorized_key,
         pty_requested: Arc::clone(&pty_requested),
         shell_requested: Arc::clone(&shell_requested),
         resized: Arc::clone(&resized),
+        commands: Arc::clone(&commands),
     };
     let handle = tokio::spawn(async move {
         let _ = handler.run_on_socket(config, &listener).await;
     });
-    (port, pty_requested, shell_requested, resized, handle)
+    (port, pty_requested, shell_requested, resized, commands, handle)
 }
 
 async fn ws_connect_status(
@@ -594,7 +636,8 @@ async fn websocket_auth_confinement_logs_and_pty_terminal() {
         pub_openssh.split_whitespace().nth(1).expect("pub b64"),
     )
     .expect("parse pubkey");
-    let (ssh_port, pty_req, shell_req, resized, ssh_handle) = spawn_pty_ssh_server(auth_pub).await;
+    let (ssh_port, pty_req, shell_req, resized, ssh_commands, ssh_handle) =
+        spawn_pty_ssh_server(auth_pub).await;
     seed_ssh_server(&pool, &cipher, "org-a", "srv-a", "key-a", ssh_port, &priv_pem).await;
 
     let base_ws = format!("ws://{addr}");
@@ -771,6 +814,100 @@ async fn websocket_auth_confinement_logs_and_pty_terminal() {
     .await
     .expect("authenticated drawer-logs upgrade should succeed");
     let _ = drawer_ws.close(None).await;
+
+    // 9. Leading '-' in `since` MUST be rejected with HTTP 400
+    let since_status = ws_connect_status(
+        &format!("{base_ws}/docker-container-logs?containerId=own-cid&since=-10m"),
+        Some(&owner_a_cookie),
+        None,
+    )
+    .await
+    .expect_err("expected 400 for negative since");
+    assert_eq!(since_status, 400);
+
+    // 10. Container-to-service ownership verification for restricted member
+    sqlx::query(
+        r#"
+        INSERT INTO "application" ("applicationId", "name", "appName", "environmentId", "serverId", "createdAt")
+        VALUES ('app-remote', 'ws-remote-app', 'ws-app-app-remote', 'env-a', 'srv-a', $1)
+        "#,
+    )
+    .bind(Utc::now().naive_utc().to_string())
+    .execute(&pool)
+    .await
+    .expect("insert remote app");
+
+    sqlx::query(
+        r#"
+        UPDATE "member"
+        SET "accesedProjects" = ARRAY['proj-a'],
+            "accessedEnvironments" = ARRAY['env-a'],
+            "accesedServices" = ARRAY['app-remote'],
+            "accessedServers" = ARRAY['srv-a']
+        WHERE "user_id" = 'user-a-mem' AND "organization_id" = 'org-a'
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("grant member access to app-remote");
+
+    ssh_commands.lock().unwrap().clear();
+
+    // Member passes allowed serviceId='app-remote' with container belonging to 'other-tenant-app'
+    let logs_mismatch = ws_connect_status(
+        &format!("{base_ws}/docker-container-logs?containerId=foreign-cid&serverId=srv-a&serviceId=app-remote"),
+        Some(&member_a_cookie),
+        None,
+    )
+    .await
+    .expect_err("expected 403 for mismatched container label on logs");
+    assert_eq!(logs_mismatch, 403);
+
+    let term_mismatch = ws_connect_status(
+        &format!("{base_ws}/docker-container-terminal?containerId=foreign-cid&serverId=srv-a&serviceId=app-remote"),
+        Some(&member_a_cookie),
+        None,
+    )
+    .await
+    .expect_err("expected 403 for mismatched container label on terminal");
+    assert_eq!(term_mismatch, 403);
+
+    {
+        let cmds = ssh_commands.lock().unwrap();
+        assert!(
+            cmds.iter().any(|c| c.contains("docker inspect")),
+            "expected docker inspect to run before rejecting"
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| c.contains("logs") || c.contains("exec")),
+            "logs/exec must NEVER spawn on container ownership mismatch: {cmds:?}"
+        );
+    }
+
+    // Matching container label allows restricted member to stream logs
+    let mut own_logs_ws = ws_connect_status(
+        &format!("{base_ws}/docker-container-logs?containerId=own-cid&serverId=srv-a&serviceId=app-remote"),
+        Some(&member_a_cookie),
+        None,
+    )
+    .await
+    .expect("matching container label should upgrade");
+    let mut own_log_out = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !own_log_out.contains("OWN_LOG_LINE") && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(Message::Text(text)))) =
+            tokio::time::timeout(Duration::from_secs(2), own_logs_ws.next()).await
+        {
+            own_log_out.push_str(&text);
+        }
+    }
+    assert!(
+        own_log_out.contains("OWN_LOG_LINE"),
+        "expected OWN_LOG_LINE, got: {own_log_out:?}"
+    );
+    let _ = own_logs_ws.close(None).await;
 
     ssh_handle.abort();
     server_handle.abort();
