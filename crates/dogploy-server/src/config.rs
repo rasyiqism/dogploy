@@ -1,10 +1,13 @@
 use std::fmt;
+use std::io;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 
 use dogploy_crypto::{resolve_secrets, ResolvedSecrets};
 use dogploy_db::{DbConfig, DEFAULT_MAX_CONNECTIONS, DEFAULT_MIN_CONNECTIONS};
 use rand::rngs::OsRng;
 use rand::RngCore;
+use tokio::net::TcpListener;
 
 use crate::ServerError;
 
@@ -25,6 +28,7 @@ pub struct ServerConfig {
     pub allow_legacy_decrypt: bool,
     pub allow_schema_mismatch: bool,
     pub secure_cookies: bool,
+    pub trust_proxy: bool,
     pub public_url: Option<String>,
     pub secrets: ResolvedSecrets,
 }
@@ -42,6 +46,7 @@ impl fmt::Debug for ServerConfig {
             .field("allow_legacy_decrypt", &self.allow_legacy_decrypt)
             .field("allow_schema_mismatch", &self.allow_schema_mismatch)
             .field("secure_cookies", &self.secure_cookies)
+            .field("trust_proxy", &self.trust_proxy)
             .field("public_url", &self.public_url)
             .field("secrets", &self.secrets)
             .finish()
@@ -95,6 +100,29 @@ pub fn generate_secret_hex() -> String {
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);
     hex::encode(bytes)
+}
+
+/// Strips enclosing `[`/`]` only when wrapping a valid IPv6 literal so both
+/// `::1` and `[::1]` bind cleanly via `SocketAddr::new`.
+pub fn normalize_bind_host(host: &str) -> &str {
+    let trimmed = host.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if inner.parse::<Ipv6Addr>().is_ok() {
+            return inner;
+        }
+    }
+    trimmed
+}
+
+/// Binds a TCP listener handling IPv4, bare IPv6 (`::1`, `::`), bracketed IPv6
+/// (`[::1]`, `[::]`), and hostnames.
+pub async fn bind_listener(host: &str, port: u16) -> io::Result<TcpListener> {
+    let normalized = normalize_bind_host(host);
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        TcpListener::bind(SocketAddr::new(ip, port)).await
+    } else {
+        TcpListener::bind((normalized, port)).await
+    }
 }
 
 fn non_empty(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
@@ -181,6 +209,7 @@ pub fn load_serve_config(lookup: impl Fn(&str) -> Option<String>) -> Result<Serv
     let db_max_connections = parse_u32_env(&lookup, "DB_MAX_CONNECTIONS", DEFAULT_MAX_CONNECTIONS)?;
     let allow_schema_mismatch = parse_bool_env(&lookup, "ALLOW_SCHEMA_MISMATCH")?;
     let secure_cookies = parse_bool_env(&lookup, "SECURE_COOKIES")?;
+    let trust_proxy = parse_bool_env(&lookup, "TRUST_PROXY")?;
     let public_url = parse_public_url(&lookup)?;
 
     let cfg = ServerConfig {
@@ -194,6 +223,7 @@ pub fn load_serve_config(lookup: impl Fn(&str) -> Option<String>) -> Result<Serv
         allow_legacy_decrypt,
         allow_schema_mismatch,
         secure_cookies,
+        trust_proxy,
         public_url,
         secrets,
     };

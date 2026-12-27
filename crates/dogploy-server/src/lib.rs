@@ -16,8 +16,9 @@ use dogploy_db::DbError;
 use thiserror::Error;
 
 pub use config::{
-    generate_secret_hex, load_migrate_config, load_serve_config, MigrateConfig, ServerConfig,
-    DEFAULT_BASE_PATH, DEFAULT_HOST, DEFAULT_MIGRATIONS_DIR, DEFAULT_PORT,
+    bind_listener, generate_secret_hex, load_migrate_config, load_serve_config,
+    normalize_bind_host, MigrateConfig, ServerConfig, DEFAULT_BASE_PATH, DEFAULT_HOST,
+    DEFAULT_MIGRATIONS_DIR, DEFAULT_PORT,
 };
 pub use routes::AppState;
 

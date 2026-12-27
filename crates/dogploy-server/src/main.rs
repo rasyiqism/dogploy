@@ -7,10 +7,10 @@ use dogploy_auth::AuthState;
 use dogploy_crypto::{CryptoError, FieldCipher};
 use dogploy_db::{apply_migrations, connect_pool, load_journal_migrations};
 use dogploy_server::{
-    build_app, generate_secret_hex, load_migrate_config, load_serve_config, AppState, ServerError,
+    bind_listener, build_app, generate_secret_hex, load_migrate_config, load_serve_config,
+    AppState, ServerError,
 };
 use dogploy_trpc::TrpcRouter;
-use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -58,6 +58,8 @@ struct ServeArgs {
     allow_schema_mismatch: bool,
     #[arg(long, default_value_t = false)]
     secure_cookies: bool,
+    #[arg(long, default_value_t = false)]
+    trust_proxy: bool,
 }
 
 #[derive(Args, Default)]
@@ -92,6 +94,7 @@ fn env_with_serve_overrides(args: &ServeArgs, key: &str) -> Option<String> {
         "ALLOW_LEGACY_DECRYPT" => args.allow_legacy_decrypt.then(|| "true".to_owned()),
         "ALLOW_SCHEMA_MISMATCH" => args.allow_schema_mismatch.then(|| "true".to_owned()),
         "SECURE_COOKIES" => args.secure_cookies.then(|| "true".to_owned()),
+        "TRUST_PROXY" => args.trust_proxy.then(|| "true".to_owned()),
         _ => None,
     };
     override_val.or_else(|| std::env::var(key).ok())
@@ -126,8 +129,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), ServerError> {
     )?);
     let trpc = Arc::new(TrpcRouter::new());
 
-    let bind_addr = format!("{}:{}", cfg.host, cfg.port);
-    let listener = TcpListener::bind(&bind_addr).await?;
+    let listener = bind_listener(&cfg.host, cfg.port).await?;
     let local_addr = listener.local_addr()?;
 
     let state = AppState::new(
@@ -138,6 +140,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), ServerError> {
         cfg.public_url.clone(),
         cfg.host.clone(),
         local_addr.port(),
+        cfg.trust_proxy,
     );
     let app = build_app(state);
 
@@ -147,6 +150,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), ServerError> {
         migrations_applied = applied,
         allow_legacy_decrypt = cfg.allow_legacy_decrypt,
         allow_schema_mismatch = cfg.allow_schema_mismatch,
+        trust_proxy = cfg.trust_proxy,
         "dogploy server listening"
     );
 

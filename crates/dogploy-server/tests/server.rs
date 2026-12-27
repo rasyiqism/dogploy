@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use dogploy_auth::{sign_session_token, AuthState, SESSION_COOKIE_NAME};
 use dogploy_crypto::{resolve_secrets, FieldCipher, HARDCODED_LEGACY_SECRET};
-use dogploy_server::{build_app, load_serve_config, AppState};
+use dogploy_server::{
+    bind_listener, build_app, load_serve_config, normalize_bind_host, AppState,
+};
 use dogploy_trpc::TrpcRouter;
 use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
@@ -62,7 +64,7 @@ fn assert_all_7_security_headers(res: &RawResponse) {
     }
 }
 
-fn test_state(public_url: Option<String>) -> AppState {
+fn test_state_with_proxy(public_url: Option<String>, trust_proxy: bool) -> AppState {
     let pool = PgPoolOptions::new()
         .acquire_timeout(std::time::Duration::from_millis(200))
         .connect_lazy(TEST_DB_URL)
@@ -87,7 +89,12 @@ fn test_state(public_url: Option<String>) -> AppState {
         public_url,
         "0.0.0.0".to_owned(),
         3000,
+        trust_proxy,
     )
+}
+
+fn test_state(public_url: Option<String>) -> AppState {
+    test_state_with_proxy(public_url, false)
 }
 
 async fn spawn_server(state: AppState) -> (String, tokio::task::JoinHandle<()>) {
@@ -179,7 +186,30 @@ async fn test_health_endpoint_and_all_7_security_headers() {
 
 #[tokio::test]
 async fn test_document_props_shape_matches_dokploy_interface() {
-    let (addr, handle) = spawn_server(test_state(None)).await;
+    // Default trust_proxy = false ignores X-Forwarded-Proto / X-Forwarded-Host.
+    let (addr_untrusted, handle_untrusted) = spawn_server(test_state_with_proxy(None, false)).await;
+    let res_untrusted = send_request(
+        &addr_untrusted,
+        "GET",
+        "/api/__document-props",
+        &[
+            ("X-Forwarded-Proto", "https"),
+            ("X-Forwarded-Host", "panel.example.com"),
+            ("Host", "internal.local:3000"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(res_untrusted.status, 200);
+    assert_all_7_security_headers(&res_untrusted);
+    assert_eq!(
+        res_untrusted.json().get("baseUrl").and_then(Value::as_str),
+        Some("http://internal.local:3000")
+    );
+    handle_untrusted.abort();
+
+    // trust_proxy = true honors valid X-Forwarded-Proto / X-Forwarded-Host.
+    let (addr, handle) = spawn_server(test_state_with_proxy(None, true)).await;
 
     let res = send_request(
         &addr,
@@ -212,7 +242,31 @@ async fn test_document_props_shape_matches_dokploy_interface() {
         Some("https://panel.example.com")
     );
 
-    // Invalid forwarded proto/host falls back safely.
+    // Invalid forwarded host with HTML/attribute metacharacters is rejected even when trust_proxy = true.
+    let res_xss = send_request(
+        &addr,
+        "GET",
+        "/api/__document-props",
+        &[
+            ("X-Forwarded-Proto", "https"),
+            ("X-Forwarded-Host", "evil.com\"><script>"),
+            ("Host", "safe.example.com:3000"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(res_xss.status, 200);
+    assert_all_7_security_headers(&res_xss);
+    let xss_base = res_xss
+        .json()
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    assert!(!xss_base.contains('<') && !xss_base.contains('>') && !xss_base.contains('"'));
+    assert_eq!(xss_base, "https://localhost:3000");
+
+    // Invalid forwarded proto falls back safely to http.
     let res_host = send_request(
         &addr,
         "GET",
@@ -231,14 +285,20 @@ async fn test_document_props_shape_matches_dokploy_interface() {
     );
     handle.abort();
 
-    // Explicit public URL overrides request headers.
-    let (addr2, handle2) =
-        spawn_server(test_state(Some("https://deploy.internal:8443".to_owned()))).await;
+    // Explicit public URL overrides request headers even when trust_proxy = true.
+    let (addr2, handle2) = spawn_server(test_state_with_proxy(
+        Some("https://deploy.internal:8443".to_owned()),
+        true,
+    ))
+    .await;
     let res_override = send_request(
         &addr2,
         "GET",
         "/api/__document-props",
-        &[("Host", "spoofed.example.com")],
+        &[
+            ("X-Forwarded-Host", "spoofed.example.com"),
+            ("Host", "spoofed.example.com"),
+        ],
         "",
     )
     .await;
@@ -398,7 +458,7 @@ fn test_startup_refuses_missing_or_legacy_auth_secret() {
         "unexpected error: {err_legacy}"
     );
 
-    // 3. Valid config redacts database_url and secrets in Debug output.
+    // 3. Valid config defaults trust_proxy = false and redacts database_url and secrets in Debug output.
     let cfg = load_serve_config(|k| match k {
         "BETTER_AUTH_SECRET" => Some(TEST_SECRET.to_owned()),
         "DATABASE_URL" => Some(TEST_DB_URL.to_owned()),
@@ -406,10 +466,20 @@ fn test_startup_refuses_missing_or_legacy_auth_secret() {
         _ => None,
     })
     .expect("valid config should load");
+    assert!(!cfg.trust_proxy);
     let debug_str = format!("{cfg:?}");
     assert!(!debug_str.contains(TEST_SECRET));
     assert!(!debug_str.contains("super_secret_db_pass"));
     assert!(!debug_str.contains("custom-encryption-secret-value"));
+
+    let cfg_proxy = load_serve_config(|k| match k {
+        "BETTER_AUTH_SECRET" => Some(TEST_SECRET.to_owned()),
+        "DATABASE_URL" => Some(TEST_DB_URL.to_owned()),
+        "TRUST_PROXY" => Some("true".to_owned()),
+        _ => None,
+    })
+    .expect("valid config with TRUST_PROXY=true should load");
+    assert!(cfg_proxy.trust_proxy);
 
     // 4. Compiled CLI binary fails closed on missing and legacy secret without leaking secret values.
     let bin = env!("CARGO_BIN_EXE_dogploy");
@@ -471,4 +541,32 @@ fn test_init_secret_outputs_64_hex_chars() {
         .to_owned();
     assert_eq!(s2.len(), 64);
     assert_ne!(s1, s2, "two generated secrets must differ");
+}
+
+#[tokio::test]
+async fn test_bind_listener_handles_bare_and_bracketed_ipv6() {
+    assert_eq!(normalize_bind_host("::1"), "::1");
+    assert_eq!(normalize_bind_host("[::1]"), "::1");
+    assert_eq!(normalize_bind_host("::"), "::");
+    assert_eq!(normalize_bind_host("[::]"), "::");
+    assert_eq!(normalize_bind_host("0.0.0.0"), "0.0.0.0");
+    assert_eq!(normalize_bind_host("127.0.0.1"), "127.0.0.1");
+    assert_eq!(normalize_bind_host("localhost"), "localhost");
+    assert_eq!(normalize_bind_host("[localhost]"), "[localhost]");
+
+    for host in ["::1", "[::1]"] {
+        match bind_listener(host, 0).await {
+            Ok(listener) => {
+                let addr = listener.local_addr().expect("local addr");
+                assert!(addr.is_ipv6(), "expected IPv6 listener for {host}, got {addr}");
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                // IPv6 loopback unavailable in this environment.
+            }
+            Err(err) => panic!("failed to bind {host}:0: {err}"),
+        }
+    }
+
+    let v4 = bind_listener("127.0.0.1", 0).await.expect("bind IPv4 loopback");
+    assert!(v4.local_addr().expect("v4 local addr").is_ipv4());
 }

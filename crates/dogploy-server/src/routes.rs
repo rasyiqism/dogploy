@@ -1,10 +1,11 @@
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::to_bytes;
 use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::http::uri::Authority;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -27,6 +28,7 @@ pub struct AppState {
     pub public_url: Option<String>,
     pub default_host: String,
     pub port: u16,
+    pub trust_proxy: bool,
 }
 
 impl fmt::Debug for AppState {
@@ -39,11 +41,13 @@ impl fmt::Debug for AppState {
             .field("public_url", &self.public_url)
             .field("default_host", &self.default_host)
             .field("port", &self.port)
+            .field("trust_proxy", &self.trust_proxy)
             .finish()
     }
 }
 
 impl AppState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         auth: Arc<AuthState>,
         trpc: Arc<TrpcRouter>,
@@ -52,6 +56,7 @@ impl AppState {
         public_url: Option<String>,
         default_host: String,
         port: u16,
+        trust_proxy: bool,
     ) -> Self {
         Self {
             auth,
@@ -61,6 +66,7 @@ impl AppState {
             public_url,
             default_host,
             port,
+            trust_proxy,
         }
     }
 }
@@ -87,10 +93,35 @@ fn first_header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str>
 }
 
 fn is_safe_host(host: &str) -> bool {
-    !host.is_empty()
-        && host.bytes().all(|b| {
-            b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@' | b'%')
-        })
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+    {
+        return false;
+    }
+
+    let Ok(authority) = host.parse::<Authority>() else {
+        return false;
+    };
+    if authority.as_str() != host {
+        return false;
+    }
+
+    let host_part = authority.host();
+    if host_part.is_empty() {
+        return false;
+    }
+    if host_part.starts_with('[') || host_part.ends_with(']') {
+        let Some(inner) = host_part.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return false;
+        };
+        if inner.parse::<Ipv6Addr>().is_err() {
+            return false;
+        }
+    }
+
+    host_part.len() == host.len() || authority.port_u16().is_some()
 }
 
 fn derive_base_url(state: &AppState, headers: &HeaderMap) -> String {
@@ -98,18 +129,26 @@ fn derive_base_url(state: &AppState, headers: &HeaderMap) -> String {
         return url.clone();
     }
 
-    let proto = match first_header_value(headers, "x-forwarded-proto")
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("https") => "https",
-        _ => "http",
+    let proto = if state.trust_proxy {
+        match first_header_value(headers, "x-forwarded-proto")
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("https") => "https",
+            _ => "http",
+        }
+    } else {
+        "http"
     };
 
-    if let Some(host) = first_header_value(headers, "x-forwarded-host")
-        .or_else(|| first_header_value(headers, "host"))
-        .filter(|h| is_safe_host(h))
-    {
+    let candidate_host = if state.trust_proxy {
+        first_header_value(headers, "x-forwarded-host")
+            .or_else(|| first_header_value(headers, "host"))
+    } else {
+        first_header_value(headers, "host")
+    };
+
+    if let Some(host) = candidate_host.filter(|h| is_safe_host(h)) {
         return format!("{proto}://{host}");
     }
 
@@ -134,11 +173,19 @@ fn auth_session_to_json(session: &AuthSession) -> serde_json::Value {
     })
 }
 
-fn extract_client_ip(headers: &HeaderMap, connect_addr: Option<SocketAddr>) -> Option<String> {
-    first_header_value(headers, "x-forwarded-for")
-        .or_else(|| first_header_value(headers, "x-real-ip"))
-        .map(str::to_owned)
-        .or_else(|| connect_addr.map(|addr| addr.ip().to_string()))
+fn extract_client_ip(
+    headers: &HeaderMap,
+    connect_addr: Option<SocketAddr>,
+    trust_proxy: bool,
+) -> Option<String> {
+    if trust_proxy {
+        first_header_value(headers, "x-forwarded-for")
+            .or_else(|| first_header_value(headers, "x-real-ip"))
+            .map(str::to_owned)
+            .or_else(|| connect_addr.map(|addr| addr.ip().to_string()))
+    } else {
+        connect_addr.map(|addr| addr.ip().to_string())
+    }
 }
 
 pub async fn health() -> impl IntoResponse {
@@ -201,7 +248,7 @@ pub async fn trpc_handler(
         }
     };
 
-    let client_ip = extract_client_ip(&headers, connect_addr);
+    let client_ip = extract_client_ip(&headers, connect_addr, state.trust_proxy);
     let ctx = TrpcContext {
         session,
         request_headers: headers,
@@ -216,4 +263,54 @@ pub async fn trpc_handler(
     let mut response = (status, resp_body).into_response();
     response.headers_mut().extend(resp_headers);
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn host_validation_rejects_metacharacters_and_userinfo() {
+        assert!(is_safe_host("panel.example.com"));
+        assert!(is_safe_host("panel.example.com:8443"));
+        assert!(is_safe_host("localhost:3000"));
+        assert!(is_safe_host("[::1]:3000"));
+        assert!(is_safe_host("[2001:db8::1]"));
+
+        for bad in [
+            "",
+            "evil.com\"><script>",
+            "evil.com'><script>",
+            "evil.com;foo=bar",
+            "user@evil.com",
+            "evil.com/path",
+            "evil.com?a=1",
+            "evil.com#frag",
+            "evil.com:99999",
+            "[not-ipv6]:3000",
+            "::1",
+            "evil.com<x>",
+        ] {
+            assert!(!is_safe_host(bad), "expected host {bad:?} to be rejected");
+        }
+    }
+
+    #[test]
+    fn client_ip_respects_trust_proxy() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.10, 10.0.0.1"));
+        headers.insert("x-real-ip", HeaderValue::from_static("198.51.100.2"));
+        let peer: SocketAddr = "127.0.0.1:4242".parse().unwrap();
+
+        assert_eq!(
+            extract_client_ip(&headers, Some(peer), false).as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            extract_client_ip(&headers, Some(peer), true).as_deref(),
+            Some("203.0.113.10")
+        );
+        assert_eq!(extract_client_ip(&headers, None, false), None);
+    }
 }
