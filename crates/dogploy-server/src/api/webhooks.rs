@@ -1282,10 +1282,11 @@ pub async fn get_gitlab_callback(
         return json_error(StatusCode::FORBIDDEN, "State does not match session");
     }
 
-    if let Some(cookie_state) = extract_cookie(&headers, GITLAB_STATE_COOKIE) {
-        if !constant_time_eq_str(cookie_state, state_token) {
-            return json_error(StatusCode::BAD_REQUEST, "Invalid state");
-        }
+    let Some(cookie_state) = extract_cookie(&headers, GITLAB_STATE_COOKIE) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid state");
+    };
+    if !constant_time_eq_str(cookie_state, state_token) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid state");
     }
 
     if let Some(q_id) = query.gitlab_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1409,7 +1410,7 @@ pub async fn get_gitlab_callback(
     let expires_at: Option<i32> = result
         .get("expires_in")
         .and_then(Value::as_i64)
-        .map(|secs| Utc::now().timestamp().saturating_add(secs) as i32);
+        .and_then(|secs| i32::try_from(Utc::now().timestamp().saturating_add(secs)).ok());
 
     if sqlx::query(
         r#"
@@ -1582,10 +1583,11 @@ pub async fn get_gitea_callback(
         return json_error(StatusCode::FORBIDDEN, "State does not match session");
     }
 
-    if let Some(cookie_state) = extract_cookie(&headers, GITEA_STATE_COOKIE) {
-        if !constant_time_eq_str(cookie_state, state_token) {
-            return json_error(StatusCode::BAD_REQUEST, "Invalid state");
-        }
+    let Some(cookie_state) = extract_cookie(&headers, GITEA_STATE_COOKIE) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid state");
+    };
+    if !constant_time_eq_str(cookie_state, state_token) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid state");
     }
 
     let gitea_id = &state_payload.provider_id;
@@ -1712,7 +1714,7 @@ pub async fn get_gitea_callback(
     let expires_at: Option<i32> = result
         .get("expires_in")
         .and_then(Value::as_i64)
-        .map(|secs| now_ts.saturating_add(secs) as i32);
+        .and_then(|secs| i32::try_from(now_ts.saturating_add(secs)).ok());
 
     if let Err(err) = sqlx::query(
         r#"

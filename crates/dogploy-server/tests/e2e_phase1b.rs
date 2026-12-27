@@ -684,6 +684,19 @@ async fn oauth_callbacks_enforce_signed_state_and_encrypt_tokens() {
         .1
         .into_owned();
 
+    // Missing CSRF cookie must fail closed with 400 even with valid signed state
+    let no_cookie_resp = h
+        .client
+        .get(format!(
+            "{}/api/providers/gitlab/callback?code=mock_code&state={gl_state}",
+            h.base_url
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_cookie_resp.status(), StatusCode::BAD_REQUEST);
+
     // Cross-user replay of valid state must fail with 403
     let replay_resp = h
         .client
@@ -756,6 +769,19 @@ async fn oauth_callbacks_enforce_signed_state_and_encrypt_tokens() {
         .unwrap()
         .1
         .into_owned();
+
+    // Missing CSRF cookie must fail closed with 400 even with valid signed state
+    let gt_no_cookie_resp = h
+        .client
+        .get(format!(
+            "{}/api/providers/gitea/callback?code=mock_code&state={gt_state}",
+            h.base_url
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gt_no_cookie_resp.status(), StatusCode::BAD_REQUEST);
 
     let gt_cb_resp = h
         .client
