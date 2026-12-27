@@ -119,7 +119,7 @@ impl NetworkRow {
             enable_ipv4: row.get("enableIPv4"),
             enable_ipv6: row.get("enableIPv6"),
             mtu: row.get("mtu"),
-            ipam: row.get("ipam"),
+            ipam: row.get::<Option<Value>, _>("ipam").unwrap_or_else(|| json!({})),
             created_at: row.get("createdAt"),
             organization_id: row.get("organizationId"),
             server_id: row.get("serverId"),

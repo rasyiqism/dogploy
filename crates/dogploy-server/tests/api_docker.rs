@@ -1833,6 +1833,38 @@ async fn network_router_rbac_isolation_validation_and_crud() {
     let after_rm = trpc_query(addr, "network.one", json!({ "networkId": network_id }), &cookie_owner_a).await;
     assert_eq!(after_rm.status, 404, "{}", after_rm.text());
 
+    // 11. Regression: nullable ipam column (ipam = NULL) must not panic
+    let null_ipam_id = rand_id();
+    sqlx::query(
+        r#"
+        INSERT INTO "network" ("networkId", "name", "dockerId", "driver", "internal", "attachable", "enableIPv4", "enableIPv6", "ipam", "createdAt", "organizationId", "serverId")
+        VALUES ($1, 'null-ipam-net', NULL, 'bridge'::"networkDriver", false, false, true, false, NULL, $2, $3, $4)
+        "#,
+    )
+    .bind(&null_ipam_id)
+    .bind(Utc::now().to_rfc3339())
+    .bind(&org_a)
+    .bind(&server_id)
+    .execute(&pool)
+    .await
+    .expect("insert null-ipam-net");
+
+    let null_one = trpc_query(addr, "network.one", json!({ "networkId": null_ipam_id }), &cookie_owner_a).await;
+    assert_eq!(null_one.status, 200, "{}", null_one.text());
+    assert_eq!(null_one.trpc_data()["ipam"], json!({}));
+
+    let null_all = trpc_query(addr, "network.all", json!({ "serverId": server_id }), &cookie_owner_a).await;
+    assert_eq!(null_all.status, 200, "{}", null_all.text());
+    let found_null = null_all
+        .trpc_data()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["networkId"] == null_ipam_id)
+        .cloned()
+        .expect("null-ipam-net in network.all");
+    assert_eq!(found_null["ipam"], json!({}));
+
     let recorded = ssh_commands.lock().unwrap().clone();
     assert!(recorded.iter().any(|c| c.starts_with("docker network create ") && c.contains("'app-net'")));
     assert!(recorded.iter().any(|c| c.starts_with("docker network rm ") && c.contains("'app-net'")));
