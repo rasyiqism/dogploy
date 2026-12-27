@@ -70,7 +70,7 @@ struct DocumentProps {
     base_url: String,
 }
 
-fn first_header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(crate) fn first_header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get(name)
         .and_then(|v| v.to_str().ok())
@@ -79,7 +79,7 @@ fn first_header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str>
         .filter(|s| !s.is_empty())
 }
 
-fn is_safe_host(host: &str) -> bool {
+pub(crate) fn is_safe_host(host: &str) -> bool {
     if host.is_empty()
         || !host
             .bytes()
@@ -161,7 +161,7 @@ fn auth_session_to_json(session: &AuthSession) -> serde_json::Value {
     })
 }
 
-fn extract_client_ip(
+pub(crate) fn extract_client_ip(
     headers: &HeaderMap,
     connect_addr: Option<SocketAddr>,
     trust_proxy: bool,

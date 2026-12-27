@@ -123,6 +123,16 @@ async fn run_serve(args: ServeArgs) -> Result<(), ServerError> {
     let pool = connect_pool(&cfg.db_config()).await?;
     let applied = apply_migrations(&pool, &migrations, cfg.allow_schema_mismatch).await?;
 
+    match dogploy_queue::cancel_stale_deployments(&pool).await {
+        Ok(cancelled) if cancelled > 0 => {
+            tracing::warn!(cancelled, "marked stale running deployments as error on startup");
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::error!(error = %err, "failed to recover stale deployments on startup");
+        }
+    }
+
     let auth = Arc::new(
         AuthState::new(
             pool.clone(),

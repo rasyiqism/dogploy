@@ -44,6 +44,10 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/health", get(routes::health))
         .route("/api/__document-props", get(routes::document_props))
         .route(
+            "/api/connect/{token}",
+            get(api::connect::get_connect_script).post(api::connect::post_connect_register),
+        )
+        .route(
             "/api/trpc/{*path}",
             get(routes::trpc_handler).post(routes::trpc_handler),
         )

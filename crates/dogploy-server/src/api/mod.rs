@@ -1,11 +1,13 @@
 //! Core tRPC API routers for `dogploy`.
 
+pub mod connect;
 pub mod context;
 pub mod environment;
 pub mod org;
 pub mod project;
 pub mod registry;
 pub mod sensitive_action;
+pub mod server;
 pub mod ssh_key;
 pub mod tag;
 pub mod user;
@@ -26,6 +28,7 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     project::register(&mut router, Arc::clone(&services));
     environment::register(&mut router, Arc::clone(&services));
     tag::register(&mut router, Arc::clone(&services));
-    ssh_key::register(&mut router, services);
+    ssh_key::register(&mut router, Arc::clone(&services));
+    server::register(&mut router, services);
     router
 }

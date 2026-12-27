@@ -9,8 +9,12 @@ mod store;
 use std::fmt;
 
 use axum::http::HeaderMap;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use dogploy_db::PgPool;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use thiserror::Error;
 
 pub use cookie::{hash_api_key, sign_session_token, verify_signed_cookie, SESSION_COOKIE_NAME};
@@ -117,6 +121,53 @@ impl AuthState {
     /// Signs a raw session token using this state's configured auth secret.
     pub fn sign_token(&self, token: &str) -> String {
         sign_session_token(token, &self.secret)
+    }
+
+    /// Computes the upstream-compatible connect-token HMAC signature:
+    /// `base64url(HMAC-SHA256(HMAC-SHA256(secret, "server-connect:" + privateKey), body)[0..16])`.
+    ///
+    /// Keeps `AuthState.secret` encapsulated and never exposes raw secret bytes.
+    pub fn connect_token_signature(&self, body: &str, private_key: &str) -> String {
+        type HmacSha256 = Hmac<Sha256>;
+        let mut key_mac =
+            HmacSha256::new_from_slice(self.secret.as_bytes()).expect("HMAC accepts any key size");
+        key_mac.update(b"server-connect:");
+        key_mac.update(private_key.as_bytes());
+        let signing_key = key_mac.finalize().into_bytes();
+
+        let mut body_mac =
+            HmacSha256::new_from_slice(&signing_key).expect("HMAC accepts any key size");
+        body_mac.update(body.as_bytes());
+        let digest = body_mac.finalize().into_bytes();
+        URL_SAFE_NO_PAD.encode(&digest[..16])
+    }
+
+    /// Verifies a connect-token signature in constant time.
+    pub fn verify_connect_token_signature(
+        &self,
+        body: &str,
+        private_key: &str,
+        signature: &str,
+    ) -> bool {
+        let Ok(received) = URL_SAFE_NO_PAD.decode(signature) else {
+            return false;
+        };
+        if received.len() != 16 {
+            return false;
+        }
+        let expected_b64 = self.connect_token_signature(body, private_key);
+        let Ok(expected) = URL_SAFE_NO_PAD.decode(expected_b64) else {
+            return false;
+        };
+        type HmacSha256 = Hmac<Sha256>;
+        // Compare via HMAC verify_slice on the exact truncated bytes for constant-time equality.
+        let mut cmp = HmacSha256::new_from_slice(&expected).expect("HMAC accepts any key size");
+        let mut received_mac =
+            HmacSha256::new_from_slice(&received).expect("HMAC accepts any key size");
+        cmp.update(b"ct-eq");
+        received_mac.update(b"ct-eq");
+        let tag = received_mac.finalize().into_bytes();
+        cmp.verify_slice(&tag).is_ok()
     }
 }
 
