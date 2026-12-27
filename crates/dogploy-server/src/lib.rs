@@ -6,6 +6,7 @@ pub mod deployer;
 pub mod headers;
 pub mod routes;
 pub mod spa;
+pub mod ws;
 
 use std::sync::Arc;
 
@@ -52,6 +53,17 @@ pub fn build_app(state: AppState) -> Router {
             "/api/trpc/{*path}",
             get(routes::trpc_handler).post(routes::trpc_handler),
         )
+        .route("/listen-deployment", get(ws::logs::listen_deployment_ws))
+        .route("/drawer-logs", get(ws::logs::drawer_logs_ws))
+        .route(
+            "/docker-container-logs",
+            get(ws::logs::docker_container_logs_ws),
+        )
+        .route(
+            "/docker-container-terminal",
+            get(ws::terminal::docker_container_terminal_ws),
+        )
+        .route("/terminal", get(ws::terminal::terminal_ws))
         .fallback(spa::serve_spa)
         .with_state(state)
         .nest("/api/auth", dogploy_auth::auth_router(auth_state))

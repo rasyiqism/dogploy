@@ -83,7 +83,7 @@ fn deployment_row_to_json(row: &PgRow) -> Value {
     })
 }
 
-fn check_member_service_allowlist(
+pub(crate) fn check_member_service_allowlist(
     perms: &MemberPermissions,
     project_id: &str,
     env_id: &str,
@@ -495,7 +495,7 @@ async fn check_preview_deployment_access(
 }
 
 #[derive(Debug)]
-struct DeploymentOwnerRow {
+pub(crate) struct DeploymentOwnerRow {
     deployment_id: String,
     status: Option<String>,
     log_path: String,
@@ -509,7 +509,7 @@ struct DeploymentOwnerRow {
     volume_backup_id: Option<String>,
 }
 
-async fn assert_deployment_access(
+pub(crate) async fn assert_deployment_access(
     services: &AppServices,
     org_id: &str,
     perms: &MemberPermissions,
@@ -599,7 +599,7 @@ async fn assert_deployment_access(
     Ok((owner, effective_server_id))
 }
 
-async fn load_ssh_target(
+pub(crate) async fn load_ssh_target(
     services: &AppServices,
     org_id: &str,
     server_id: &str,
@@ -649,7 +649,7 @@ async fn load_ssh_target(
 
 /// Validates a deployment `logPath` against NUL bytes, raw `..`, percent-encoded
 /// traversal (`%2e%2e`, `%2e.`, `.%2e`, `%2f`, `%5c`, `%00`), and backslashes.
-fn validate_log_path_syntax(raw: &str) -> Result<(), TrpcError> {
+pub(crate) fn validate_log_path_syntax(raw: &str) -> Result<(), TrpcError> {
     if raw.contains('\0') || raw.contains('\\') {
         return Err(TrpcError::bad_request("Invalid log path"));
     }
@@ -670,7 +670,7 @@ fn validate_log_path_syntax(raw: &str) -> Result<(), TrpcError> {
 
 /// Resolves and confines a local deployment log file strictly under `logs_dir`,
 /// canonicalizing symlinks so a symlink inside `logs_dir` cannot escape.
-fn resolve_confined_local_log(logs_dir: &Path, raw: &str) -> Result<Option<PathBuf>, TrpcError> {
+pub(crate) fn resolve_confined_local_log(logs_dir: &Path, raw: &str) -> Result<Option<PathBuf>, TrpcError> {
     validate_log_path_syntax(raw)?;
 
     let raw_path = Path::new(raw);

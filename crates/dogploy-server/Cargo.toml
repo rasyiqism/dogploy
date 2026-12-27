@@ -20,6 +20,7 @@ dogploy-queue = { path = "../dogploy-queue" }
 dogploy-runtime = { path = "../dogploy-runtime" }
 dogploy-traefik = { path = "../dogploy-traefik" }
 dogploy-trpc = { path = "../dogploy-trpc" }
+futures-util.workspace = true
 hex.workspace = true
 mime_guess.workspace = true
 rand.workspace = true
@@ -36,4 +37,5 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 russh.workspace = true
 ssh-key.workspace = true
+tokio-tungstenite = "0.28"
 urlencoding.workspace = true
