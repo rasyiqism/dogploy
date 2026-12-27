@@ -111,10 +111,8 @@ pub(crate) async fn find_session_by_token(
             SELECT m1."organization_id", m1."role"
             FROM "member" m1
             WHERE m1."user_id" = u."id"
-              AND (
-                  s."active_organization_id" IS NULL
-                  OR m1."organization_id" = s."active_organization_id"
-              )
+              AND s."active_organization_id" IS NOT NULL
+              AND m1."organization_id" = s."active_organization_id"
             ORDER BY m1."is_default" DESC, m1."created_at" DESC
             LIMIT 1
         ) m ON true

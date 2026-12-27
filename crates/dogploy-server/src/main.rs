@@ -42,7 +42,7 @@ struct ServeArgs {
     port: Option<u16>,
     #[arg(long)]
     base_path: Option<String>,
-    #[arg(long, hide_env_values = true)]
+    #[arg(long)]
     database_url: Option<String>,
     #[arg(long)]
     migrations_dir: Option<String>,
@@ -64,7 +64,7 @@ struct ServeArgs {
 
 #[derive(Args, Default)]
 struct MigrateArgs {
-    #[arg(long, hide_env_values = true)]
+    #[arg(long)]
     database_url: Option<String>,
     #[arg(long)]
     migrations_dir: Option<String>,
@@ -118,15 +118,18 @@ async fn run_serve(args: ServeArgs) -> Result<(), ServerError> {
     let backup_key_path = cfg.base_path.join("encryption.key");
     let cipher = Arc::new(FieldCipher::new(&cfg.secrets, Some(&backup_key_path))?);
 
-    let pool = connect_pool(&cfg.db_config()).await?;
     let migrations = load_journal_migrations(&cfg.migrations_dir)?;
+    let pool = connect_pool(&cfg.db_config()).await?;
     let applied = apply_migrations(&pool, &migrations, cfg.allow_schema_mismatch).await?;
 
-    let auth = Arc::new(AuthState::new(
-        pool,
-        cfg.secrets.better_auth_secret.clone(),
-        cfg.secure_cookies,
-    )?);
+    let auth = Arc::new(
+        AuthState::new(
+            pool,
+            cfg.secrets.better_auth_secret.clone(),
+            cfg.secure_cookies,
+        )?
+        .with_trust_proxy(cfg.trust_proxy),
+    );
     let trpc = Arc::new(TrpcRouter::new());
 
     let listener = bind_listener(&cfg.host, cfg.port).await?;
@@ -167,8 +170,8 @@ async fn run_serve(args: ServeArgs) -> Result<(), ServerError> {
 
 async fn run_migrate(args: MigrateArgs) -> Result<(), ServerError> {
     let cfg = load_migrate_config(|key| env_with_migrate_overrides(&args, key))?;
-    let pool = connect_pool(&cfg.db_config()).await?;
     let migrations = load_journal_migrations(&cfg.migrations_dir)?;
+    let pool = connect_pool(&cfg.db_config()).await?;
     let applied = apply_migrations(&pool, &migrations, cfg.allow_schema_mismatch).await?;
     tracing::info!(
         migrations_applied = applied,
@@ -182,6 +185,7 @@ async fn shutdown_signal() {
     let ctrl_c = async {
         if let Err(err) = tokio::signal::ctrl_c().await {
             tracing::error!(error = %err, "failed to install SIGINT handler");
+            std::future::pending::<()>().await;
         }
     };
 
@@ -193,6 +197,7 @@ async fn shutdown_signal() {
             }
             Err(err) => {
                 tracing::error!(error = %err, "failed to install SIGTERM handler");
+                std::future::pending::<()>().await;
             }
         }
     };

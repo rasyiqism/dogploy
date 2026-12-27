@@ -36,6 +36,8 @@ fn is_unsafe_path(rel_path: &str) -> bool {
         || rel_path.contains('\\')
         || rel_path.contains('\0')
         || lower.contains("%2e%2e")
+        || lower.contains("%2e.")
+        || lower.contains(".%2e")
         || lower.contains("%5c")
         || lower.contains("%00")
         || rel_path == ".gitkeep"
@@ -142,5 +144,32 @@ mod tests {
 
         let icon = mime_guess::from_path("favicon.ico").first_or_octet_stream();
         assert_eq!(cache_control_for_asset("favicon.ico", &icon), CACHE_STATIC);
+    }
+
+    #[test]
+    fn unsafe_path_rejects_mixed_dot_encodings() {
+        for bad in [
+            "../secret",
+            "foo/../bar",
+            "%2e%2e/secret",
+            "%2E%2E/secret",
+            "%2e./secret",
+            ".%2e/secret",
+            "%2E./secret",
+            ".%2E/secret",
+            "foo/%2e./bar",
+            "foo/.%2e/bar",
+            "a\\b",
+            "a%5cb",
+            "a%00b",
+            ".gitkeep",
+            "sub/.gitkeep",
+        ] {
+            assert!(is_unsafe_path(bad), "expected path {bad:?} to be rejected");
+        }
+
+        for good in ["", "index.html", "assets/index-abc123.js", "v1.2/app.js"] {
+            assert!(!is_unsafe_path(good), "expected path {good:?} to be allowed");
+        }
     }
 }

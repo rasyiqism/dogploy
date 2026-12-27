@@ -1,5 +1,7 @@
 //! PostgreSQL pool configuration and connection helper.
 
+use std::fmt;
+
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 
@@ -12,12 +14,23 @@ pub const DEFAULT_MIN_CONNECTIONS: u32 = 2;
 pub const DEFAULT_MAX_CONNECTIONS: u32 = 10;
 
 /// Configuration for connecting to PostgreSQL and guarding schema migrations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DbConfig {
     pub database_url: String,
     pub min_connections: u32,
     pub max_connections: u32,
     pub allow_schema_mismatch: bool,
+}
+
+impl fmt::Debug for DbConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DbConfig")
+            .field("database_url", &"[REDACTED]")
+            .field("min_connections", &self.min_connections)
+            .field("max_connections", &self.max_connections)
+            .field("allow_schema_mismatch", &self.allow_schema_mismatch)
+            .finish()
+    }
 }
 
 impl Default for DbConfig {

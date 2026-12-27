@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -98,18 +99,28 @@ impl HttpResponse {
     }
 }
 
-async fn send_request(
+async fn send_request_with_options(
     app: &Router,
     method: &str,
     path: &str,
     cookie: Option<&str>,
+    extra_headers: &[(&str, &str)],
     json_body: Option<Value>,
+    with_connect_info: bool,
 ) -> HttpResponse {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
     let router = app.clone();
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
+        if with_connect_info {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        } else {
+            let _ = axum::serve(listener, router).await;
+        }
     });
 
     let body_str = json_body.map(|v| v.to_string()).unwrap_or_default();
@@ -118,6 +129,9 @@ async fn send_request(
     );
     if let Some(c) = cookie {
         req.push_str(&format!("Cookie: {c}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
     }
     if !body_str.is_empty() {
         req.push_str("Content-Type: application/json\r\n");
@@ -155,6 +169,16 @@ async fn send_request(
         headers,
         body: body.to_string(),
     }
+}
+
+async fn send_request(
+    app: &Router,
+    method: &str,
+    path: &str,
+    cookie: Option<&str>,
+    json_body: Option<Value>,
+) -> HttpResponse {
+    send_request_with_options(app, method, path, cookie, &[], json_body, false).await
 }
 
 fn cookie_pair_from_set_cookie(set_cookie: &str) -> String {
@@ -385,6 +409,7 @@ async fn test_resolve_session_expired_row_returns_none() {
         pool: pool.clone(),
         secret: HARDCODED_LEGACY_SECRET.to_string(),
         secure_cookies: false,
+        trust_proxy: false,
     };
     assert!(matches!(
         resolve_session(&bad_state, &valid_headers).await,
@@ -809,4 +834,186 @@ async fn test_onboarding_refused_when_user_or_instance_owner_exists() {
             .await
             .expect("fetch instanceOwnerId");
     assert_eq!(owner_id.as_deref(), Some(existing_user_id));
+}
+
+#[tokio::test]
+async fn test_client_ip_respects_trust_proxy_flag() {
+    let Some((pool, _guard)) = setup_migrated_pool("trust_proxy").await else {
+        eprintln!("skipping postgres test: TEST_DATABASE_URL not set");
+        return;
+    };
+
+    let untrusted_state = Arc::new(AuthState::new(pool.clone(), TEST_SECRET, false).expect("state"));
+    assert!(!untrusted_state.trust_proxy);
+    let untrusted_app = Router::new().nest("/api/auth", auth_router(untrusted_state));
+
+    let trusted_state = Arc::new(
+        AuthState::new(pool.clone(), TEST_SECRET, false)
+            .expect("state")
+            .with_trust_proxy(true),
+    );
+    assert!(trusted_state.trust_proxy);
+    let trusted_app = Router::new().nest("/api/auth", auth_router(trusted_state));
+
+    // Sign up with spoofed forwarding headers while trust_proxy = false.
+    let res = send_request_with_options(
+        &untrusted_app,
+        "POST",
+        "/api/auth/sign-up/email",
+        None,
+        &[
+            ("X-Forwarded-For", "203.0.113.99, 10.0.0.1"),
+            ("X-Real-IP", "198.51.100.7"),
+        ],
+        Some(json!({
+            "email": "proxy-owner@example.com",
+            "password": TEST_PASSWORD,
+            "name": "Proxy"
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(res.status, 200, "sign-up body: {}", res.body);
+    let signup_tok = res.json()["token"].as_str().expect("token").to_string();
+    let signup_ip: Option<String> =
+        sqlx::query_scalar(r#"SELECT "ip_address" FROM "session" WHERE "token" = $1"#)
+            .bind(&signup_tok)
+            .fetch_one(&pool)
+            .await
+            .expect("fetch signup ip");
+    assert_eq!(signup_ip.as_deref(), Some("127.0.0.1"));
+
+    // Sign in with spoofed forwarding headers while trust_proxy = false -> ignored.
+    let res = send_request_with_options(
+        &untrusted_app,
+        "POST",
+        "/api/auth/sign-in/email",
+        None,
+        &[
+            ("X-Forwarded-For", "203.0.113.99"),
+            ("X-Real-IP", "198.51.100.7"),
+        ],
+        Some(json!({
+            "email": "proxy-owner@example.com",
+            "password": TEST_PASSWORD
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(res.status, 200, "sign-in body: {}", res.body);
+    let untrusted_tok = res.json()["token"].as_str().expect("token").to_string();
+    let untrusted_ip: Option<String> =
+        sqlx::query_scalar(r#"SELECT "ip_address" FROM "session" WHERE "token" = $1"#)
+            .bind(&untrusted_tok)
+            .fetch_one(&pool)
+            .await
+            .expect("fetch untrusted ip");
+    assert_eq!(untrusted_ip.as_deref(), Some("127.0.0.1"));
+
+    // Sign in with trust_proxy = true honors first valid X-Forwarded-For IP.
+    let res = send_request_with_options(
+        &trusted_app,
+        "POST",
+        "/api/auth/sign-in/email",
+        None,
+        &[
+            ("X-Forwarded-For", "not-an-ip, 203.0.113.42, 10.0.0.1"),
+            ("X-Real-IP", "198.51.100.7"),
+        ],
+        Some(json!({
+            "email": "proxy-owner@example.com",
+            "password": TEST_PASSWORD
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(res.status, 200, "trusted sign-in body: {}", res.body);
+    let trusted_tok = res.json()["token"].as_str().expect("token").to_string();
+    let trusted_ip: Option<String> =
+        sqlx::query_scalar(r#"SELECT "ip_address" FROM "session" WHERE "token" = $1"#)
+            .bind(&trusted_tok)
+            .fetch_one(&pool)
+            .await
+            .expect("fetch trusted ip");
+    assert_eq!(trusted_ip.as_deref(), Some("203.0.113.42"));
+
+    // Sign in with trust_proxy = true falls back to valid X-Real-IP when X-Forwarded-For is invalid.
+    let res = send_request_with_options(
+        &trusted_app,
+        "POST",
+        "/api/auth/sign-in/email",
+        None,
+        &[
+            ("X-Forwarded-For", "not-an-ip"),
+            ("X-Real-IP", "198.51.100.7"),
+        ],
+        Some(json!({
+            "email": "proxy-owner@example.com",
+            "password": TEST_PASSWORD
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(res.status, 200, "real-ip sign-in body: {}", res.body);
+    let real_ip_tok = res.json()["token"].as_str().expect("token").to_string();
+    let real_ip: Option<String> =
+        sqlx::query_scalar(r#"SELECT "ip_address" FROM "session" WHERE "token" = $1"#)
+            .bind(&real_ip_tok)
+            .fetch_one(&pool)
+            .await
+            .expect("fetch real ip");
+    assert_eq!(real_ip.as_deref(), Some("198.51.100.7"));
+}
+
+#[tokio::test]
+async fn test_set_active_org_null_persists_in_get_session() {
+    let Some((pool, _guard)) = setup_migrated_pool("set_active_null").await else {
+        eprintln!("skipping postgres test: TEST_DATABASE_URL not set");
+        return;
+    };
+
+    let state = Arc::new(AuthState::new(pool, TEST_SECRET, false).expect("state"));
+    let app = Router::new().nest("/api/auth", auth_router(state));
+
+    let res = send_request(
+        &app,
+        "POST",
+        "/api/auth/sign-up/email",
+        None,
+        Some(json!({
+            "email": "null-org@example.com",
+            "password": TEST_PASSWORD,
+            "name": "NullOrg"
+        })),
+    )
+    .await;
+    assert_eq!(res.status, 200, "sign-up body: {}", res.body);
+    let set_cookie = res
+        .set_cookies()
+        .into_iter()
+        .find(|c| c.starts_with(&format!("{SESSION_COOKIE_NAME}=")))
+        .expect("Set-Cookie header");
+    let cookie = cookie_pair_from_set_cookie(set_cookie);
+
+    let initial = send_request(&app, "GET", "/api/auth/get-session", Some(&cookie), None).await;
+    assert_eq!(initial.status, 200);
+    assert!(
+        initial.json()["session"]["activeOrganizationId"].is_string(),
+        "default org should be populated on sign-up"
+    );
+
+    let cleared = send_request(
+        &app,
+        "POST",
+        "/api/auth/organization/set-active",
+        Some(&cookie),
+        Some(json!({ "organizationId": null })),
+    )
+    .await;
+    assert_eq!(cleared.status, 200);
+    assert_eq!(cleared.json(), Value::Null);
+
+    let after = send_request(&app, "GET", "/api/auth/get-session", Some(&cookie), None).await;
+    assert_eq!(after.status, 200);
+    assert_eq!(after.json()["session"]["activeOrganizationId"], Value::Null);
 }

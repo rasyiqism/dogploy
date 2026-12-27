@@ -62,6 +62,7 @@ pub struct AuthState {
     pub pool: PgPool,
     pub secret: String,
     pub secure_cookies: bool,
+    pub trust_proxy: bool,
 }
 
 impl fmt::Debug for AuthState {
@@ -70,6 +71,7 @@ impl fmt::Debug for AuthState {
             .field("pool", &"[PgPool]")
             .field("secret", &"[REDACTED]")
             .field("secure_cookies", &self.secure_cookies)
+            .field("trust_proxy", &self.trust_proxy)
             .finish()
     }
 }
@@ -88,7 +90,15 @@ impl AuthState {
             pool,
             secret,
             secure_cookies,
+            trust_proxy: false,
         })
+    }
+
+    /// Configures whether proxy headers (`x-forwarded-for`, `x-real-ip`) are
+    /// trusted when deriving client IP addresses for new auth sessions.
+    pub fn with_trust_proxy(mut self, trust_proxy: bool) -> Self {
+        self.trust_proxy = trust_proxy;
+        self
     }
 }
 

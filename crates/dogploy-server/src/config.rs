@@ -173,11 +173,36 @@ fn parse_public_url(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<S
         return Ok(None);
     };
     let trimmed = raw.trim_end_matches('/');
-    let valid_scheme = trimmed.starts_with("http://") || trimmed.starts_with("https://");
     let has_bad_chars = trimmed.chars().any(|c| c.is_whitespace() || c.is_control());
-    if !valid_scheme || has_bad_chars {
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"));
+    let Some(after_scheme) = rest.filter(|_| !has_bad_chars) else {
         return Err(ServerError::Config(
             "PUBLIC_URL must be an http:// or https:// URL without whitespace".to_owned(),
+        ));
+    };
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let parsed = authority.parse::<axum::http::uri::Authority>().ok();
+    let valid_host = parsed.as_ref().is_some_and(|a| {
+        let host = a.host();
+        !host.is_empty()
+            && a.as_str() == authority
+            && (host.len() == authority.len() || a.port_u16().is_some())
+            && if host.starts_with('[') || host.ends_with(']') {
+                host.strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .is_some_and(|inner| inner.parse::<Ipv6Addr>().is_ok())
+            } else {
+                true
+            }
+    });
+    if !valid_host {
+        return Err(ServerError::Config(
+            "PUBLIC_URL must include a valid host authority".to_owned(),
         ));
     }
     Ok(Some(trimmed.to_owned()))
@@ -251,4 +276,51 @@ pub fn load_migrate_config(
     };
     cfg.db_config().validate()?;
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup_url(val: &'static str) -> impl Fn(&str) -> Option<String> {
+        move |key| (key == "PUBLIC_URL").then(|| val.to_owned())
+    }
+
+    #[test]
+    fn parse_public_url_rejects_hostless_and_invalid_authorities() {
+        for bad in [
+            "http://",
+            "https://",
+            "http:///path",
+            "https:///path",
+            "http://?query=1",
+            "http://#frag",
+            "http://:3000",
+            "http://example.com:",
+            "http://example.com:99999",
+            "http://user@example.com",
+            "http://[::not-ip]:3000",
+            "ftp://example.com",
+            "http://bad host",
+        ] {
+            assert!(
+                parse_public_url(&lookup_url(bad)).is_err(),
+                "expected PUBLIC_URL {bad:?} to be rejected"
+            );
+        }
+
+        assert_eq!(
+            parse_public_url(&lookup_url("http://localhost:3000")).unwrap(),
+            Some("http://localhost:3000".to_owned())
+        );
+        assert_eq!(
+            parse_public_url(&lookup_url("https://panel.example.com/")).unwrap(),
+            Some("https://panel.example.com".to_owned())
+        );
+        assert_eq!(
+            parse_public_url(&lookup_url("http://[::1]:3000/app/")).unwrap(),
+            Some("http://[::1]:3000/app".to_owned())
+        );
+        assert_eq!(parse_public_url(&|_| None).unwrap(), None);
+    }
 }

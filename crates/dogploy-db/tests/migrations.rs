@@ -135,6 +135,15 @@ fn test_db_config_defaults_min_2_max_10() {
     assert_eq!(valid.max_connections, 10);
     assert!(!valid.allow_schema_mismatch);
     assert!(valid.validate().is_ok());
+
+    let secret_cfg = DbConfig::new("postgres://admin:super-secret-pw@db.internal:5432/dogploy");
+    let dbg = format!("{secret_cfg:?}");
+    assert!(!dbg.contains("super-secret-pw"), "DbConfig Debug leaked password: {dbg}");
+    assert!(!dbg.contains("postgres://"), "DbConfig Debug leaked database_url: {dbg}");
+    assert!(dbg.contains("[REDACTED]"), "DbConfig Debug missing redaction: {dbg}");
+    assert!(dbg.contains("min_connections"));
+    assert!(dbg.contains("max_connections"));
+    assert!(dbg.contains("allow_schema_mismatch"));
 }
 
 #[test]

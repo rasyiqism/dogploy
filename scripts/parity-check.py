@@ -26,7 +26,7 @@ PROPRIETARY_ROUTERS: Set[str] = {
 EXCLUDED_BILLING_ROUTERS: Set[str] = {"stripe"}
 
 REGISTER_RE = re.compile(
-    r'\bregister_(?:query|mutation|procedure)\s*\(\s*"([^"]+)"'
+    r'\bregister_(?:query|mutation|subscription|procedure)\s*\(\s*"([^"]+)"'
 )
 IMPORT_RE = re.compile(
     r'import\s*\{([^}]+)\}\s*from\s*["\'](\./routers/[^"\']+)["\']'
@@ -433,13 +433,124 @@ def parse_router_file(router_path: pathlib.Path) -> Dict[str, Dict[str, object]]
     return procedures
 
 
+def normalize_router_name(name: str) -> str:
+    return name.lower().replace("-", "").replace("_", "")
+
+
+def strip_rust_comments(src: str) -> str:
+    """Strip Rust // and nested /* ... */ comments while preserving string/char literals."""
+    out: List[str] = []
+    i = 0
+    n = len(src)
+
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+
+        if ch == "/" and nxt == "/":
+            out.append("  ")
+            i += 2
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+
+        if ch == "/" and nxt == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if src[i] == "\n" else " ")
+                    i += 1
+            continue
+
+        # Raw string literals: r"...", r#"..."#, br#"..."#, cr#"..."#
+        raw_prefix_len = 0
+        if ch == "r":
+            raw_prefix_len = 1
+        elif ch in ("b", "c") and nxt == "r":
+            raw_prefix_len = 2
+        if raw_prefix_len and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+            j = i + raw_prefix_len
+            while j < n and src[j] == "#":
+                j += 1
+            if j < n and src[j] == '"':
+                hashes = "#" * (j - (i + raw_prefix_len))
+                close_seq = '"' + hashes
+                out.append(src[i : j + 1])
+                i = j + 1
+                end = src.find(close_seq, i)
+                if end == -1:
+                    out.append(src[i:])
+                    i = n
+                else:
+                    out.append(src[i : end + len(close_seq)])
+                    i = end + len(close_seq)
+                continue
+
+        # Normal / byte / C string literals
+        if ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = src[i]
+                out.append(c)
+                i += 1
+                if c == "\\" and i < n:
+                    out.append(src[i])
+                    i += 1
+                elif c == '"':
+                    break
+            continue
+
+        # Char literals (avoid consuming lifetime annotations like 'a or 'static)
+        if ch == "'":
+            if nxt == "\\" and i + 2 < n:
+                k = i + 2
+                if src[k] == "u" and k + 1 < n and src[k + 1] == "{":
+                    end_brace = src.find("}", k + 2)
+                    if end_brace != -1 and end_brace + 1 < n and src[end_brace + 1] == "'":
+                        out.append(src[i : end_brace + 2])
+                        i = end_brace + 2
+                        continue
+                elif src[k] == "x" and k + 3 < n and src[k + 3] == "'":
+                    out.append(src[i : k + 4])
+                    i = k + 4
+                    continue
+                elif k + 1 < n and src[k + 1] == "'":
+                    out.append(src[i : k + 2])
+                    i = k + 2
+                    continue
+            elif i + 2 < n and src[i + 1] != "\n" and src[i + 2] == "'":
+                out.append(src[i : i + 3])
+                i += 3
+                continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out)
+
+
 def scan_implemented(crates_dir: pathlib.Path) -> List[str]:
     """Scan Rust sources under crates_dir for registered tRPC procedures."""
     if not crates_dir.exists():
         return []
     found: Set[str] = set()
     for rs_file in sorted(crates_dir.rglob("*.rs")):
-        text = rs_file.read_text(encoding="utf-8")
+        rel_parts = rs_file.relative_to(crates_dir).parts
+        if "tests" in rel_parts:
+            continue
+        text = strip_rust_comments(rs_file.read_text(encoding="utf-8"))
         for m in REGISTER_RE.finditer(text):
             found.add(m.group(1))
     return sorted(found)
@@ -484,15 +595,15 @@ def main() -> int:
 
     forbidden_routers: Set[str] = set()
     for name in PROPRIETARY_ROUTERS | EXCLUDED_BILLING_ROUTERS | proprietary_keys | billing_keys:
-        forbidden_routers.add(name)
-        forbidden_routers.add(kebab_to_camel(name))
+        forbidden_routers.add(normalize_router_name(name))
+        forbidden_routers.add(normalize_router_name(kebab_to_camel(name)))
 
     # Also verify any files present in proprietary/ are added to forbidden set
     prop_dir = routers_dir / "proprietary"
     if prop_dir.is_dir():
         for pf in prop_dir.glob("*.ts"):
-            forbidden_routers.add(pf.stem)
-            forbidden_routers.add(kebab_to_camel(pf.stem))
+            forbidden_routers.add(normalize_router_name(pf.stem))
+            forbidden_routers.add(normalize_router_name(kebab_to_camel(pf.stem)))
 
     implemented_list = scan_implemented(args.implemented)
     proprietary_leaks: List[str] = []
@@ -500,7 +611,7 @@ def main() -> int:
 
     for full_name in implemented_list:
         router_name = full_name.split(".", 1)[0]
-        if router_name in forbidden_routers:
+        if normalize_router_name(router_name) in forbidden_routers:
             proprietary_leaks.append(full_name)
 
     routers_report: Dict[str, Dict[str, object]] = {}
@@ -582,6 +693,11 @@ def main() -> int:
     )
     if unmounted_files:
         print(f"WARNING: unmounted non-proprietary router files: {unmounted_files}", file=sys.stderr)
+    if unmatched_implemented:
+        print(
+            f"WARNING: unmatched implemented procedures not in upstream OSS index: {unmatched_implemented}",
+            file=sys.stderr,
+        )
     if proprietary_leaks:
         print(
             f"ERROR: forbidden proprietary/billing procedures implemented in Rust: {proprietary_leaks}",

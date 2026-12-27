@@ -37,19 +37,7 @@
     }
   },
   "proprietary_leaks": [],
-  "unmatched_implemented": [
-    "a.qry",
-    "app.get",
-    "app.update",
-    "demo.byId",
-    "demo.create",
-    "fast.second",
-    "health.ping",
-    "nullable.in",
-    "secret.deny",
-    "slow.first",
-    "z.mut"
-  ],
+  "unmatched_implemented": [],
   "routers": {
     "admin": {
       "file": "admin.ts",

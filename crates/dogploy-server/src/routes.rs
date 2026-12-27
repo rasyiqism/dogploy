@@ -235,16 +235,13 @@ pub async fn trpc_handler(
     let body_bytes = match to_bytes(body, MAX_TRPC_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(err) => {
-            let status = if err.to_string().contains("length limit") {
-                StatusCode::PAYLOAD_TOO_LARGE
+            let trpc_err = if err.to_string().contains("length limit") {
+                TrpcError::new(TrpcErrorCode::PayloadTooLarge, "Request body too large")
             } else {
-                StatusCode::BAD_REQUEST
-            };
-            return (
-                status,
-                Json(json!({ "error": { "message": "Invalid request body" } })),
-            )
-                .into_response();
+                TrpcError::new(TrpcErrorCode::BadRequest, "Invalid request body")
+            }
+            .with_path(path);
+            return (trpc_err.code.axum_status(), Json(trpc_err.to_wire_json())).into_response();
         }
     };
 
@@ -312,5 +309,50 @@ mod tests {
             Some("203.0.113.10")
         );
         assert_eq!(extract_client_ip(&headers, None, false), None);
+    }
+
+    #[tokio::test]
+    async fn trpc_handler_returns_413_wire_error_for_oversized_body() {
+        let pool = dogploy_db::PgPool::connect_lazy("postgres://u:p@127.0.0.1:5432/db")
+            .expect("lazy pool");
+        let auth = Arc::new(
+            AuthState::new(pool, "test-secret-0123456789abcdef0123456789", false)
+                .expect("auth state"),
+        );
+        let secrets = dogploy_crypto::ResolvedSecrets {
+            better_auth_secret: "test-secret-0123456789abcdef0123456789".to_owned(),
+            encryption_secret: None,
+            allow_legacy_decrypt: false,
+        };
+        let cipher = Arc::new(FieldCipher::new(&secrets, None).expect("cipher"));
+        let state = AppState::new(
+            auth,
+            Arc::new(TrpcRouter::new()),
+            cipher,
+            PathBuf::from("/tmp/dogploy-test"),
+            None,
+            "127.0.0.1".to_owned(),
+            3000,
+            false,
+        );
+
+        let oversized = vec![b'a'; MAX_TRPC_BODY_BYTES + 1];
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/trpc/demo.upload")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(oversized))
+            .expect("request");
+
+        let resp = trpc_handler(State(state), Path("demo.upload".to_owned()), req).await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let body = to_bytes(resp.into_body(), 16 * 1024).await.expect("body");
+        let wire: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(wire["error"]["json"]["message"], "Request body too large");
+        assert_eq!(wire["error"]["json"]["code"], -32013);
+        assert_eq!(wire["error"]["json"]["data"]["code"], "PAYLOAD_TOO_LARGE");
+        assert_eq!(wire["error"]["json"]["data"]["httpStatus"], 413);
+        assert_eq!(wire["error"]["json"]["data"]["path"], "demo.upload");
     }
 }

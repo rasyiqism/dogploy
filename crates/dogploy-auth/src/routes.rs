@@ -1,8 +1,9 @@
 //! Axum routes implementing Dokploy's `/api/auth` endpoints.
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Extension, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -115,14 +116,30 @@ fn normalize_email(raw: &str) -> Option<String> {
     Some(email)
 }
 
-fn client_ip(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| raw.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+fn valid_ip(raw: &str) -> Option<String> {
+    raw.trim().parse::<IpAddr>().ok().map(|ip| ip.to_string())
+}
+
+fn client_ip(
+    headers: &HeaderMap,
+    connect_addr: Option<SocketAddr>,
+    trust_proxy: bool,
+) -> Option<String> {
+    if trust_proxy {
+        let forwarded = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.split(',').find_map(valid_ip));
+        let real_ip = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(valid_ip);
+        forwarded
+            .or(real_ip)
+            .or_else(|| connect_addr.map(|addr| addr.ip().to_string()))
+    } else {
+        connect_addr.map(|addr| addr.ip().to_string())
+    }
 }
 
 fn client_user_agent(headers: &HeaderMap) -> Option<String> {
@@ -165,6 +182,7 @@ async fn get_session(State(state): State<Arc<AuthState>>, headers: HeaderMap) ->
 
 async fn sign_in_email(
     State(state): State<Arc<AuthState>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(body): Json<SignInEmailRequest>,
 ) -> Response {
@@ -178,7 +196,8 @@ async fn sign_in_email(
             "Invalid email or password",
         );
     };
-    let ip = client_ip(&headers);
+    let peer_addr = connect_info.map(|Extension(info)| info.0);
+    let ip = client_ip(&headers, peer_addr, state.trust_proxy);
     let ua = client_user_agent(&headers);
 
     match sign_in_with_email(&state.pool, &email, body.password, ip.as_deref(), ua.as_deref()).await {
@@ -201,6 +220,7 @@ async fn sign_in_email(
 
 async fn sign_up_email(
     State(state): State<Arc<AuthState>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(body): Json<SignUpEmailRequest>,
 ) -> Response {
@@ -222,7 +242,8 @@ async fn sign_up_email(
         );
     }
 
-    let ip = client_ip(&headers);
+    let peer_addr = connect_info.map(|Extension(info)| info.0);
+    let ip = client_ip(&headers, peer_addr, state.trust_proxy);
     let ua = client_user_agent(&headers);
     let last_name = body.last_name.trim();
 

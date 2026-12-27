@@ -12,6 +12,7 @@ pub enum TrpcErrorCode {
     NotFound,
     Conflict,
     PreconditionFailed,
+    PayloadTooLarge,
     TooManyRequests,
     InternalServerError,
     NotImplemented,
@@ -27,6 +28,7 @@ impl TrpcErrorCode {
             Self::NotFound => "NOT_FOUND",
             Self::Conflict => "CONFLICT",
             Self::PreconditionFailed => "PRECONDITION_FAILED",
+            Self::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
             Self::TooManyRequests => "TOO_MANY_REQUESTS",
             Self::InternalServerError => "INTERNAL_SERVER_ERROR",
             Self::NotImplemented => "NOT_IMPLEMENTED",
@@ -43,6 +45,7 @@ impl TrpcErrorCode {
             Self::NotFound => -32004,
             Self::Conflict => -32009,
             Self::PreconditionFailed => -32012,
+            Self::PayloadTooLarge => -32013,
             Self::TooManyRequests => -32029,
             Self::InternalServerError | Self::NotImplemented => -32603,
         }
@@ -58,6 +61,7 @@ impl TrpcErrorCode {
             Self::NotFound => 404,
             Self::Conflict => 409,
             Self::PreconditionFailed => 412,
+            Self::PayloadTooLarge => 413,
             Self::TooManyRequests => 429,
             Self::InternalServerError => 500,
             Self::NotImplemented => 501,
@@ -123,6 +127,9 @@ impl TrpcError {
             match extra {
                 Value::Object(map) => {
                     for (k, v) in map {
+                        if matches!(k.as_str(), "code" | "httpStatus" | "path") {
+                            continue;
+                        }
                         data.insert(k.clone(), v.clone());
                     }
                 }

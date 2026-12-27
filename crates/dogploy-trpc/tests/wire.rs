@@ -538,6 +538,22 @@ fn test_error_extra_data_preserved_for_sensitive_action_and_sign_in_requirement(
     );
 }
 
+#[test]
+fn test_error_extra_data_cannot_inject_reserved_fields_when_path_is_none() {
+    let err = TrpcError::new(TrpcErrorCode::Forbidden, "denied").with_extra_data(json!({
+        "code": "INJECTED",
+        "httpStatus": 200,
+        "path": "spoofed.path",
+        "reason": "policy"
+    }));
+    let wire = err.to_wire_json();
+    let data = wire["error"]["json"]["data"].as_object().expect("data object");
+    assert_eq!(data.get("code"), Some(&json!("FORBIDDEN")));
+    assert_eq!(data.get("httpStatus"), Some(&json!(403)));
+    assert_eq!(data.get("path"), None);
+    assert_eq!(data.get("reason"), Some(&json!("policy")));
+}
+
 #[tokio::test]
 async fn test_wrong_http_method_query_vs_mutation_rejected_405() {
     let mut router = TrpcRouter::new();
