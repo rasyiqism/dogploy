@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, STANDARD_NO_PAD as BASE64_NO_PAD};
 use base64::Engine as _;
 use russh::keys::{decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::{client, Channel, ChannelMsg, Disconnect};
+use russh::{client, Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect, Sig};
 use sha2::{Digest as _, Sha256};
 use ssh_key::private::{Ed25519Keypair, KeypairData, RsaKeypair};
 use ssh_key::rand_core::UnwrapErr;
@@ -166,6 +166,98 @@ impl SshPtyHandle {
     /// Closes the PTY channel.
     pub async fn close(&self) -> Result<(), RuntimeError> {
         self.channel
+            .close()
+            .await
+            .map_err(|err| RuntimeError::Ssh {
+                message: format!("failed to close PTY: {err}"),
+            })
+    }
+
+    /// Splits this PTY handle into independent reader and writer halves for concurrent I/O.
+    pub fn split(self) -> (SshPtyReader, SshPtyWriter) {
+        let (read_half, write_half) = self.channel.split();
+        let lease = Arc::new(self._lease);
+        (
+            SshPtyReader {
+                read_half,
+                pending: self.pending,
+                _lease: Arc::clone(&lease),
+            },
+            SshPtyWriter {
+                write_half,
+                _lease: lease,
+            },
+        )
+    }
+}
+
+/// Read half of a split [`SshPtyHandle`].
+pub struct SshPtyReader {
+    read_half: ChannelReadHalf,
+    pending: VecDeque<StreamChunk>,
+    _lease: Arc<SessionLease>,
+}
+
+impl SshPtyReader {
+    /// Reads the next stdout or stderr chunk, returning `None` once the channel closes.
+    pub async fn read(&mut self) -> Option<StreamChunk> {
+        if let Some(chunk) = self.pending.pop_front() {
+            return Some(chunk);
+        }
+        while let Some(msg) = self.read_half.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => return Some(StreamChunk::Stdout(data.to_vec())),
+                ChannelMsg::ExtendedData { data, ext: 1 } => {
+                    return Some(StreamChunk::Stderr(data.to_vec()))
+                }
+                ChannelMsg::Close => return None,
+                _ => continue,
+            }
+        }
+        None
+    }
+}
+
+/// Write half of a split [`SshPtyHandle`].
+pub struct SshPtyWriter {
+    write_half: ChannelWriteHalf<client::Msg>,
+    _lease: Arc<SessionLease>,
+}
+
+impl SshPtyWriter {
+    /// Sends raw bytes to the remote PTY stdin.
+    pub async fn write(&self, data: &[u8]) -> Result<(), RuntimeError> {
+        self.write_half
+            .data(Cursor::new(data))
+            .await
+            .map_err(|err| RuntimeError::Ssh {
+                message: format!("failed to write to PTY: {err}"),
+            })
+    }
+
+    /// Updates the remote PTY window dimensions.
+    pub async fn resize(&self, cols: u32, rows: u32) -> Result<(), RuntimeError> {
+        self.write_half
+            .window_change(cols, rows, 0, 0)
+            .await
+            .map_err(|err| RuntimeError::Ssh {
+                message: format!("failed to resize PTY: {err}"),
+            })
+    }
+
+    /// Signals EOF on the PTY input stream.
+    pub async fn eof(&self) -> Result<(), RuntimeError> {
+        self.write_half
+            .eof()
+            .await
+            .map_err(|err| RuntimeError::Ssh {
+                message: format!("failed to send EOF to PTY: {err}"),
+            })
+    }
+
+    /// Closes the PTY channel.
+    pub async fn close(&self) -> Result<(), RuntimeError> {
+        self.write_half
             .close()
             .await
             .map_err(|err| RuntimeError::Ssh {
@@ -478,6 +570,7 @@ impl SshPool {
                 })?;
 
             let mut exit_code: Option<u32> = None;
+            let mut exit_signal: Option<Sig> = None;
             while let Some(msg) = channel.wait().await {
                 match msg {
                     ChannelMsg::Data { data } => on_chunk(StreamChunk::Stdout(data.to_vec())),
@@ -485,6 +578,9 @@ impl SshPool {
                         on_chunk(StreamChunk::Stderr(data.to_vec()));
                     }
                     ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
+                    ChannelMsg::ExitSignal { signal_name, .. } => {
+                        exit_signal = Some(signal_name);
+                    }
                     ChannelMsg::Failure => {
                         return Err(RuntimeError::Ssh {
                             message: "SSH server rejected exec request".to_owned(),
@@ -495,7 +591,15 @@ impl SshPool {
                 }
             }
 
-            exit_code.ok_or_else(|| RuntimeError::Ssh {
+            if let Some(code) = exit_code {
+                return Ok(code);
+            }
+            if let Some(signal) = exit_signal {
+                return Err(RuntimeError::Ssh {
+                    message: format!("SSH command terminated by signal {signal:?}"),
+                });
+            }
+            Err(RuntimeError::Ssh {
                 message: "SSH channel closed without exit status".to_owned(),
             })
         })
@@ -1036,7 +1140,9 @@ async fn wait_for_channel_reply(
 }
 
 async fn disconnect_all(handles: Vec<Arc<client::Handle<PoolClientHandler>>>) {
+    let mut set = tokio::task::JoinSet::new();
     for handle in handles {
-        disconnect_one(handle).await;
+        set.spawn(disconnect_one(handle));
     }
+    while set.join_next().await.is_some() {}
 }

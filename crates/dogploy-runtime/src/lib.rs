@@ -15,7 +15,7 @@ pub use paths::{BasePaths, DEFAULT_BASE_PATH};
 pub use shell::{shell_join, shell_quote};
 pub use ssh::{
     generate_ed25519_keypair, generate_rsa_keypair, CommandOutput, SshPool, SshPoolConfig,
-    SshPtyHandle, SshTarget, StreamChunk,
+    SshPtyHandle, SshPtyReader, SshPtyWriter, SshTarget, StreamChunk,
 };
 
 #[derive(Debug, Error)]

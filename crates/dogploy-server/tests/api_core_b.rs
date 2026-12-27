@@ -1769,6 +1769,62 @@ async fn project_environment_tag_and_ssh_key_end_to_end() {
     .await;
     assert_eq!(res.status, 200, "{}", res.text());
 
+    // decrypt_env passes through plaintext and rejects corrupted enc:v1: ciphertext without leaking it.
+    let plain_proj = trpc_mutation(
+        &addr,
+        "project.create",
+        json!({ "name": "env-decrypt-check" }),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(plain_proj.status, 200, "{}", plain_proj.text());
+    let plain_proj_id = plain_proj.trpc_data()["project"]["projectId"]
+        .as_str()
+        .expect("projectId")
+        .to_owned();
+
+    sqlx::query(r#"UPDATE "project" SET "env" = 'LEGACY_PLAIN=ok' WHERE "projectId" = $1"#)
+        .bind(&plain_proj_id)
+        .execute(&pool)
+        .await
+        .expect("set plaintext env");
+    let res = trpc_query(
+        &addr,
+        "project.one",
+        Some(json!({ "projectId": plain_proj_id })),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.text());
+    assert_eq!(res.trpc_data()["env"], "LEGACY_PLAIN=ok");
+
+    let corrupted = "enc:v1:NOT_VALID_BASE64_CIPHERTEXT_SENTINEL";
+    sqlx::query(r#"UPDATE "project" SET "env" = $2 WHERE "projectId" = $1"#)
+        .bind(&plain_proj_id)
+        .bind(corrupted)
+        .execute(&pool)
+        .await
+        .expect("set corrupted env");
+    let res = trpc_query(
+        &addr,
+        "project.one",
+        Some(json!({ "projectId": plain_proj_id })),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(
+        res.status,
+        500,
+        "expected 500 on corrupted enc:v1: env, got {} {}",
+        res.status,
+        res.text()
+    );
+    assert!(
+        !res.text().contains("enc:v1:") && !res.text().contains("NOT_VALID_BASE64_CIPHERTEXT_SENTINEL"),
+        "error response leaked ciphertext: {}",
+        res.text()
+    );
+
     server_handle.abort();
     teardown_temp_db(&admin_url, &db_name, pool).await;
 }

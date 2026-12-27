@@ -17,6 +17,7 @@
 //! - `server.remove` enforces `require_sensitive_verification`.
 
 use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -135,6 +136,53 @@ fn validate_port(port: i32) -> Result<u16, TrpcError> {
         return Err(TrpcError::bad_request("Port must be between 1 and 65535"));
     }
     Ok(port as u16)
+}
+
+fn normalize_lexical(path: &Path) -> Result<PathBuf, TrpcError> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(TrpcError::new(
+                    TrpcErrorCode::Forbidden,
+                    "Log path escapes logs directory",
+                ));
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    Ok(out)
+}
+
+fn confine_log_path(logs_dir: &Path, raw_log_path: &str) -> Result<PathBuf, TrpcError> {
+    let base = normalize_lexical(logs_dir)?;
+    let candidate = Path::new(raw_log_path);
+    if !candidate.is_absolute() {
+        return Err(TrpcError::new(
+            TrpcErrorCode::Forbidden,
+            "Log path must be absolute and inside logs directory",
+        ));
+    }
+    let normalized = normalize_lexical(candidate)?;
+    if !normalized.starts_with(&base) {
+        return Err(TrpcError::new(
+            TrpcErrorCode::Forbidden,
+            "Log path is outside logs directory",
+        ));
+    }
+    if let (Ok(canon_base), Ok(canon_target)) = (std::fs::canonicalize(&base), std::fs::canonicalize(&normalized)) {
+        if !canon_target.starts_with(&canon_base) {
+            return Err(TrpcError::new(
+                TrpcErrorCode::Forbidden,
+                "Log path resolves outside logs directory",
+            ));
+        }
+        return Ok(canon_target);
+    }
+    Ok(normalized)
 }
 
 fn server_row_to_json(row: &PgRow) -> Value {
@@ -698,11 +746,10 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                         expires_at,
                         server_type: server_type.to_owned(),
                         enable_docker_cleanup: parsed.enable_docker_cleanup,
-                        onboarding: false,
+                        onboarding: parsed.onboarding,
                     },
                     &private_key,
                 );
-                let _ = parsed.onboarding;
 
                 Ok(json!({
                     "token": token,
@@ -804,8 +851,9 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 let Some(row) = row else {
                     return Ok(Value::Null);
                 };
-                let log_path: String = row.get("logPath");
-                let log = tokio::fs::read(&log_path)
+                let log_path_raw: String = row.get("logPath");
+                let safe_log_path = confine_log_path(&svc.paths.logs_path(), &log_path_raw)?;
+                let log = tokio::fs::read(&safe_log_path)
                     .await
                     .map(|bytes| {
                         let start = bytes.len().saturating_sub(SETUP_LOG_TAIL_BYTES);

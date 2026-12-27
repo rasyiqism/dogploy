@@ -86,6 +86,16 @@ impl server::Handler for TestSshServer {
                 session.extended_data(channel, 1, b"err-line\n".to_vec())?;
                 session.exit_status_request(channel, 42)?;
             }
+            "emit-exit-signal" => {
+                session.data(channel, b"partial\n".to_vec())?;
+                session.exit_signal_request(
+                    channel,
+                    russh::Sig::TERM,
+                    false,
+                    "terminated",
+                    "en",
+                )?;
+            }
             "sleep-slow" => {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 session.data(channel, b"late\n".to_vec())?;
@@ -753,4 +763,62 @@ async fn test_max_sessions_lru_and_concurrent_connect_preserve_active_leases() {
     assert_eq!(s2, b"completed-after-gate\n");
 
     srv_race.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_pty_split_and_exec_exit_signal() {
+    let (client_priv, client_pub_str) =
+        generate_ed25519_keypair("split-signal-test").expect("generate client key");
+    let client_pub = PublicKey::from_openssh(&client_pub_str).expect("parse client pubkey");
+    let srv = RunningTestServer::start(client_pub).await;
+
+    let pool = SshPool::new(SshPoolConfig {
+        connect_timeout: Duration::from_secs(5),
+        command_timeout: Duration::from_secs(5),
+        idle_ttl: Duration::from_secs(30),
+        max_sessions: 4,
+    });
+
+    let target = SshTarget {
+        server_id: "srv-split".to_owned(),
+        host: srv.addr.ip().to_string(),
+        port: srv.addr.port(),
+        username: "dogploy".to_owned(),
+        private_key_pem: client_priv,
+        host_key_fingerprint: Some(srv.host_fp_openssh.clone()),
+    };
+
+    // 1. exec_streaming surfaces ChannelMsg::ExitSignal signal name in RuntimeError.
+    let mut stdout = Vec::new();
+    let err = pool
+        .exec_streaming(&target, "emit-exit-signal", |chunk| {
+            if let StreamChunk::Stdout(bytes) = chunk {
+                stdout.extend_from_slice(&bytes);
+            }
+        })
+        .await
+        .expect_err("exit signal must return error");
+    assert_eq!(stdout, b"partial\n");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("TERM"),
+        "expected signal name TERM in error message, got: {msg}"
+    );
+
+    // 2. SshPtyHandle::split allows concurrent read and write/resize/close.
+    let pty = pool.open_pty(&target, 100, 30).await.expect("open pty");
+    let (mut reader, writer) = pty.split();
+    let read_task = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(2), reader.read())
+            .await
+            .expect("reader timeout")
+    });
+    writer.resize(120, 40).await.expect("writer resize");
+    writer.write(b"split-echo").await.expect("writer write");
+    let chunk = read_task.await.expect("join reader").expect("chunk");
+    assert_eq!(chunk, StreamChunk::Stdout(b"split-echo".to_vec()));
+    assert!(srv.resized.load(Ordering::SeqCst));
+    writer.close().await.expect("writer close");
+
+    srv.shutdown().await;
 }

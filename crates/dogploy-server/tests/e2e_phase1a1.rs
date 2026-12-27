@@ -9,7 +9,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use dogploy_auth::{hash_password, sign_session_token, AuthState, SESSION_COOKIE_NAME};
 use dogploy_crypto::{resolve_secrets, FieldCipher, ENCRYPTION_PREFIX};
 use dogploy_db::{apply_migrations, connect_pool, load_journal_migrations, DbConfig, PgPool};
-use dogploy_queue::{cancel_stale_deployments, DeploymentQueue, CANCELLED_ON_RESTART_MESSAGE};
+use dogploy_queue::{cancel_stale_deployments, DeploymentQueue};
 use dogploy_runtime::{BasePaths, SshPool, SshPoolConfig};
 use dogploy_server::api::{build_trpc_router, AppServices};
 use dogploy_server::{build_app, AppState};
@@ -895,10 +895,58 @@ async fn e2e_phase1a1_full_onboarding_connect_race_ssh_and_recovery() {
     .fetch_one(&pool)
     .await
     .expect("fetch recovered deployment");
-    assert_eq!(row.get::<String, _>("status"), "error");
-    assert_eq!(
-        row.get::<Option<String>, _>("errorMessage").as_deref(),
-        Some(CANCELLED_ON_RESTART_MESSAGE)
+    assert_eq!(row.get::<String, _>("status"), "cancelled");
+    assert_eq!(row.get::<Option<String>, _>("errorMessage"), None);
+
+    // 11b. server.generateConnectCommand forwards onboarding=true into token payload.
+    let onb_cmd = trpc_mutation(
+        &addr,
+        "server.generateConnectCommand",
+        json!({
+            "name": "connect-onb-vps",
+            "serverType": "deploy",
+            "enableDockerCleanup": true,
+            "onboarding": true
+        }),
+        &cookie_a,
+    )
+    .await;
+    assert_eq!(onb_cmd.status, 200, "{}", onb_cmd.text());
+    let onb_token = onb_cmd.trpc_data()["token"].as_str().expect("token").to_owned();
+    let decoded_onb = dogploy_server::api::connect::decode_connect_token(&onb_token)
+        .expect("decode connect token");
+    assert!(
+        decoded_onb.onboarding,
+        "expected onboarding=true to be forwarded into ConnectTokenPayload"
+    );
+
+    // 11c. server.setupLog rejects logPath outside services.paths.logs_path().
+    let bad_log_dep = format!("dep_badlog_{}", rand_id());
+    let bad_log_time = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"
+        INSERT INTO "deployment" ("deploymentId", "title", "status", "logPath", "createdAt", "serverId")
+        VALUES ($1, 'Setup Server', 'done', '/etc/passwd', $2, $3)
+        "#,
+    )
+    .bind(&bad_log_dep)
+    .bind(&bad_log_time)
+    .bind(&connected_server_id)
+    .execute(&pool)
+    .await
+    .expect("insert traversal Setup Server deployment");
+    let bad_log_resp = trpc_query(
+        &addr,
+        "server.setupLog",
+        Some(json!({ "serverId": connected_server_id })),
+        &cookie_a,
+    )
+    .await;
+    assert!(
+        bad_log_resp.status == 400 || bad_log_resp.status == 403,
+        "expected 400/403 for logPath outside logs_path, got {} {}",
+        bad_log_resp.status,
+        bad_log_resp.text()
     );
 
     // 12. Phase 3 agent procedure stays unregistered (501 NOT_IMPLEMENTED)

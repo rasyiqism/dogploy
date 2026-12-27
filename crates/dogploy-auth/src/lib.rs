@@ -123,11 +123,7 @@ impl AuthState {
         sign_session_token(token, &self.secret)
     }
 
-    /// Computes the upstream-compatible connect-token HMAC signature:
-    /// `base64url(HMAC-SHA256(HMAC-SHA256(secret, "server-connect:" + privateKey), body)[0..16])`.
-    ///
-    /// Keeps `AuthState.secret` encapsulated and never exposes raw secret bytes.
-    pub fn connect_token_signature(&self, body: &str, private_key: &str) -> String {
+    fn connect_token_signature_bytes(&self, body: &str, private_key: &str) -> [u8; 16] {
         type HmacSha256 = Hmac<Sha256>;
         let mut key_mac =
             HmacSha256::new_from_slice(self.secret.as_bytes()).expect("HMAC accepts any key size");
@@ -139,7 +135,15 @@ impl AuthState {
             HmacSha256::new_from_slice(&signing_key).expect("HMAC accepts any key size");
         body_mac.update(body.as_bytes());
         let digest = body_mac.finalize().into_bytes();
-        URL_SAFE_NO_PAD.encode(&digest[..16])
+        digest[..16].try_into().expect("16-byte truncated digest")
+    }
+
+    /// Computes the upstream-compatible connect-token HMAC signature:
+    /// `base64url(HMAC-SHA256(HMAC-SHA256(secret, "server-connect:" + privateKey), body)[0..16])`.
+    ///
+    /// Keeps `AuthState.secret` encapsulated and never exposes raw secret bytes.
+    pub fn connect_token_signature(&self, body: &str, private_key: &str) -> String {
+        URL_SAFE_NO_PAD.encode(self.connect_token_signature_bytes(body, private_key))
     }
 
     /// Verifies a connect-token signature in constant time.
@@ -155,10 +159,7 @@ impl AuthState {
         if received.len() != 16 {
             return false;
         }
-        let expected_b64 = self.connect_token_signature(body, private_key);
-        let Ok(expected) = URL_SAFE_NO_PAD.decode(expected_b64) else {
-            return false;
-        };
+        let expected = self.connect_token_signature_bytes(body, private_key);
         type HmacSha256 = Hmac<Sha256>;
         // Compare via HMAC verify_slice on the exact truncated bytes for constant-time equality.
         let mut cmp = HmacSha256::new_from_slice(&expected).expect("HMAC accepts any key size");

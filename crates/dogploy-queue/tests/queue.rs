@@ -495,20 +495,107 @@ async fn test_cancel_stale_deployments_only_updates_running_rows() {
         .await
         .expect("apply upstream migrations");
 
-    let rows = [
-        ("dep-run-1", Some("running"), None, None),
-        ("dep-run-2", Some("running"), None, None),
-        ("dep-done", Some("done"), None, Some("2026-01-01T00:00:00.000Z")),
-        ("dep-err", Some("error"), Some("build failed"), Some("2026-01-02T00:00:00.000Z")),
-        ("dep-cancel", Some("cancelled"), Some("manual cancel"), Some("2026-01-03T00:00:00.000Z")),
-        ("dep-null", None, None, None),
+    // Seed user -> organization -> project -> environment -> application, compose, preview_deployments,
+    // and schedules so we verify upstream cancel-deployments.ts semantics end-to-end.
+    sqlx::query(
+        r#"INSERT INTO "user" ("id", "email", "email_verified", "createdAt", "updated_at")
+           VALUES ('user-1', 'queue-test@example.com', true, now(), now())"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert user");
+
+    sqlx::query(
+        r#"INSERT INTO "organization" ("id", "name", "created_at", "owner_id") VALUES ('org-1', 'Test Org', now(), 'user-1')"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert org");
+
+    sqlx::query(
+        r#"INSERT INTO "project" ("projectId", "name", "createdAt", "organizationId")
+           VALUES ('proj-1', 'Test Project', '2026-01-01T00:00:00.000Z', 'org-1')"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert project");
+
+    sqlx::query(
+        r#"INSERT INTO "environment" ("environmentId", "name", "createdAt", "projectId")
+           VALUES ('env-1', 'production', '2026-01-01T00:00:00.000Z', 'proj-1')"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert environment");
+
+    sqlx::query(
+        r#"INSERT INTO "application" ("applicationId", "name", "appName", "createdAt", "environmentId", "applicationStatus")
+           VALUES
+             ('app-run', 'App Run', 'app-run', '2026-01-01T00:00:00.000Z', 'env-1', 'running'::"applicationStatus"),
+             ('app-done', 'App Done', 'app-done', '2026-01-01T00:00:00.000Z', 'env-1', 'done'::"applicationStatus")"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert applications");
+
+    sqlx::query(
+        r#"INSERT INTO "compose" ("composeId", "name", "appName", "createdAt", "environmentId", "composeStatus")
+           VALUES
+             ('cmp-run', 'Compose Run', 'cmp-run', '2026-01-01T00:00:00.000Z', 'env-1', 'running'::"applicationStatus"),
+             ('cmp-err', 'Compose Err', 'cmp-err', '2026-01-01T00:00:00.000Z', 'env-1', 'error'::"applicationStatus")"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert compose");
+
+    sqlx::query(
+        r#"INSERT INTO "preview_deployments"
+           ("previewDeploymentId", "branch", "pullRequestId", "pullRequestNumber", "pullRequestURL",
+            "pullRequestTitle", "createdAt", "appName", "previewStatus", "applicationId")
+           VALUES
+             ('prev-run', 'feat-1', 'pr-1', '1', 'https://example.com/1', 'PR 1', '2026-01-01T00:00:00.000Z', 'prev-1', 'running'::"applicationStatus", 'app-run'),
+             ('prev-done', 'feat-2', 'pr-2', '2', 'https://example.com/2', 'PR 2', '2026-01-01T00:00:00.000Z', 'prev-2', 'done'::"applicationStatus", 'app-done')"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert preview deployments");
+
+    sqlx::query(
+        r#"INSERT INTO "schedule"
+           ("scheduleId", "name", "cronExpression", "appName", "command", "scheduleType", "createdAt", "organizationId")
+           VALUES
+             ('sched-dokploy', 'Dokploy Job', '0 * * * *', 'sched-dokploy', 'echo hi', 'dokploy-server'::"scheduleType", '2026-01-01T00:00:00.000Z', 'org-1'),
+             ('sched-app', 'App Job', '0 * * * *', 'sched-app', 'echo hi', 'application'::"scheduleType", '2026-01-01T00:00:00.000Z', 'org-1')"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert schedules");
+
+    type SeedDeployment<'a> = (
+        &'a str,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+    );
+    let rows: [SeedDeployment<'_>; 7] = [
+        ("dep-run-1", Some("running"), None, None, None, Some("app-done"), None),
+        ("dep-run-sched-ok", Some("running"), None, None, Some("sched-dokploy"), None, Some("cmp-err")),
+        ("dep-run-sched-skip", Some("running"), None, None, Some("sched-app"), None, None),
+        ("dep-done", Some("done"), None, Some("2026-01-01T00:00:00.000Z"), None, None, None),
+        ("dep-err", Some("error"), Some("build failed"), Some("2026-01-02T00:00:00.000Z"), None, None, None),
+        ("dep-cancel", Some("cancelled"), Some("manual cancel"), Some("2026-01-03T00:00:00.000Z"), None, None, None),
+        ("dep-null", None, None, None, None, None, None),
     ];
 
-    for (id, status, err_msg, finished_at) in rows {
+    for (id, status, err_msg, finished_at, schedule_id, app_id, compose_id) in rows {
         sqlx::query(
             r#"INSERT INTO "deployment"
-               ("deploymentId", "title", "status", "logPath", "createdAt", "errorMessage", "finishedAt")
-               VALUES ($1, $2, $3::"deploymentStatus", $4, $5, $6, $7)"#,
+               ("deploymentId", "title", "status", "logPath", "createdAt", "errorMessage", "finishedAt",
+                "scheduleId", "applicationId", "composeId")
+               VALUES ($1, $2, $3::"deploymentStatus", $4, $5, $6, $7, $8, $9, $10)"#,
         )
         .bind(id)
         .bind(format!("Deploy {id}"))
@@ -517,6 +604,9 @@ async fn test_cancel_stale_deployments_only_updates_running_rows() {
         .bind("2026-01-01T00:00:00.000Z")
         .bind(err_msg)
         .bind(finished_at)
+        .bind(schedule_id)
+        .bind(app_id)
+        .bind(compose_id)
         .execute(&pool)
         .await
         .expect("insert deployment row");
@@ -544,12 +634,14 @@ async fn test_cancel_stale_deployments_only_updates_running_rows() {
         .map(|(id, status, err, fin)| (id, (status, err, fin)))
         .collect();
 
-    for id in ["dep-run-1", "dep-run-2"] {
+    for id in ["dep-run-1", "dep-run-sched-ok"] {
         let (status, err, fin) = &by_id[id];
-        assert_eq!(status.as_deref(), Some("error"));
-        assert_eq!(err.as_deref(), Some("Cancelled on server restart"));
-        assert!(fin.as_deref().is_some_and(|s| !s.is_empty()));
+        assert_eq!(status.as_deref(), Some("cancelled"));
+        assert_eq!(*err, None);
+        assert_eq!(*fin, None);
     }
+
+    assert_eq!(by_id["dep-run-sched-skip"].0.as_deref(), Some("running"));
 
     assert_eq!(
         by_id["dep-done"],
@@ -576,6 +668,48 @@ async fn test_cancel_stale_deployments_only_updates_running_rows() {
         )
     );
     assert_eq!(by_id["dep-null"], (None, None, None));
+
+    let app_statuses: Vec<(String, String)> = sqlx::query_as(
+        r#"SELECT "applicationId", "applicationStatus"::text FROM "application" ORDER BY "applicationId""#,
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("fetch app statuses");
+    assert_eq!(
+        app_statuses,
+        vec![
+            ("app-done".to_owned(), "idle".to_owned()),
+            ("app-run".to_owned(), "idle".to_owned()),
+        ]
+    );
+
+    let cmp_statuses: Vec<(String, String)> = sqlx::query_as(
+        r#"SELECT "composeId", "composeStatus"::text FROM "compose" ORDER BY "composeId""#,
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("fetch compose statuses");
+    assert_eq!(
+        cmp_statuses,
+        vec![
+            ("cmp-err".to_owned(), "idle".to_owned()),
+            ("cmp-run".to_owned(), "idle".to_owned()),
+        ]
+    );
+
+    let prev_statuses: Vec<(String, String)> = sqlx::query_as(
+        r#"SELECT "previewDeploymentId", "previewStatus"::text FROM "preview_deployments" ORDER BY "previewDeploymentId""#,
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("fetch preview statuses");
+    assert_eq!(
+        prev_statuses,
+        vec![
+            ("prev-done".to_owned(), "done".to_owned()),
+            ("prev-run".to_owned(), "idle".to_owned()),
+        ]
+    );
 
     // Running recovery a second time is idempotent.
     assert_eq!(

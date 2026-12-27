@@ -216,7 +216,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
 
                 tx.commit().await.map_err(map_db_err)?;
 
-                Ok(environment_row_to_json(&row, &svc.cipher))
+                environment_row_to_json(&row, &svc.cipher)
             }
         });
     }
@@ -337,10 +337,10 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     }
                 }
 
-                let mut out = environment_row_to_json(&env_row, &svc.cipher);
+                let mut out = environment_row_to_json(&env_row, &svc.cipher)?;
                 if let Value::Object(ref mut m) = out {
                     insert_env_services(m, env_svcs);
-                    m.insert("project".to_owned(), project_row_to_json(&proj_row, &svc.cipher));
+                    m.insert("project".to_owned(), project_row_to_json(&proj_row, &svc.cipher)?);
                 }
 
                 Ok(out)
@@ -409,7 +409,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     ServiceProjection::Detailed,
                 )
                 .await?;
-                let project_json = project_row_to_json(&proj_row, &svc.cipher);
+                let project_json = project_row_to_json(&proj_row, &svc.cipher)?;
 
                 let out: Vec<Value> = visible_rows
                     .into_iter()
@@ -565,7 +565,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
 
                 tx.commit().await.map_err(map_db_err)?;
 
-                Ok(environment_row_to_json(&deleted, &svc.cipher))
+                environment_row_to_json(&deleted, &svc.cipher)
             }
         });
     }
@@ -655,7 +655,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 .map_err(map_db_err)?
                 .ok_or_else(|| TrpcError::new(TrpcErrorCode::NotFound, "Environment not found"))?;
 
-                Ok(environment_row_to_json(&updated, &svc.cipher))
+                environment_row_to_json(&updated, &svc.cipher)
             }
         });
     }
@@ -743,7 +743,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     .await?;
                 tx.commit().await.map_err(map_db_err)?;
 
-                Ok(environment_row_to_json(&created, &svc.cipher))
+                environment_row_to_json(&created, &svc.cipher)
             }
         });
     }
@@ -888,17 +888,17 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     .iter()
                     .map(|r| {
                         let raw_env: String = r.get("env");
-                        json!({
+                        Ok(json!({
                             "environmentId": r.get::<String, _>("environmentId"),
                             "name": r.get::<String, _>("name"),
                             "description": r.get::<Option<String>, _>("description"),
                             "createdAt": r.get::<String, _>("createdAt"),
-                            "env": crate::api::project::decrypt_env(&svc.cipher, &raw_env),
+                            "env": crate::api::project::decrypt_env(&svc.cipher, &raw_env)?,
                             "projectId": r.get::<String, _>("projectId"),
                             "isDefault": r.get::<bool, _>("isDefault"),
-                        })
+                        }))
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, TrpcError>>()?;
 
                 Ok(json!({ "items": items, "total": total }))
             }
