@@ -97,6 +97,9 @@ fn map_auth_error(err: AuthError) -> Response {
         AuthError::EmailAlreadyExists => {
             error_response(StatusCode::CONFLICT, "USER_ALREADY_EXISTS", "User already exists")
         }
+        AuthError::Unauthorized => {
+            error_response(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Authentication required")
+        }
         AuthError::Forbidden => {
             error_response(StatusCode::FORBIDDEN, "FORBIDDEN", "You do not have access to this organization")
         }

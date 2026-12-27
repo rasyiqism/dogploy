@@ -2,6 +2,7 @@
 
 mod cookie;
 pub mod password;
+pub mod permissions;
 pub mod routes;
 mod store;
 
@@ -14,6 +15,10 @@ use thiserror::Error;
 
 pub use cookie::{sign_session_token, verify_signed_cookie, SESSION_COOKIE_NAME};
 pub use password::{hash_password, verify_password, MAX_PASSWORD_BYTES};
+pub use permissions::{
+    can_access_environment, can_access_project, can_access_server, can_manage_ssh_keys,
+    is_admin_or_owner, load_member_permissions, require_org_session, MemberPermissions,
+};
 pub use routes::auth_router;
 
 use cookie::{extract_cookie_value, validate_secret};
@@ -37,6 +42,8 @@ pub enum AuthError {
     AccountDisabled,
     #[error("email already exists")]
     EmailAlreadyExists,
+    #[error("unauthorized")]
+    Unauthorized,
     #[error("forbidden")]
     Forbidden,
     #[error("database error: {0}")]
