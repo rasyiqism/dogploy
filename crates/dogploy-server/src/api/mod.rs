@@ -2,6 +2,7 @@
 
 pub mod connect;
 pub mod context;
+pub mod docker_resources;
 pub mod environment;
 pub mod org;
 pub mod overview;
@@ -31,6 +32,7 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     tag::register(&mut router, Arc::clone(&services));
     ssh_key::register(&mut router, Arc::clone(&services));
     server::register(&mut router, Arc::clone(&services));
+    docker_resources::register(&mut router, Arc::clone(&services));
     overview::register(&mut router, services);
     router
 }
