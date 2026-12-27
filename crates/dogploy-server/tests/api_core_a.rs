@@ -1674,14 +1674,51 @@ async fn run_all_tests(pool: PgPool) {
             .expect("count registry");
     assert_eq!(count_after, 0);
 
-    // Verify exact 34 registered procedures in build_trpc_router (no fakes/stubs).
+    // Verify all 34 Batch A procedures are registered in build_trpc_router.
     let router = build_trpc_router(Arc::clone(&services));
-    assert_eq!(
-        router.registered_paths().len(),
-        34,
-        "expected exactly 34 registered procedures, got: {:?}",
-        router.registered_paths()
-    );
+    let paths = router.registered_paths();
+    let expected_batch_a = [
+        "organization.active",
+        "organization.all",
+        "organization.allInvitations",
+        "organization.create",
+        "organization.delete",
+        "organization.inviteMember",
+        "organization.one",
+        "organization.removeInvitation",
+        "organization.setDefault",
+        "organization.signInCompliance",
+        "organization.update",
+        "organization.updateMemberRole",
+        "organization.updateSensitiveActionVerification",
+        "organization.updateSignInRequirement",
+        "registry.all",
+        "registry.create",
+        "registry.one",
+        "registry.remove",
+        "registry.testRegistry",
+        "registry.testRegistryById",
+        "registry.update",
+        "sensitiveAction.ensureVerified",
+        "sensitiveAction.methods",
+        "sensitiveAction.verifyPassword",
+        "user.all",
+        "user.checkUserOrganizations",
+        "user.createApiKey",
+        "user.deleteApiKey",
+        "user.get",
+        "user.getPermissions",
+        "user.hasPassword",
+        "user.haveRootAccess",
+        "user.one",
+        "user.update",
+    ];
+    for proc_name in expected_batch_a {
+        assert!(
+            paths.contains(&proc_name),
+            "expected Batch A procedure {proc_name} to be registered, got: {paths:?}"
+        );
+    }
 
     handle.abort();
 }
