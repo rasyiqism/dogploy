@@ -19,7 +19,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::Cursor;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -111,6 +111,7 @@ impl Default for SshPoolConfig {
 pub struct SshPtyHandle {
     channel: Channel<client::Msg>,
     pending: VecDeque<StreamChunk>,
+    _lease: SessionLease,
 }
 
 impl SshPtyHandle {
@@ -294,11 +295,58 @@ impl client::Handler for PoolClientHandler {
     }
 }
 
+struct SessionMeta {
+    active_leases: AtomicUsize,
+    last_used: StdMutex<Instant>,
+}
+
+impl SessionMeta {
+    fn new(now: Instant) -> Self {
+        Self {
+            active_leases: AtomicUsize::new(0),
+            last_used: StdMutex::new(now),
+        }
+    }
+
+    fn is_leased(&self) -> bool {
+        self.active_leases.load(Ordering::Acquire) > 0
+    }
+
+    fn last_used(&self) -> Instant {
+        *self.last_used.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn touch(&self) {
+        *self.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+}
+
+struct SessionLease {
+    meta: Arc<SessionMeta>,
+}
+
+impl SessionLease {
+    fn acquire(meta: Arc<SessionMeta>) -> Self {
+        meta.active_leases.fetch_add(1, Ordering::AcqRel);
+        meta.touch();
+        Self { meta }
+    }
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        // Refresh last_used before releasing the lease so any observer that sees
+        // active_leases == 0 also observes the updated idle timestamp.
+        self.meta.touch();
+        self.meta.active_leases.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct PooledSession {
     generation: u64,
     handle: Arc<client::Handle<PoolClientHandler>>,
     server_fingerprint: [u8; 32],
-    last_used: Instant,
+    meta: Arc<SessionMeta>,
 }
 
 struct PoolInner {
@@ -353,7 +401,7 @@ impl SshPool {
     ) -> Result<u32, RuntimeError> {
         let timeout = self.inner.cfg.command_timeout;
         let result = tokio::time::timeout(timeout, async {
-            let (mut channel, key, generation) = self.open_channel_with_retry(target).await?;
+            let (mut channel, _lease) = self.open_channel_with_retry(target).await?;
             channel
                 .exec(true, command)
                 .await
@@ -379,7 +427,6 @@ impl SshPool {
                 }
             }
 
-            self.touch_session(&key, generation).await;
             exit_code.ok_or_else(|| RuntimeError::Ssh {
                 message: "SSH channel closed without exit status".to_owned(),
             })
@@ -419,7 +466,7 @@ impl SshPool {
     ) -> Result<SshPtyHandle, RuntimeError> {
         let timeout = self.inner.cfg.command_timeout;
         let result = tokio::time::timeout(timeout, async {
-            let (mut channel, key, generation) = self.open_channel_with_retry(target).await?;
+            let (mut channel, lease) = self.open_channel_with_retry(target).await?;
             let mut pending = VecDeque::new();
             channel
                 .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
@@ -435,8 +482,11 @@ impl SshPool {
                     message: format!("failed to request shell: {err}"),
                 })?;
             wait_for_channel_reply(&mut channel, &mut pending, "shell request").await?;
-            self.touch_session(&key, generation).await;
-            Ok(SshPtyHandle { channel, pending })
+            Ok(SshPtyHandle {
+                channel,
+                pending,
+                _lease: lease,
+            })
         })
         .await;
 
@@ -449,19 +499,32 @@ impl SshPool {
         }
     }
 
-    /// Disconnects and removes all closed or idle-expired sessions from the pool.
+    /// Disconnects and removes all closed or unleased idle-expired sessions from the pool.
+    ///
+    /// Sessions with active in-flight commands or open PTY handles are skipped so eviction
+    /// never kills live channels.
     pub async fn evict_idle(&self) {
         let idle_ttl = self.inner.cfg.idle_ttl;
         let removed = {
             let mut sessions = self.inner.sessions.lock().await;
             let stale_keys: Vec<PoolKey> = sessions
                 .iter()
-                .filter(|(_, s)| s.handle.is_closed() || s.last_used.elapsed() >= idle_ttl)
+                .filter(|(_, s)| {
+                    s.handle.is_closed()
+                        || (!s.meta.is_leased() && s.meta.last_used().elapsed() >= idle_ttl)
+                })
                 .map(|(k, _)| k.clone())
                 .collect();
             stale_keys
                 .into_iter()
-                .filter_map(|k| sessions.remove(&k).map(|s| s.handle))
+                .filter_map(|k| {
+                    let entry = sessions.remove(&k)?;
+                    if entry.meta.is_leased() || entry.handle.is_closed() {
+                        None
+                    } else {
+                        Some(entry.handle)
+                    }
+                })
                 .collect::<Vec<_>>()
         };
 
@@ -489,12 +552,12 @@ impl SshPool {
     async fn open_channel_with_retry(
         &self,
         target: &SshTarget,
-    ) -> Result<(Channel<client::Msg>, PoolKey, u64), RuntimeError> {
+    ) -> Result<(Channel<client::Msg>, SessionLease), RuntimeError> {
         let key = PoolKey::from_target(target);
-        let (handle, generation, was_reused) = self.acquire_session(&key, target).await?;
+        let (handle, generation, was_reused, lease) = self.acquire_session(&key, target).await?;
 
         match handle.channel_open_session().await {
-            Ok(channel) => Ok((channel, key, generation)),
+            Ok(channel) => Ok((channel, lease)),
             Err(err) if was_reused => {
                 tracing::debug!(
                     server_id = %target.server_id,
@@ -503,8 +566,10 @@ impl SshPool {
                     error = %err,
                     "reused SSH session failed to open channel; retrying once on fresh connection"
                 );
+                drop(lease);
                 self.evict_exact(&key, generation).await;
-                let (fresh_handle, fresh_gen) = self.connect_and_store(&key, target).await?;
+                let (fresh_handle, _fresh_gen, fresh_lease) =
+                    self.connect_and_store(&key, target).await?;
                 let channel =
                     fresh_handle
                         .channel_open_session()
@@ -514,7 +579,7 @@ impl SshPool {
                                 "failed to open SSH session channel after reconnect: {retry_err}"
                             ),
                         })?;
-                Ok((channel, key, fresh_gen))
+                Ok((channel, fresh_lease))
             }
             Err(err) => Err(RuntimeError::Ssh {
                 message: format!("failed to open SSH session channel: {err}"),
@@ -526,12 +591,14 @@ impl SshPool {
         &self,
         key: &PoolKey,
         target: &SshTarget,
-    ) -> Result<(Arc<client::Handle<PoolClientHandler>>, u64, bool), RuntimeError> {
+    ) -> Result<(Arc<client::Handle<PoolClientHandler>>, u64, bool, SessionLease), RuntimeError> {
         let stale_to_disconnect = {
             let mut sessions = self.inner.sessions.lock().await;
-            if let Some(entry) = sessions.get_mut(key) {
-                if !entry.handle.is_closed() && entry.last_used.elapsed() < self.inner.cfg.idle_ttl
-                {
+            if let Some(entry) = sessions.get(key) {
+                let reusable = !entry.handle.is_closed()
+                    && (entry.meta.is_leased()
+                        || entry.meta.last_used().elapsed() < self.inner.cfg.idle_ttl);
+                if reusable {
                     if let Some(expected_raw) = &target.host_key_fingerprint {
                         let actual_openssh = format_sha256_openssh(&entry.server_fingerprint);
                         verify_pinned_fingerprint(
@@ -541,10 +608,13 @@ impl SshPool {
                             &actual_openssh,
                         )?;
                     }
-                    entry.last_used = Instant::now();
-                    return Ok((Arc::clone(&entry.handle), entry.generation, true));
+                    let lease = SessionLease::acquire(Arc::clone(&entry.meta));
+                    return Ok((Arc::clone(&entry.handle), entry.generation, true, lease));
                 }
-                sessions.remove(key).map(|s| s.handle)
+                sessions
+                    .remove(key)
+                    .filter(|s| !s.meta.is_leased() && !s.handle.is_closed())
+                    .map(|s| s.handle)
             } else {
                 None
             }
@@ -554,55 +624,79 @@ impl SshPool {
             disconnect_one(handle).await;
         }
 
-        let (handle, generation) = self.connect_and_store(key, target).await?;
-        Ok((handle, generation, false))
+        let (handle, generation, lease) = self.connect_and_store(key, target).await?;
+        Ok((handle, generation, false, lease))
     }
 
     async fn connect_and_store(
         &self,
         key: &PoolKey,
         target: &SshTarget,
-    ) -> Result<(Arc<client::Handle<PoolClientHandler>>, u64), RuntimeError> {
+    ) -> Result<(Arc<client::Handle<PoolClientHandler>>, u64, SessionLease), RuntimeError> {
         let (handle, server_fingerprint) = self.connect_and_auth(target).await?;
         let handle = Arc::new(handle);
         let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
+        let meta = Arc::new(SessionMeta::new(Instant::now()));
+        let lease = SessionLease::acquire(Arc::clone(&meta));
 
         if self.inner.cfg.max_sessions == 0 {
-            return Ok((handle, generation));
+            return Ok((handle, generation, lease));
         }
 
         let evicted = {
             let mut sessions = self.inner.sessions.lock().await;
             let mut to_close = Vec::new();
 
-            // First prune closed and idle-expired entries.
+            // First prune closed and unleased idle-expired entries (never kill leased sessions).
             let stale_keys: Vec<PoolKey> = sessions
                 .iter()
                 .filter(|(_, s)| {
-                    s.handle.is_closed() || s.last_used.elapsed() >= self.inner.cfg.idle_ttl
+                    s.handle.is_closed()
+                        || (!s.meta.is_leased()
+                            && s.meta.last_used().elapsed() >= self.inner.cfg.idle_ttl)
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
             for k in stale_keys {
                 if let Some(s) = sessions.remove(&k) {
-                    to_close.push(s.handle);
+                    if !s.meta.is_leased() && !s.handle.is_closed() {
+                        to_close.push(s.handle);
+                    }
                 }
             }
 
+            // On concurrent cold-connect race, only disconnect the replaced session if unleased;
+            // detach leased sessions so their in-flight channels finish naturally.
             if let Some(replaced) = sessions.remove(key) {
-                to_close.push(replaced.handle);
+                if !replaced.meta.is_leased() && !replaced.handle.is_closed() {
+                    to_close.push(replaced.handle);
+                }
             }
 
             while sessions.len() >= self.inner.cfg.max_sessions {
-                let oldest_key = sessions
+                let oldest_unleased = sessions
                     .iter()
-                    .min_by_key(|(_, s)| s.last_used)
+                    .filter(|(_, s)| !s.meta.is_leased())
+                    .min_by_key(|(_, s)| s.meta.last_used())
                     .map(|(k, _)| k.clone());
-                let Some(oldest_key) = oldest_key else {
-                    break;
-                };
-                if let Some(oldest) = sessions.remove(&oldest_key) {
-                    to_close.push(oldest.handle);
+
+                if let Some(evict_key) = oldest_unleased {
+                    if let Some(oldest) = sessions.remove(&evict_key) {
+                        if !oldest.handle.is_closed() {
+                            to_close.push(oldest.handle);
+                        }
+                    }
+                } else {
+                    // All cached sessions are actively leased: detach the oldest from the map
+                    // without sending SSH_MSG_DISCONNECT so in-flight work completes cleanly.
+                    let oldest_leased = sessions
+                        .iter()
+                        .min_by_key(|(_, s)| s.meta.last_used())
+                        .map(|(k, _)| k.clone());
+                    let Some(detach_key) = oldest_leased else {
+                        break;
+                    };
+                    sessions.remove(&detach_key);
                 }
             }
 
@@ -612,7 +706,7 @@ impl SshPool {
                     generation,
                     handle: Arc::clone(&handle),
                     server_fingerprint,
-                    last_used: Instant::now(),
+                    meta,
                 },
             );
 
@@ -620,7 +714,7 @@ impl SshPool {
         };
 
         disconnect_all(evicted).await;
-        Ok((handle, generation))
+        Ok((handle, generation, lease))
     }
 
     async fn connect_and_auth(
@@ -718,22 +812,16 @@ impl SshPool {
         let removed = {
             let mut sessions = self.inner.sessions.lock().await;
             if sessions.get(key).is_some_and(|s| s.generation == generation) {
-                sessions.remove(key).map(|s| s.handle)
+                sessions
+                    .remove(key)
+                    .filter(|s| !s.meta.is_leased() && !s.handle.is_closed())
+                    .map(|s| s.handle)
             } else {
                 None
             }
         };
         if let Some(handle) = removed {
             disconnect_one(handle).await;
-        }
-    }
-
-    async fn touch_session(&self, key: &PoolKey, generation: u64) {
-        let mut sessions = self.inner.sessions.lock().await;
-        if let Some(entry) = sessions.get_mut(key) {
-            if entry.generation == generation {
-                entry.last_used = Instant::now();
-            }
         }
     }
 }

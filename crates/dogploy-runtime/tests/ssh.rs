@@ -11,6 +11,7 @@ use russh::keys::{decode_secret_key, HashAlg, PrivateKey, PublicKey};
 use russh::server::{self, Auth, ChannelOpenHandle, Msg, RunningServerHandle, Server as _, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, MethodSet};
 use tokio::net::TcpListener;
+use tokio::sync::{watch, Barrier, Notify};
 
 #[derive(Clone)]
 struct TestSshServer {
@@ -19,6 +20,10 @@ struct TestSshServer {
     pty_requested: Arc<AtomicBool>,
     shell_requested: Arc<AtomicBool>,
     resized: Arc<AtomicBool>,
+    exec_started_count: Arc<AtomicUsize>,
+    exec_started: Arc<Notify>,
+    exec_gate_rx: watch::Receiver<bool>,
+    auth_barrier: Option<Arc<Barrier>>,
 }
 
 impl server::Server for TestSshServer {
@@ -38,7 +43,14 @@ impl server::Handler for TestSshServer {
         user: &str,
         key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
-        if user == "dogploy" && key.public_key.key_data() == self.authorized_key.key_data() {
+        if let Some(barrier) = &self.auth_barrier {
+            if user == "race-user" {
+                barrier.wait().await;
+            }
+        }
+        if (user == "dogploy" || user == "race-user")
+            && key.public_key.key_data() == self.authorized_key.key_data()
+        {
             Ok(Auth::Accept)
         } else {
             Ok(Auth::reject())
@@ -78,6 +90,22 @@ impl server::Handler for TestSshServer {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 session.data(channel, b"late\n".to_vec())?;
                 session.exit_status_request(channel, 0)?;
+            }
+            "wait-for-gate" => {
+                let handle = session.handle();
+                let exec_started_count = Arc::clone(&self.exec_started_count);
+                let exec_started = Arc::clone(&self.exec_started);
+                let mut exec_gate_rx = self.exec_gate_rx.clone();
+                tokio::spawn(async move {
+                    exec_started_count.fetch_add(1, Ordering::SeqCst);
+                    exec_started.notify_waiters();
+                    let _ = exec_gate_rx.wait_for(|open| *open).await;
+                    let _ = handle.data(channel, b"completed-after-gate\n".to_vec()).await;
+                    let _ = handle.exit_status_request(channel, 0).await;
+                    let _ = handle.eof(channel).await;
+                    let _ = handle.close(channel).await;
+                });
+                return Ok(());
             }
             other => {
                 let body = format!("{other}\n");
@@ -150,12 +178,22 @@ struct RunningTestServer {
     pty_requested: Arc<AtomicBool>,
     shell_requested: Arc<AtomicBool>,
     resized: Arc<AtomicBool>,
+    exec_started_count: Arc<AtomicUsize>,
+    exec_started: Arc<Notify>,
+    exec_gate_tx: watch::Sender<bool>,
     handle: RunningServerHandle,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl RunningTestServer {
     async fn start(authorized_key: PublicKey) -> Self {
+        Self::start_with_auth_barrier(authorized_key, None).await
+    }
+
+    async fn start_with_auth_barrier(
+        authorized_key: PublicKey,
+        auth_barrier: Option<Arc<Barrier>>,
+    ) -> Self {
         let mut rng = ssh_key::rand_core::UnwrapErr(ssh_key::getrandom::SysRng);
         let host_key = PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519)
             .expect("generate ephemeral host key");
@@ -184,6 +222,9 @@ impl RunningTestServer {
         let pty_requested = Arc::new(AtomicBool::new(false));
         let shell_requested = Arc::new(AtomicBool::new(false));
         let resized = Arc::new(AtomicBool::new(false));
+        let exec_started_count = Arc::new(AtomicUsize::new(0));
+        let exec_started = Arc::new(Notify::new());
+        let (exec_gate_tx, exec_gate_rx) = watch::channel(false);
 
         let mut srv = TestSshServer {
             connections: Arc::clone(&connections),
@@ -191,6 +232,10 @@ impl RunningTestServer {
             pty_requested: Arc::clone(&pty_requested),
             shell_requested: Arc::clone(&shell_requested),
             resized: Arc::clone(&resized),
+            exec_started_count: Arc::clone(&exec_started_count),
+            exec_started: Arc::clone(&exec_started),
+            exec_gate_rx,
+            auth_barrier,
         };
 
         let (handle_tx, handle_rx) = tokio::sync::oneshot::channel();
@@ -209,6 +254,9 @@ impl RunningTestServer {
             pty_requested,
             shell_requested,
             resized,
+            exec_started_count,
+            exec_started,
+            exec_gate_tx,
             handle,
             task,
         }
@@ -492,4 +540,217 @@ async fn test_ssh_pool_max_sessions_evicts_oldest() {
     assert_eq!(srv.connections.load(Ordering::SeqCst), 3);
 
     srv.shutdown().await;
+}
+
+async fn wait_for_exec_count(counter: &AtomicUsize, notify: &Notify, expected: usize) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let notified = notify.notified();
+            if counter.load(Ordering::SeqCst) >= expected {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("wait for gated exec start");
+}
+
+#[tokio::test]
+async fn test_evict_idle_skips_active_exec_and_open_pty() {
+    let (client_priv, client_pub_str) =
+        generate_ed25519_keypair("idle-lease-test").expect("generate client key");
+    let client_pub = PublicKey::from_openssh(&client_pub_str).expect("parse client pubkey");
+    let srv = RunningTestServer::start(client_pub).await;
+
+    let pool = SshPool::new(SshPoolConfig {
+        connect_timeout: Duration::from_secs(5),
+        command_timeout: Duration::from_secs(5),
+        idle_ttl: Duration::from_millis(50),
+        max_sessions: 4,
+    });
+
+    let target = SshTarget {
+        server_id: "srv-idle-lease".to_owned(),
+        host: srv.addr.ip().to_string(),
+        port: srv.addr.port(),
+        username: "dogploy".to_owned(),
+        private_key_pem: client_priv,
+        host_key_fingerprint: Some(srv.host_fp_openssh.clone()),
+    };
+
+    let exec_pool = pool.clone();
+    let exec_target = target.clone();
+    let exec_task = tokio::spawn(async move {
+        let mut stdout = Vec::new();
+        let code = exec_pool
+            .exec_streaming(&exec_target, "wait-for-gate", |chunk| {
+                if let StreamChunk::Stdout(bytes) = chunk {
+                    stdout.extend_from_slice(&bytes);
+                }
+            })
+            .await
+            .expect("in-flight exec must survive evict_idle");
+        (code, stdout)
+    });
+
+    wait_for_exec_count(&srv.exec_started_count, &srv.exec_started, 1).await;
+    let mut pty = pool.open_pty(&target, 80, 24).await.expect("open pty");
+    assert_eq!(srv.connections.load(Ordering::SeqCst), 1);
+
+    // Wait past idle_ttl and run evict_idle(); both the PTY and exec share the leased session.
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    pool.evict_idle().await;
+
+    pty.write(b"still-alive").await.expect("pty write after evict_idle");
+    let chunk = tokio::time::timeout(Duration::from_secs(2), pty.read())
+        .await
+        .expect("pty read timeout")
+        .expect("pty must stay open after evict_idle");
+    assert_eq!(chunk, StreamChunk::Stdout(b"still-alive".to_vec()));
+
+    let _ = srv.exec_gate_tx.send(true);
+    let (code, stdout) = exec_task.await.expect("join exec_task");
+    assert_eq!(code, 0);
+    assert_eq!(stdout, b"completed-after-gate\n");
+    assert_eq!(srv.connections.load(Ordering::SeqCst), 1);
+
+    // Once both the exec and PTY release their leases, evict_idle() removes the expired session.
+    drop(pty);
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    pool.evict_idle().await;
+    pool.exec(&target, "reconnect")
+        .await
+        .expect("reconnect after lease release");
+    assert_eq!(srv.connections.load(Ordering::SeqCst), 2);
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_max_sessions_lru_and_concurrent_connect_preserve_active_leases() {
+    let (client_priv, client_pub_str) =
+        generate_ed25519_keypair("lease-pressure-test").expect("generate client key");
+    let client_pub = PublicKey::from_openssh(&client_pub_str).expect("parse client pubkey");
+
+    // Part A: max_sessions = 1 detaches leased sessions without disconnecting live exec or PTY.
+    let srv_lru = RunningTestServer::start(client_pub.clone()).await;
+    let lru_pool = SshPool::new(SshPoolConfig {
+        connect_timeout: Duration::from_secs(5),
+        command_timeout: Duration::from_secs(5),
+        idle_ttl: Duration::from_secs(30),
+        max_sessions: 1,
+    });
+
+    let t1 = SshTarget {
+        server_id: "srv-lru-1".to_owned(),
+        host: srv_lru.addr.ip().to_string(),
+        port: srv_lru.addr.port(),
+        username: "dogploy".to_owned(),
+        private_key_pem: client_priv.clone(),
+        host_key_fingerprint: Some(srv_lru.host_fp_openssh.clone()),
+    };
+    let t2 = SshTarget {
+        server_id: "srv-lru-2".to_owned(),
+        ..t1.clone()
+    };
+
+    let exec_pool = lru_pool.clone();
+    let exec_t1 = t1.clone();
+    let exec_task = tokio::spawn(async move {
+        let mut stdout = Vec::new();
+        let code = exec_pool
+            .exec_streaming(&exec_t1, "wait-for-gate", |chunk| {
+                if let StreamChunk::Stdout(bytes) = chunk {
+                    stdout.extend_from_slice(&bytes);
+                }
+            })
+            .await
+            .expect("in-flight exec must survive max_sessions LRU pressure");
+        (code, stdout)
+    });
+
+    wait_for_exec_count(&srv_lru.exec_started_count, &srv_lru.exec_started, 1).await;
+    let mut pty = lru_pool.open_pty(&t1, 80, 24).await.expect("open pty on t1");
+    assert_eq!(srv_lru.connections.load(Ordering::SeqCst), 1);
+
+    // Connecting t2 pushes t1 out of the 1-slot map; t1 must be detached, not disconnected.
+    let out_t2 = lru_pool.exec(&t2, "other-server").await.expect("t2 exec");
+    assert_eq!(out_t2.stdout, "other-server\n");
+    assert_eq!(srv_lru.connections.load(Ordering::SeqCst), 2);
+
+    pty.write(b"pty-survives").await.expect("pty write after LRU detach");
+    let chunk = tokio::time::timeout(Duration::from_secs(2), pty.read())
+        .await
+        .expect("pty read timeout")
+        .expect("pty must survive LRU detach");
+    assert_eq!(chunk, StreamChunk::Stdout(b"pty-survives".to_vec()));
+
+    let _ = srv_lru.exec_gate_tx.send(true);
+    let (code, stdout) = exec_task.await.expect("join lru exec_task");
+    assert_eq!(code, 0);
+    assert_eq!(stdout, b"completed-after-gate\n");
+    drop(pty);
+    srv_lru.shutdown().await;
+
+    // Part B: concurrent cold-connect race on the same PoolKey detaches the winner without killing it.
+    let barrier = Arc::new(Barrier::new(2));
+    let srv_race = RunningTestServer::start_with_auth_barrier(client_pub, Some(barrier)).await;
+    let race_pool = SshPool::new(SshPoolConfig {
+        connect_timeout: Duration::from_secs(5),
+        command_timeout: Duration::from_secs(5),
+        idle_ttl: Duration::from_secs(30),
+        max_sessions: 4,
+    });
+    let race_target = SshTarget {
+        server_id: "srv-race".to_owned(),
+        host: srv_race.addr.ip().to_string(),
+        port: srv_race.addr.port(),
+        username: "race-user".to_owned(),
+        private_key_pem: client_priv,
+        host_key_fingerprint: Some(srv_race.host_fp_openssh.clone()),
+    };
+
+    let p1 = race_pool.clone();
+    let r1 = race_target.clone();
+    let j1 = tokio::spawn(async move {
+        let mut stdout = Vec::new();
+        let code = p1
+            .exec_streaming(&r1, "wait-for-gate", |chunk| {
+                if let StreamChunk::Stdout(bytes) = chunk {
+                    stdout.extend_from_slice(&bytes);
+                }
+            })
+            .await
+            .expect("concurrent cold connect #1 must survive replacement");
+        (code, stdout)
+    });
+
+    let p2 = race_pool.clone();
+    let r2 = race_target.clone();
+    let j2 = tokio::spawn(async move {
+        let mut stdout = Vec::new();
+        let code = p2
+            .exec_streaming(&r2, "wait-for-gate", |chunk| {
+                if let StreamChunk::Stdout(bytes) = chunk {
+                    stdout.extend_from_slice(&bytes);
+                }
+            })
+            .await
+            .expect("concurrent cold connect #2 must succeed");
+        (code, stdout)
+    });
+
+    wait_for_exec_count(&srv_race.exec_started_count, &srv_race.exec_started, 2).await;
+    assert_eq!(srv_race.connections.load(Ordering::SeqCst), 2);
+    let _ = srv_race.exec_gate_tx.send(true);
+
+    let (c1, s1) = j1.await.expect("join j1");
+    let (c2, s2) = j2.await.expect("join j2");
+    assert_eq!(c1, 0);
+    assert_eq!(s1, b"completed-after-gate\n");
+    assert_eq!(c2, 0);
+    assert_eq!(s2, b"completed-after-gate\n");
+
+    srv_race.shutdown().await;
 }
