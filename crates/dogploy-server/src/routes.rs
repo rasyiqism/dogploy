@@ -1,0 +1,219 @@
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::body::to_bytes;
+use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use dogploy_auth::{resolve_session, AuthSession, AuthState};
+use dogploy_crypto::FieldCipher;
+use dogploy_trpc::{TrpcContext, TrpcError, TrpcErrorCode, TrpcRouter};
+use serde::Serialize;
+use serde_json::json;
+
+const MAX_TRPC_BODY_BYTES: usize = 10 * 1024 * 1024;
+const APP_NAME: &str = "Dokploy";
+const APP_DESCRIPTION: &str = "The Open Source alternative to Netlify, Vercel, Heroku.";
+
+#[derive(Clone)]
+pub struct AppState {
+    pub auth: Arc<AuthState>,
+    pub trpc: Arc<TrpcRouter>,
+    pub cipher: Arc<FieldCipher>,
+    pub base_path: PathBuf,
+    pub public_url: Option<String>,
+    pub default_host: String,
+    pub port: u16,
+}
+
+impl fmt::Debug for AppState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppState")
+            .field("auth", &self.auth)
+            .field("trpc_procedures", &self.trpc.registered_paths().len())
+            .field("cipher", &self.cipher)
+            .field("base_path", &self.base_path)
+            .field("public_url", &self.public_url)
+            .field("default_host", &self.default_host)
+            .field("port", &self.port)
+            .finish()
+    }
+}
+
+impl AppState {
+    pub fn new(
+        auth: Arc<AuthState>,
+        trpc: Arc<TrpcRouter>,
+        cipher: Arc<FieldCipher>,
+        base_path: PathBuf,
+        public_url: Option<String>,
+        default_host: String,
+        port: u16,
+    ) -> Self {
+        Self {
+            auth,
+            trpc,
+            cipher,
+            base_path,
+            public_url,
+            default_host,
+            port,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DocumentProps {
+    app_name: &'static str,
+    app_description: &'static str,
+    og_image_url: Option<&'static str>,
+    favicon_href: Option<&'static str>,
+    favicon_light_href: Option<&'static str>,
+    custom_css: Option<&'static str>,
+    base_url: String,
+}
+
+fn first_header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_safe_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.bytes().all(|b| {
+            b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@' | b'%')
+        })
+}
+
+fn derive_base_url(state: &AppState, headers: &HeaderMap) -> String {
+    if let Some(ref url) = state.public_url {
+        return url.clone();
+    }
+
+    let proto = match first_header_value(headers, "x-forwarded-proto")
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("https") => "https",
+        _ => "http",
+    };
+
+    if let Some(host) = first_header_value(headers, "x-forwarded-host")
+        .or_else(|| first_header_value(headers, "host"))
+        .filter(|h| is_safe_host(h))
+    {
+        return format!("{proto}://{host}");
+    }
+
+    let fallback_host = match state.default_host.as_str() {
+        "0.0.0.0" | "::" | "[::]" | "" => "localhost".to_owned(),
+        other if other.contains(':') && !other.starts_with('[') => format!("[{other}]"),
+        other => other.to_owned(),
+    };
+    format!("{proto}://{fallback_host}:{}", state.port)
+}
+
+fn auth_session_to_json(session: &AuthSession) -> serde_json::Value {
+    json!({
+        "sessionId": session.session_id,
+        "userId": session.user_id,
+        "email": session.email,
+        "name": session.name,
+        "role": session.role,
+        "activeOrganizationId": session.active_organization_id,
+        "twoFactorEnabled": session.two_factor_enabled,
+        "expiresAt": session.expires_at.to_rfc3339(),
+    })
+}
+
+fn extract_client_ip(headers: &HeaderMap, connect_addr: Option<SocketAddr>) -> Option<String> {
+    first_header_value(headers, "x-forwarded-for")
+        .or_else(|| first_header_value(headers, "x-real-ip"))
+        .map(str::to_owned)
+        .or_else(|| connect_addr.map(|addr| addr.ip().to_string()))
+}
+
+pub async fn health() -> impl IntoResponse {
+    (StatusCode::OK, Json(json!({ "ok": true })))
+}
+
+pub async fn document_props(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let props = DocumentProps {
+        app_name: APP_NAME,
+        app_description: APP_DESCRIPTION,
+        og_image_url: None,
+        favicon_href: None,
+        favicon_light_href: None,
+        custom_css: None,
+        base_url: derive_base_url(&state, &headers),
+    };
+    (StatusCode::OK, Json(props))
+}
+
+pub async fn trpc_handler(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+    req: Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let headers = parts.headers;
+    let method = parts.method;
+    let query = parts.uri.query().unwrap_or("").to_owned();
+    let connect_addr = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0);
+
+    let session = match resolve_session(&state.auth, &headers).await {
+        Ok(session) => session.as_ref().map(auth_session_to_json),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to resolve session for tRPC request");
+            let trpc_err = TrpcError::new(
+                TrpcErrorCode::InternalServerError,
+                "Authentication backend error",
+            );
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(trpc_err.to_wire_json()))
+                .into_response();
+        }
+    };
+
+    let body_bytes = match to_bytes(body, MAX_TRPC_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let status = if err.to_string().contains("length limit") {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return (
+                status,
+                Json(json!({ "error": { "message": "Invalid request body" } })),
+            )
+                .into_response();
+        }
+    };
+
+    let client_ip = extract_client_ip(&headers, connect_addr);
+    let ctx = TrpcContext {
+        session,
+        request_headers: headers,
+        client_ip,
+    };
+
+    let (status, resp_headers, resp_body) = state
+        .trpc
+        .handle_http(method, &path, &query, &body_bytes, ctx)
+        .await;
+
+    let mut response = (status, resp_body).into_response();
+    response.headers_mut().extend(resp_headers);
+    response
+}

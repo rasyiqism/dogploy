@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "dogploy"
+path = "src/main.rs"
+
 [dependencies]
 axum.workspace = true
 clap.workspace = true
@@ -11,7 +15,9 @@ dogploy-auth = { path = "../dogploy-auth" }
 dogploy-crypto = { path = "../dogploy-crypto" }
 dogploy-db = { path = "../dogploy-db" }
 dogploy-trpc = { path = "../dogploy-trpc" }
+hex.workspace = true
 mime_guess.workspace = true
+rand.workspace = true
 rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -19,3 +25,6 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+sqlx.workspace = true

@@ -1,0 +1,51 @@
+//! Axum HTTP server, CLI entrypoint, security headers, and embedded SPA host for `dogploy`.
+
+pub mod config;
+pub mod headers;
+pub mod routes;
+pub mod spa;
+
+use std::sync::Arc;
+
+use axum::middleware;
+use axum::routing::get;
+use axum::Router;
+use dogploy_auth::AuthError;
+use dogploy_crypto::CryptoError;
+use dogploy_db::DbError;
+use thiserror::Error;
+
+pub use config::{
+    generate_secret_hex, load_migrate_config, load_serve_config, MigrateConfig, ServerConfig,
+    DEFAULT_BASE_PATH, DEFAULT_HOST, DEFAULT_MIGRATIONS_DIR, DEFAULT_PORT,
+};
+pub use routes::AppState;
+
+#[derive(Debug, Error)]
+pub enum ServerError {
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
+    #[error(transparent)]
+    Db(#[from] DbError),
+    #[error(transparent)]
+    Auth(#[from] AuthError),
+    #[error("configuration error: {0}")]
+    Config(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub fn build_app(state: AppState) -> Router {
+    let auth_state = Arc::clone(&state.auth);
+    Router::new()
+        .route("/api/health", get(routes::health))
+        .route("/api/__document-props", get(routes::document_props))
+        .route(
+            "/api/trpc/{*path}",
+            get(routes::trpc_handler).post(routes::trpc_handler),
+        )
+        .fallback(spa::serve_spa)
+        .with_state(state)
+        .nest("/api/auth", dogploy_auth::auth_router(auth_state))
+        .layer(middleware::from_fn(headers::apply_security_headers))
+}
