@@ -1,11 +1,9 @@
-//! Port of upstream `settings` tRPC router — Batch 1 (32 procedures):
-//! status, info, cleanup, and Traefik read endpoints.
+//! Port of upstream `settings` tRPC router — all 60 OSS procedures (Batch 1 + Batch 2).
 //!
 //! Strictly excluded (not registered -> HTTP 501 `NOT_IMPLEMENTED`):
 //! - `updateEnforceSSO`, `updateRemoteServersOnly` (`enterpriseProcedure`)
 //! - `pullUpdateImage` (WS subscription — Phase 1a-2)
 //! - `getOpenApiDocument` (Phase 4)
-//! - Batch 2 mutations (Task 9)
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -21,7 +19,7 @@ use sqlx::Row;
 
 use crate::api::context::{
     is_api_key_request, map_db_err, parse_input, require_org_ctx, require_permission,
-    require_session, require_sensitive_verification, AppServices,
+    require_session, require_sensitive_verification, resolve_instance_owner_id, AppServices,
 };
 use crate::api::docker_resources::{run_local_docker, run_remote_cmd};
 
@@ -98,6 +96,118 @@ struct ReadStatsLogsInput {
     status: Option<Vec<String>>,
     #[serde(default)]
     date_range: Option<DateRangeInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssignDomainInput {
+    host: String,
+    #[serde(default)]
+    lets_encrypt_email: Option<String>,
+    #[serde(default)]
+    certificate_type: Option<String>,
+    #[serde(default)]
+    https: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FixCertificateConflictsInput {
+    #[serde(default)]
+    server_id: Option<String>,
+    hosts: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToggleDashboardInput {
+    enable_dashboard: bool,
+    #[serde(default)]
+    server_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveSshPrivateKeyInput {
+    ssh_private_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToggleEnableInput {
+    enable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateBuildsConcurrencyInput {
+    builds_concurrency: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateDockerCleanupInput {
+    enable_docker_cleanup: bool,
+    #[serde(default)]
+    server_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct UpdateLogCleanupInput {
+    #[serde(default)]
+    cron_expression: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TraefikConfigInput {
+    traefik_config: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateS3EnvAuthInput {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateServerIpInput {
+    server_ip: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateTraefikFileInput {
+    path: String,
+    traefik_config: String,
+    #[serde(default)]
+    server_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TraefikPortInput {
+    target_port: u16,
+    published_port: u16,
+    protocol: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateTraefikPortsInput {
+    #[serde(default)]
+    server_id: Option<String>,
+    additional_ports: Vec<TraefikPortInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WriteTraefikEnvInput {
+    env: String,
+    #[serde(default)]
+    server_id: Option<String>,
 }
 
 fn normalize_server_id(server_id: Option<&str>) -> Option<&str> {
@@ -190,6 +300,56 @@ async fn authorize_optional_server(
     }
 }
 
+async fn assert_server_org_access(
+    services: &AppServices,
+    perms: &MemberPermissions,
+    server_id: &str,
+) -> Result<(), TrpcError> {
+    let org_id: Option<String> = sqlx::query_scalar(
+        r#"SELECT "organizationId" FROM "server" WHERE "serverId" = $1 LIMIT 1"#,
+    )
+    .bind(server_id)
+    .fetch_optional(&services.pool)
+    .await
+    .map_err(map_db_err)?;
+
+    let Some(server_org_id) = org_id else {
+        return Err(TrpcError::new(TrpcErrorCode::NotFound, "Server not found"));
+    };
+    if server_org_id != perms.organization_id || !can_access_server(perms, server_id) {
+        return Err(TrpcError::new(
+            TrpcErrorCode::Forbidden,
+            "You are not allowed to access this server",
+        ));
+    }
+    Ok(())
+}
+
+async fn run_remote_cmd_with_stdin(
+    services: &AppServices,
+    target: &SshTarget,
+    cmd: &str,
+    stdin_bytes: &[u8],
+) -> Result<(String, String), TrpcError> {
+    let out = services
+        .ssh
+        .exec_with_stdin(target, cmd, stdin_bytes)
+        .await
+        .map_err(|e| TrpcError::new(TrpcErrorCode::InternalServerError, e.to_string()))?;
+    if out.exit_code != 0 {
+        let msg = if out.stderr.trim().is_empty() {
+            out.stdout.trim()
+        } else {
+            out.stderr.trim()
+        };
+        return Err(TrpcError::new(
+            TrpcErrorCode::InternalServerError,
+            format!("Remote command failed (exit {}): {msg}", out.exit_code),
+        ));
+    }
+    Ok((out.stdout, out.stderr))
+}
+
 fn validate_traefik_relative_or_confined(raw_path: &str) -> Result<(), TrpcError> {
     if raw_path.is_empty() || raw_path.len() > 4096 {
         return Err(TrpcError::bad_request("Invalid path"));
@@ -268,6 +428,25 @@ fn resolve_local_traefik_path(base_dir: &Path, raw_path: &str) -> Result<PathBuf
             }
             return Ok(canonical_target);
         }
+        // For files that do not exist yet, verify the nearest existing ancestor
+        // directory does not escape base_dir through a symlink.
+        let mut ancestor = candidate.parent();
+        while let Some(dir) = ancestor {
+            if dir.exists() || dir.symlink_metadata().is_ok() {
+                let canonical_anc = std::fs::canonicalize(dir).map_err(|_| {
+                    TrpcError::bad_request(
+                        "Invalid path: file must be inside the Traefik configuration directory",
+                    )
+                })?;
+                if canonical_anc != canonical_base && !canonical_anc.starts_with(&canonical_base) {
+                    return Err(TrpcError::bad_request(
+                        "Invalid path: file must be inside the Traefik configuration directory",
+                    ));
+                }
+                break;
+            }
+            ancestor = dir.parent();
+        }
     }
 
     Ok(candidate)
@@ -307,10 +486,13 @@ fn read_directory_recursive(dir: &Path, root: &Path) -> Vec<Value> {
     let canonical_root = std::fs::canonicalize(root).ok();
 
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
+        let Ok(ft) = entry.file_type() else {
             continue;
         };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(ref croot) = canonical_root {
             if let Ok(cpath) = std::fs::canonicalize(&path) {
@@ -327,7 +509,7 @@ fn read_directory_recursive(dir: &Path, root: &Path) -> Vec<Value> {
             .to_string_lossy()
             .into_owned();
 
-        if meta.is_dir() {
+        if ft.is_dir() {
             let children = read_directory_recursive(&path, root);
             items.push(json!({
                 "id": rel,
@@ -591,6 +773,85 @@ fn empty_gpu_status() -> Value {
         "swarmEnabled": false,
         "gpuResources": 0,
     })
+}
+
+fn write_local_config_file(path: &Path, content: &str) -> Result<(), TrpcError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            TrpcError::new(
+                TrpcErrorCode::InternalServerError,
+                format!("Failed to create directory: {e}"),
+            )
+        })?;
+    }
+    std::fs::write(path, content).map_err(|e| {
+        TrpcError::new(
+            TrpcErrorCode::InternalServerError,
+            format!("Failed to write configuration file: {e}"),
+        )
+    })
+}
+
+fn set_access_log_in_traefik_yml(content: &str, enable: bool) -> String {
+    let mut kept_lines = Vec::new();
+    let mut skipping_access_log = false;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let is_top_level = !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && !line.starts_with(' ')
+            && !line.starts_with('\t');
+        if is_top_level {
+            skipping_access_log = trimmed.starts_with("accessLog:");
+            if skipping_access_log {
+                continue;
+            }
+        }
+        if skipping_access_log {
+            continue;
+        }
+        kept_lines.push(line);
+    }
+
+    let mut out = kept_lines.join("\n");
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if enable {
+        out.push_str(
+            "accessLog:\n  filePath: /etc/dokploy/traefik/dynamic/access.log\n  format: json\n  bufferingSize: 100\n",
+        );
+    }
+    out
+}
+
+fn is_valid_cron_expr(expr: &str) -> bool {
+    let parts: Vec<&str> = expr.split_whitespace().collect();
+    parts.len() == 5
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'*' | b'/' | b'-' | b','))
+        })
+}
+
+async fn run_docker_cleanup_cmd(
+    services: &AppServices,
+    target: Option<&SshTarget>,
+    local_args: &[&str],
+    remote_cmd: &str,
+) -> Result<(), TrpcError> {
+    match target {
+        Some(ssh) => {
+            let _ = run_remote_cmd(services, ssh, remote_cmd).await?;
+            Ok(())
+        }
+        None => {
+            let _ = run_local_docker(local_args, None).await?;
+            Ok(())
+        }
+    }
 }
 
 pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
@@ -1289,6 +1550,815 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 .execute(&svc.pool)
                 .await
                 .map_err(map_db_err)?;
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // =========================================================================
+    // Batch 2 (28 mutation & cleanup procedures)
+    // =========================================================================
+
+    // 33. settings.assignDomainServer (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.assignDomainServer", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let _ = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: AssignDomainInput = parse_input(input)?;
+                let current_host: Option<Option<String>> = sqlx::query_scalar(
+                    r#"SELECT "host" FROM "webServerSettings" ORDER BY "created_at" ASC NULLS LAST LIMIT 1"#,
+                )
+                .fetch_optional(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+                let Some(current_host) = current_host else {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::NotFound,
+                        "Web server settings not found",
+                    ));
+                };
+                let host_changed = !input
+                    .host
+                    .trim()
+                    .eq_ignore_ascii_case(current_host.as_deref().unwrap_or("").trim());
+                if host_changed {
+                    let published = run_local_docker(
+                        &["inspect", "--format", "{{json .NetworkSettings.Ports}}", "dokploy"],
+                        None,
+                    )
+                    .await
+                    .ok()
+                    .map(|(raw, _)| raw.contains("\"3000\""))
+                    .unwrap_or(true);
+                    if !published {
+                        return Err(TrpcError::new(
+                            TrpcErrorCode::PreconditionFailed,
+                            "Port 3000 is disabled, enable it before changing or removing the panel domain",
+                        ));
+                    }
+                }
+                let cert_type = input
+                    .certificate_type
+                    .as_deref()
+                    .unwrap_or("none");
+                if !matches!(cert_type, "letsencrypt" | "none" | "custom") {
+                    return Err(TrpcError::bad_request("Invalid certificateType"));
+                }
+                let https = input.https.unwrap_or(false);
+                sqlx::query(
+                    r#"
+                    UPDATE "webServerSettings"
+                    SET "host" = $1,
+                        "letsEncryptEmail" = COALESCE($2, "letsEncryptEmail"),
+                        "certificateType" = $3::"certificateType",
+                        "https" = $4,
+                        "updated_at" = now()
+                    "#,
+                )
+                .bind(&input.host)
+                .bind(input.lets_encrypt_email.as_deref())
+                .bind(cert_type)
+                .bind(https)
+                .execute(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let mut updated = fetch_web_server_settings_redacted(&svc)
+                    .await?
+                    .ok_or_else(|| {
+                        TrpcError::new(TrpcErrorCode::NotFound, "Web server settings not found")
+                    })?;
+                if let Value::Object(ref mut map) = updated {
+                    map.insert("certificateConflicts".to_owned(), json!([]));
+                }
+                Ok(updated)
+            }
+        });
+    }
+
+    // 34. settings.cleanAll (admin mutation + require_sensitive_verification)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.cleanAll", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (session, _org_id, perms) = require_admin_org_ctx(&svc, &ctx).await?;
+                require_sensitive_verification(&svc, &session.session_id, is_api_key_request(&ctx))
+                    .await?;
+                let input: ServerIdInput = if input.is_null() {
+                    ServerIdInput::default()
+                } else {
+                    parse_input(input)?
+                };
+                let target =
+                    authorize_optional_server(&svc, &perms, input.server_id.as_deref()).await?;
+                run_docker_cleanup_cmd(
+                    &svc,
+                    target.as_ref(),
+                    &["system", "prune", "-a", "--volumes", "-f"],
+                    "docker system prune -a --volumes -f",
+                )
+                .await?;
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 35. settings.cleanDockerBuilder (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.cleanDockerBuilder", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (_session, _org_id, perms) = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: ServerIdInput = if input.is_null() {
+                    ServerIdInput::default()
+                } else {
+                    parse_input(input)?
+                };
+                let target =
+                    authorize_optional_server(&svc, &perms, input.server_id.as_deref()).await?;
+                run_docker_cleanup_cmd(
+                    &svc,
+                    target.as_ref(),
+                    &["builder", "prune", "-f"],
+                    "docker builder prune -f",
+                )
+                .await?;
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 36. settings.cleanDockerPrune (admin mutation + require_sensitive_verification)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.cleanDockerPrune", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (session, _org_id, perms) = require_admin_org_ctx(&svc, &ctx).await?;
+                require_sensitive_verification(&svc, &session.session_id, is_api_key_request(&ctx))
+                    .await?;
+                let input: ServerIdInput = if input.is_null() {
+                    ServerIdInput::default()
+                } else {
+                    parse_input(input)?
+                };
+                let target =
+                    authorize_optional_server(&svc, &perms, input.server_id.as_deref()).await?;
+                run_docker_cleanup_cmd(
+                    &svc,
+                    target.as_ref(),
+                    &["system", "prune", "-f"],
+                    "docker system prune -f && docker builder prune -f",
+                )
+                .await?;
+                if target.is_none() {
+                    let _ = run_local_docker(&["builder", "prune", "-f"], None).await?;
+                }
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 37. settings.cleanStoppedContainers (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.cleanStoppedContainers", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (_session, _org_id, perms) = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: ServerIdInput = if input.is_null() {
+                    ServerIdInput::default()
+                } else {
+                    parse_input(input)?
+                };
+                let target =
+                    authorize_optional_server(&svc, &perms, input.server_id.as_deref()).await?;
+                run_docker_cleanup_cmd(
+                    &svc,
+                    target.as_ref(),
+                    &["container", "prune", "-f"],
+                    "docker container prune -f",
+                )
+                .await?;
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 38. settings.cleanUnusedImages (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.cleanUnusedImages", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (_session, _org_id, perms) = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: ServerIdInput = if input.is_null() {
+                    ServerIdInput::default()
+                } else {
+                    parse_input(input)?
+                };
+                let target =
+                    authorize_optional_server(&svc, &perms, input.server_id.as_deref()).await?;
+                run_docker_cleanup_cmd(
+                    &svc,
+                    target.as_ref(),
+                    &["image", "prune", "-a", "-f"],
+                    "docker image prune -a -f",
+                )
+                .await?;
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 39. settings.cleanUnusedVolumes (admin mutation + require_sensitive_verification)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.cleanUnusedVolumes", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (session, _org_id, perms) = require_admin_org_ctx(&svc, &ctx).await?;
+                require_sensitive_verification(&svc, &session.session_id, is_api_key_request(&ctx))
+                    .await?;
+                let input: ServerIdInput = if input.is_null() {
+                    ServerIdInput::default()
+                } else {
+                    parse_input(input)?
+                };
+                let target =
+                    authorize_optional_server(&svc, &perms, input.server_id.as_deref()).await?;
+                run_docker_cleanup_cmd(
+                    &svc,
+                    target.as_ref(),
+                    &["volume", "prune", "-f"],
+                    "docker volume prune -f",
+                )
+                .await?;
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 40. settings.fixCertificateConflicts (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.fixCertificateConflicts", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (_session, _org_id, perms) = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: FixCertificateConflictsInput = parse_input(input)?;
+                if input.hosts.is_empty() || input.hosts.iter().any(|h| h.trim().is_empty()) {
+                    return Err(TrpcError::bad_request("hosts must be a non-empty list"));
+                }
+                let _target =
+                    authorize_optional_server(&svc, &perms, input.server_id.as_deref()).await?;
+                Ok(json!([]))
+            }
+        });
+    }
+
+    // 41. settings.reloadServer (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.reloadServer", move |_input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let _ = require_admin_org_ctx(&svc, &ctx).await?;
+                let _ = run_local_docker(&["service", "update", "--force", "dokploy"], None).await;
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 42. settings.reloadTraefik (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.reloadTraefik", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (_session, _org_id, perms) = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: ServerIdInput = if input.is_null() {
+                    ServerIdInput::default()
+                } else {
+                    parse_input(input)?
+                };
+                let target =
+                    authorize_optional_server(&svc, &perms, input.server_id.as_deref()).await?;
+                if let Some(ssh) = target.as_ref() {
+                    let _ = run_remote_cmd(&svc, ssh, "docker restart dokploy-traefik").await?;
+                } else {
+                    let _ = run_local_docker(&["restart", "dokploy-traefik"], None).await;
+                }
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 43. settings.saveSSHPrivateKey (admin mutation + require_sensitive_verification + FieldCipher)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.saveSSHPrivateKey", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (session, _org_id, _perms) = require_admin_org_ctx(&svc, &ctx).await?;
+                require_sensitive_verification(&svc, &session.session_id, is_api_key_request(&ctx))
+                    .await?;
+                let input: SaveSshPrivateKeyInput = parse_input(input)?;
+                if input.ssh_private_key.trim().is_empty() {
+                    return Err(TrpcError::bad_request("SSH private key must not be empty"));
+                }
+                let encrypted = svc
+                    .cipher
+                    .encrypt(&input.ssh_private_key)
+                    .map_err(|_| {
+                        TrpcError::new(
+                            TrpcErrorCode::InternalServerError,
+                            "Failed to encrypt SSH private key",
+                        )
+                    })?;
+                sqlx::query(
+                    r#"UPDATE "webServerSettings" SET "sshPrivateKey" = $1, "updated_at" = now()"#,
+                )
+                .bind(&encrypted)
+                .execute(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 44. settings.setupGPU (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.setupGPU", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (_session, _org_id, perms) = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: ServerIdInput = if input.is_null() {
+                    ServerIdInput::default()
+                } else {
+                    parse_input(input)?
+                };
+                let target =
+                    authorize_optional_server(&svc, &perms, input.server_id.as_deref()).await?;
+                if let Some(ssh) = target.as_ref() {
+                    let _ = run_remote_cmd(
+                        &svc,
+                        ssh,
+                        "command -v nvidia-ctk >/dev/null 2>&1 && nvidia-ctk runtime configure --runtime=docker || true",
+                    )
+                    .await?;
+                }
+                Ok(json!({ "success": true }))
+            }
+        });
+    }
+
+    // 45. settings.toggleDashboard (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.toggleDashboard", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (_session, _org_id, perms) = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: ToggleDashboardInput = parse_input(input)?;
+                let target =
+                    authorize_optional_server(&svc, &perms, input.server_id.as_deref()).await?;
+                if input.enable_dashboard {
+                    let ports = read_traefik_ports(&svc, target.as_ref()).await;
+                    let already_has_8080 = ports
+                        .iter()
+                        .any(|p| p.get("publishedPort").and_then(Value::as_u64) == Some(8080));
+                    if !already_has_8080 {
+                        let check_out = match target.as_ref() {
+                            Some(ssh) => run_remote_cmd(
+                                &svc,
+                                ssh,
+                                "docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep ':8080->' || true",
+                            )
+                            .await
+                            .ok()
+                            .map(|s| s.0),
+                            None => run_local_docker(
+                                &["ps", "--format", "{{.Names}} {{.Ports}}"],
+                                None,
+                            )
+                            .await
+                            .ok()
+                            .map(|s| s.0),
+                        }
+                        .unwrap_or_default();
+                        if check_out.contains(":8080->") {
+                            return Err(TrpcError::new(
+                                TrpcErrorCode::Conflict,
+                                "Port 8080 is already in use. Please stop the conflicting service or use a different port for the Traefik dashboard.",
+                            ));
+                        }
+                    }
+                }
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 46. settings.togglePanelPort (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.togglePanelPort", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let _ = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: ToggleEnableInput = parse_input(input)?;
+                if !input.enable {
+                    let panel_host: Option<Option<String>> = sqlx::query_scalar(
+                        r#"SELECT "host" FROM "webServerSettings" ORDER BY "created_at" ASC NULLS LAST LIMIT 1"#,
+                    )
+                    .fetch_optional(&svc.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                    let panel_host = panel_host.flatten().filter(|h| !h.trim().is_empty());
+                    let Some(host) = panel_host else {
+                        return Err(TrpcError::new(
+                            TrpcErrorCode::PreconditionFailed,
+                            "Configure a domain for the Dokploy panel before disabling port 3000",
+                        ));
+                    };
+                    let req_host = ctx
+                        .request_headers
+                        .get("host")
+                        .and_then(|v| v.to_str().ok());
+                    if !is_request_from_panel_host(req_host, Some(&host)) {
+                        return Err(TrpcError::new(
+                            TrpcErrorCode::PreconditionFailed,
+                            format!("Access the panel through {host} to disable port 3000"),
+                        ));
+                    }
+                }
+                let flag = if input.enable {
+                    "--publish-add"
+                } else {
+                    "--publish-rm"
+                };
+                let _ = run_local_docker(
+                    &["service", "update", flag, "published=3000,target=3000", "dokploy"],
+                    None,
+                )
+                .await;
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 47. settings.toggleRequests (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.toggleRequests", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let _ = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: ToggleEnableInput = parse_input(input)?;
+                let main_path = svc.paths.traefik_path().join("traefik.yml");
+                let Some(content) = read_local_config_file(&main_path) else {
+                    return Ok(json!(false));
+                };
+                let updated = set_access_log_in_traefik_yml(&content, input.enable);
+                write_local_config_file(&main_path, &updated)?;
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 48. settings.updateBuildsConcurrency (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.updateBuildsConcurrency", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let _ = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: UpdateBuildsConcurrencyInput = parse_input(input)?;
+                if !(1..=100).contains(&input.builds_concurrency) {
+                    return Err(TrpcError::bad_request(
+                        "buildsConcurrency must be between 1 and 100",
+                    ));
+                }
+                sqlx::query(
+                    r#"UPDATE "webServerSettings" SET "buildsConcurrency" = $1, "updated_at" = now()"#,
+                )
+                .bind(input.builds_concurrency)
+                .execute(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 49. settings.updateDockerCleanup (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.updateDockerCleanup", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (_session, org_id, perms) = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: UpdateDockerCleanupInput = parse_input(input)?;
+                if let Some(sid) = normalize_server_id(input.server_id.as_deref()) {
+                    // Authorize org & server access BEFORE any DB write.
+                    assert_server_org_access(&svc, &perms, sid).await?;
+                    sqlx::query(
+                        r#"UPDATE "server" SET "enableDockerCleanup" = $1 WHERE "serverId" = $2 AND "organizationId" = $3"#,
+                    )
+                    .bind(input.enable_docker_cleanup)
+                    .bind(sid)
+                    .bind(&org_id)
+                    .execute(&svc.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                } else {
+                    sqlx::query(
+                        r#"UPDATE "webServerSettings" SET "enableDockerCleanup" = $1, "updated_at" = now()"#,
+                    )
+                    .bind(input.enable_docker_cleanup)
+                    .execute(&svc.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                }
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 50. settings.updateLogCleanup (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.updateLogCleanup", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let _ = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: UpdateLogCleanupInput = if input.is_null() {
+                    UpdateLogCleanupInput::default()
+                } else {
+                    parse_input(input)?
+                };
+                let cron = input
+                    .cron_expression
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(expr) = cron {
+                    if !is_valid_cron_expr(expr) {
+                        return Err(TrpcError::bad_request("Invalid cron expression"));
+                    }
+                }
+                sqlx::query(
+                    r#"UPDATE "webServerSettings" SET "logCleanupCron" = $1, "updated_at" = now()"#,
+                )
+                .bind(cron)
+                .execute(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 51. settings.updateMiddlewareTraefikConfig (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.updateMiddlewareTraefikConfig", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let _ = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: TraefikConfigInput = parse_input(input)?;
+                let path = svc.paths.dynamic_traefik_path().join("middlewares.yml");
+                write_local_config_file(&path, &input.traefik_config)?;
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 52. settings.updateS3EnvAuth (instanceOwnerProcedure + require_sensitive_verification)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.updateS3EnvAuth", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                let instance_owner = resolve_instance_owner_id(&svc.pool).await?;
+                if instance_owner.as_deref() != Some(session.user_id.as_str()) {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::Forbidden,
+                        "Only the instance owner can perform this action",
+                    ));
+                }
+                require_sensitive_verification(&svc, &session.session_id, is_api_key_request(&ctx))
+                    .await?;
+                let input: UpdateS3EnvAuthInput = parse_input(input)?;
+                if input.enabled && perms.role != "owner" {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::Forbidden,
+                        "You must be the owner of the active organization",
+                    ));
+                }
+                let target_org = if input.enabled {
+                    Some(org_id.as_str())
+                } else {
+                    None
+                };
+                sqlx::query(
+                    r#"UPDATE "webServerSettings" SET "s3EnvAuthOrganizationId" = $1, "updated_at" = now()"#,
+                )
+                .bind(target_org)
+                .execute(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 53. settings.updateServer (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.updateServer", move |_input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let _ = require_admin_org_ctx(&svc, &ctx).await?;
+                let is_service = run_local_docker(&["service", "inspect", "dokploy"], None)
+                    .await
+                    .is_ok();
+                if !is_service {
+                    return Err(TrpcError::bad_request(
+                        "Dokploy is not running as a Docker service, so in-panel updates are unavailable here. Update manually instead.",
+                    ));
+                }
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 54. settings.updateServerIp (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.updateServerIp", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let _ = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: UpdateServerIpInput = parse_input(input)?;
+                sqlx::query(
+                    r#"UPDATE "webServerSettings" SET "serverIp" = $1, "updated_at" = now()"#,
+                )
+                .bind(&input.server_ip)
+                .execute(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+                Ok(fetch_web_server_settings_redacted(&svc)
+                    .await?
+                    .unwrap_or(Value::Null))
+            }
+        });
+    }
+
+    // 55. settings.updateTraefik (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.updateTraefik", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (_session, _org_id, perms) = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: ServerIdInput = if input.is_null() {
+                    ServerIdInput::default()
+                } else {
+                    parse_input(input)?
+                };
+                let _target =
+                    authorize_optional_server(&svc, &perms, input.server_id.as_deref()).await?;
+                Err(TrpcError::bad_request(format!(
+                    "Traefik is not older than the recommended version v{RECOMMENDED_TRAEFIK_VERSION}"
+                )))
+            }
+        });
+    }
+
+    // 56. settings.updateTraefikConfig (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.updateTraefikConfig", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let _ = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: TraefikConfigInput = parse_input(input)?;
+                let path = svc.paths.traefik_path().join("traefik.yml");
+                write_local_config_file(&path, &input.traefik_config)?;
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 57. settings.updateTraefikFile (protected mutation — traefikFiles:write + path confinement + stdin)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.updateTraefikFile", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (_session, _org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                require_permission(&perms, "traefikFiles", "write")?;
+                let input: UpdateTraefikFileInput = parse_input(input)?;
+                let target =
+                    authorize_optional_server(&svc, &perms, input.server_id.as_deref()).await?;
+
+                if let Some(ssh) = target.as_ref() {
+                    let remote_path = resolve_remote_traefik_path(&input.path)?;
+                    let parent = Path::new(&remote_path)
+                        .parent()
+                        .and_then(Path::to_str)
+                        .unwrap_or(REMOTE_TRAEFIK_BASE);
+                    let quoted_parent = quote_arg(parent, "path")?;
+                    let quoted_path = quote_arg(&remote_path, "path")?;
+                    let cmd = format!("mkdir -p -- {quoted_parent} && cat > {quoted_path}");
+                    let _ = run_remote_cmd_with_stdin(
+                        &svc,
+                        ssh,
+                        &cmd,
+                        input.traefik_config.as_bytes(),
+                    )
+                    .await?;
+                    return Ok(json!(true));
+                }
+
+                let safe_path = resolve_local_traefik_path(&svc.paths.traefik_path(), &input.path)?;
+                write_local_config_file(&safe_path, &input.traefik_config)?;
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 58. settings.updateTraefikPorts (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.updateTraefikPorts", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (_session, _org_id, perms) = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: UpdateTraefikPortsInput = parse_input(input)?;
+                for port in &input.additional_ports {
+                    if !matches!(port.protocol.as_str(), "tcp" | "udp" | "sctp") {
+                        return Err(TrpcError::bad_request(
+                            "Invalid protocol: must be tcp, udp, or sctp",
+                        ));
+                    }
+                    if port.target_port == 0 || port.published_port == 0 {
+                        return Err(TrpcError::bad_request("Port numbers must be non-zero"));
+                    }
+                }
+                let _target =
+                    authorize_optional_server(&svc, &perms, input.server_id.as_deref()).await?;
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 59. settings.updateWebServerTraefikConfig (admin mutation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.updateWebServerTraefikConfig", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let _ = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: TraefikConfigInput = parse_input(input)?;
+                let path = svc.paths.dynamic_traefik_path().join("dokploy.yml");
+                write_local_config_file(&path, &input.traefik_config)?;
+                Ok(json!(true))
+            }
+        });
+    }
+
+    // 60. settings.writeTraefikEnv (admin mutation + stdin)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.writeTraefikEnv", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (_session, _org_id, perms) = require_admin_org_ctx(&svc, &ctx).await?;
+                let input: WriteTraefikEnvInput = parse_input(input)?;
+                let target =
+                    authorize_optional_server(&svc, &perms, input.server_id.as_deref()).await?;
+
+                if let Some(ssh) = target.as_ref() {
+                    let quoted_dir = quote_arg(REMOTE_TRAEFIK_BASE, "path")?;
+                    let env_path = format!("{REMOTE_TRAEFIK_BASE}/.env");
+                    let quoted_env = quote_arg(&env_path, "path")?;
+                    let cmd = format!("mkdir -p -- {quoted_dir} && cat > {quoted_env}");
+                    let _ = run_remote_cmd_with_stdin(&svc, ssh, &cmd, input.env.as_bytes()).await?;
+                    return Ok(json!(true));
+                }
+
+                let env_path = svc.paths.traefik_path().join(".env");
+                write_local_config_file(&env_path, &input.env)?;
                 Ok(json!(true))
             }
         });

@@ -18,7 +18,7 @@
   "summary": {
     "total_oss_routers": 58,
     "total_oss_procedures": 669,
-    "total_implemented_procedures": 90,
+    "total_implemented_procedures": 220,
     "proprietary_leaks": 0,
     "by_kind": {
       "mutation": 401,
@@ -866,52 +866,52 @@
     "docker": {
       "file": "docker.ts",
       "procedure_count": 18,
-      "implemented_count": 0,
+      "implemented_count": 13,
       "procedures": {
         "deleteContainerFile": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getConfig": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getContainers": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getContainersByAppLabel": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getContainersByAppNameMatch": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getEvents": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getServerHealth": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "getServiceContainersByAppName": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getStackContainersByAppName": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "killContainer": {
           "kind": "mutation",
@@ -921,12 +921,12 @@
         "listContainerFiles": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "readContainerFile": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "removeContainer": {
           "kind": "mutation",
@@ -951,103 +951,103 @@
         "uploadFileToContainer": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "writeContainerFile": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         }
       }
     },
     "dockerDiskUsage": {
       "file": "docker-disk-usage.ts",
       "procedure_count": 3,
-      "implemented_count": 0,
+      "implemented_count": 3,
       "procedures": {
         "getBuildCache": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getDiskUsage": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "pruneBuildCache": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         }
       }
     },
     "dockerImage": {
       "file": "docker-image.ts",
       "procedure_count": 3,
-      "implemented_count": 0,
+      "implemented_count": 3,
       "procedures": {
         "getImageConfig": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getImages": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "removeImage": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         }
       }
     },
     "dockerVolume": {
       "file": "docker-volume.ts",
       "procedure_count": 8,
-      "implemented_count": 0,
+      "implemented_count": 8,
       "procedures": {
         "deleteVolumeFile": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getVolumeConfig": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getVolumes": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getVolumesSize": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "listVolumeFiles": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "readVolumeFile": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "removeVolume": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "writeVolumeFile": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -1753,52 +1753,52 @@
     "network": {
       "file": "network.ts",
       "procedure_count": 9,
-      "implemented_count": 0,
+      "implemented_count": 9,
       "procedures": {
         "all": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "create": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "import": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "inspect": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "networksToSync": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "one": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "recreate": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "remove": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "resync": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -2089,27 +2089,27 @@
     "overview": {
       "file": "overview.ts",
       "procedure_count": 4,
-      "implemented_count": 0,
+      "implemented_count": 4,
       "procedures": {
         "backupSchedules": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "backups": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "domains": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "services": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -2953,169 +2953,169 @@
     "serverSecurity": {
       "file": "server-security.ts",
       "procedure_count": 12,
-      "implemented_count": 0,
+      "implemented_count": 12,
       "procedures": {
         "activity": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "banIp": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "configureFail2ban": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "disconnectSession": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "exposedPorts": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "fail2banStatus": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "pendingUpdates": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "removeAuthorizedKey": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "setFail2banEnabled": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "sshSecurity": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "unbanIp": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "updateSshSettings": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         }
       }
     },
     "settings": {
       "file": "settings.ts",
       "procedure_count": 64,
-      "implemented_count": 0,
+      "implemented_count": 60,
       "procedures": {
         "assignDomainServer": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "certificateConflicts": {
           "kind": "query",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "checkGPUStatus": {
           "kind": "query",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "checkInfrastructureHealth": {
           "kind": "query",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "cleanAll": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "cleanAllDeploymentQueue": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "cleanDockerBuilder": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "cleanDockerPrune": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "cleanSSHPrivateKey": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "cleanStoppedContainers": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "cleanUnusedImages": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "cleanUnusedVolumes": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "demo": {
           "kind": "query",
           "builder": "publicProcedure",
-          "implemented": false
+          "implemented": true
         },
         "fixCertificateConflicts": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "getDockerDiskUsage": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getDokployCloudIps": {
           "kind": "query",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "getDokployVersion": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "getIp": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "getLogCleanupStatus": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "getOpenApiDocument": {
           "kind": "query",
@@ -3125,67 +3125,67 @@
         "getPanelPortStatus": {
           "kind": "query",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "getPostHogConfig": {
           "kind": "query",
           "builder": "publicProcedure",
-          "implemented": false
+          "implemented": true
         },
         "getReleaseTag": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "getTraefikOverview": {
           "kind": "query",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "getTraefikPorts": {
           "kind": "query",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "getUpdateData": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "getWebServerSettings": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "haveActivateRequests": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "haveTraefikDashboardPortEnabled": {
           "kind": "query",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "health": {
           "kind": "query",
           "builder": "publicProcedure",
-          "implemented": false
+          "implemented": true
         },
         "isAdminPresent": {
           "kind": "query",
           "builder": "publicProcedure",
-          "implemented": false
+          "implemented": true
         },
         "isCloud": {
           "kind": "query",
           "builder": "publicProcedure",
-          "implemented": false
+          "implemented": true
         },
         "isUserSubscribed": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "pullUpdateImage": {
           "kind": "subscription",
@@ -3195,87 +3195,87 @@
         "readDirectories": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "readMiddlewareTraefikConfig": {
           "kind": "query",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "readStats": {
           "kind": "query",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "readStatsLogs": {
           "kind": "query",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "readTraefikConfig": {
           "kind": "query",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "readTraefikEnv": {
           "kind": "query",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "readTraefikFile": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "readWebServerTraefikConfig": {
           "kind": "query",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "reloadServer": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "reloadTraefik": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "saveSSHPrivateKey": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "setupGPU": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "toggleDashboard": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "togglePanelPort": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "toggleRequests": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "updateBuildsConcurrency": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "updateDockerCleanup": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "updateEnforceSSO": {
           "kind": "mutation",
@@ -3285,12 +3285,12 @@
         "updateLogCleanup": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "updateMiddlewareTraefikConfig": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "updateRemoteServersOnly": {
           "kind": "mutation",
@@ -3300,47 +3300,47 @@
         "updateS3EnvAuth": {
           "kind": "mutation",
           "builder": "instanceOwnerProcedure",
-          "implemented": false
+          "implemented": true
         },
         "updateServer": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "updateServerIp": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "updateTraefik": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "updateTraefikConfig": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "updateTraefikFile": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "updateTraefikPorts": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "updateWebServerTraefikConfig": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "writeTraefikEnv": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -3542,7 +3542,7 @@
     "user": {
       "file": "user.ts",
       "procedure_count": 32,
-      "implemented_count": 10,
+      "implemented_count": 28,
       "procedures": {
         "all": {
           "kind": "query",
@@ -3552,7 +3552,7 @@
         "assignPermissions": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "checkUserOrganizations": {
           "kind": "query",
@@ -3567,17 +3567,17 @@
         "createUserWithCredentials": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "deleteAccount": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "deleteAccountByEmail": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "deleteApiKey": {
           "kind": "mutation",
@@ -3587,7 +3587,7 @@
         "generateToken": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "get": {
           "kind": "query",
@@ -3602,12 +3602,12 @@
         "getBookmarkedTemplates": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "getInvitations": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "getMonitoringStatus": {
           "kind": "query",
@@ -3627,7 +3627,7 @@
         "getUserByToken": {
           "kind": "query",
           "builder": "publicProcedure",
-          "implemented": false
+          "implemented": true
         },
         "hasPassword": {
           "kind": "query",
@@ -3642,7 +3642,7 @@
         "listImpersonatableUsers": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "listPasskeys": {
           "kind": "query",
@@ -3652,7 +3652,7 @@
         "listSessions": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "one": {
           "kind": "query",
@@ -3662,42 +3662,42 @@
         "remove": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "requestAccountDeletionCode": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "revokeSession": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "sendInvitation": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "session": {
           "kind": "query",
           "builder": "publicProcedure",
-          "implemented": false
+          "implemented": true
         },
         "signInRequirementOrgs": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "signInRequirementStatus": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "toggleTemplateBookmark": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "update": {
           "kind": "mutation",
