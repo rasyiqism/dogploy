@@ -19,6 +19,7 @@ pub mod github;
 pub mod gitlab;
 pub mod mounts;
 pub mod network;
+pub mod notifications_email;
 pub mod org;
 pub mod overview;
 pub mod patch;
@@ -76,6 +77,7 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     bitbucket::register(&mut router, Arc::clone(&services));
     gitea::register(&mut router, Arc::clone(&services));
     azure_devops::register(&mut router, Arc::clone(&services));
+    notifications_email::register(&mut router, Arc::clone(&services));
     compose::register(&mut router, Arc::clone(&services));
     application::register(&mut router, services);
     router

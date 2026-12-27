@@ -853,3 +853,497 @@ async fn oauth_callbacks_enforce_signed_state_and_encrypt_tokens() {
     mock_handle.abort();
     h.teardown().await;
 }
+
+async fn trpc_query(
+    client: &reqwest::Client,
+    base_url: &str,
+    cookie: &str,
+    proc_name: &str,
+    input: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    let mut url = format!("{base_url}/api/trpc/{proc_name}");
+    if let Some(inp) = input {
+        let wrapped = json!({ "json": inp });
+        let encoded = urlencoding::encode(&wrapped.to_string()).into_owned();
+        url = format!("{url}?input={encoded}");
+    }
+    let resp = client
+        .get(&url)
+        .header("cookie", cookie)
+        .send()
+        .await
+        .expect("trpc query send");
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.expect("trpc query json");
+    (status, body)
+}
+
+async fn trpc_mutation(
+    client: &reqwest::Client,
+    base_url: &str,
+    cookie: &str,
+    proc_name: &str,
+    input: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let url = format!("{base_url}/api/trpc/{proc_name}");
+    let resp = client
+        .post(&url)
+        .header("cookie", cookie)
+        .json(&json!({ "json": input }))
+        .send()
+        .await
+        .expect("trpc mutation send");
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.expect("trpc mutation json");
+    (status, body)
+}
+
+fn trpc_error_code(body: &serde_json::Value) -> Option<&str> {
+    body.get("error")
+        .and_then(|e| e.get("json"))
+        .and_then(|j| j.get("data"))
+        .and_then(|d| d.get("code"))
+        .and_then(|c| c.as_str())
+}
+
+fn assert_no_secret_leak(value: &serde_json::Value, plaintext_secret: &str) {
+    let serialized = value.to_string();
+    assert!(
+        !serialized.contains(plaintext_secret),
+        "plaintext secret leaked in response: {serialized}"
+    );
+    assert!(
+        !serialized.contains("enc:v1:"),
+        "ciphertext leaked in response: {serialized}"
+    );
+    assert!(
+        !serialized.contains("\"password\""),
+        "password field leaked in response: {serialized}"
+    );
+}
+
+#[tokio::test]
+async fn notification_email_crud_encryption_ssrf_crlf_rbac_and_501() {
+    let h = TestHarness::start().await;
+    let (_user_a, org_a, cookie_a) = h.seed_user_and_org("email_a").await;
+    let (_user_b, _org_b, cookie_b) = h.seed_user_and_org("email_b").await;
+
+    // Seed a plain member inside org_a for RBAC checks
+    let member_user_id = format!("usr_mem_{}", unique_suffix());
+    let member_email = format!("mem_{}@example.com", unique_suffix());
+    let member_session_tok = format!("sess_tok_mem_{}", unique_suffix());
+    let member_session_id = format!("sess_mem_{}", unique_suffix());
+    let member_id = format!("mem_m_{}", unique_suffix());
+    let now = Utc::now().naive_utc();
+    let created_str = Utc::now().to_rfc3339();
+    let expires = (Utc::now() + ChronoDuration::hours(24)).naive_utc();
+    sqlx::query(
+        r#"
+        INSERT INTO "user" (
+            "id", "firstName", "lastName", "email", "email_verified",
+            "createdAt", "created_at", "updated_at", "role", "two_factor_enabled"
+        )
+        VALUES ($1, 'Member', 'User', $2, true, $3, $4, $4, 'user', false)
+        "#,
+    )
+    .bind(&member_user_id)
+    .bind(&member_email)
+    .bind(&created_str)
+    .bind(now)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO "member" ("id", "organization_id", "user_id", "role", "created_at")
+        VALUES ($1, $2, $3, 'member', $4)
+        "#,
+    )
+    .bind(&member_id)
+    .bind(&org_a)
+    .bind(&member_user_id)
+    .bind(now)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO "session" ("id", "token", "user_id", "active_organization_id", "expires_at", "created_at", "updated_at")
+        VALUES ($1, $2, $3, $4, $5, $6, $6)
+        "#,
+    )
+    .bind(&member_session_id)
+    .bind(&member_session_tok)
+    .bind(&member_user_id)
+    .bind(&org_a)
+    .bind(expires)
+    .bind(now)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let member_cookie = format!(
+        "{SESSION_COOKIE_NAME}={}",
+        sign_session_token(&member_session_tok, TEST_SECRET)
+    );
+
+    // 1. Unported notification.createSlack returns 501 NOT_IMPLEMENTED
+    let (status, body) = trpc_mutation(
+        &h.client,
+        &h.base_url,
+        &cookie_a,
+        "notification.createSlack",
+        json!({ "name": "slack-test", "webhookUrl": "https://example.com", "channel": "#ops" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(trpc_error_code(&body), Some("NOT_IMPLEMENTED"));
+
+    // 2. Create email notification — password encrypted as enc:v1: and never returned
+    let initial_pw = "super-secret-smtp-password-123!";
+    let (status, created_body) = trpc_mutation(
+        &h.client,
+        &h.base_url,
+        &cookie_a,
+        "notification.createEmail",
+        json!({
+            "name": "Ops Alerts",
+            "appDeploy": true,
+            "appBuildError": true,
+            "smtpServer": "127.0.0.1",
+            "smtpPort": 1025,
+            "username": "mailer@example.com",
+            "password": initial_pw,
+            "fromAddress": "alerts@example.com",
+            "toAddresses": ["oncall@example.com", "dev@example.com"]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "createEmail failed: {created_body}");
+    assert_no_secret_leak(&created_body, initial_pw);
+
+    let created = &created_body["result"]["data"]["json"];
+    let notification_id = created["notificationId"].as_str().unwrap().to_owned();
+    let email_id = created["emailId"].as_str().unwrap().to_owned();
+    assert_eq!(created["notificationType"], "email");
+    assert_eq!(created["email"]["smtpServer"], "127.0.0.1");
+
+    // Verify DB stores encrypted password
+    let db_pw: String = sqlx::query_scalar(r#"SELECT "password" FROM "email" WHERE "emailId" = $1"#)
+        .bind(&email_id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert!(db_pw.starts_with("enc:v1:"), "expected enc:v1: prefix, got {db_pw}");
+    assert_eq!(h.cipher.decrypt(&db_pw).unwrap(), initial_pw);
+
+    // 3. Reads (all, one, getEmailProviders) never leak password or enc:v1:
+    for (proc_name, input) in [
+        ("notification.all", None),
+        ("notification.getEmailProviders", None),
+        (
+            "notification.one",
+            Some(json!({ "notificationId": notification_id })),
+        ),
+    ] {
+        let (st, body) = trpc_query(&h.client, &h.base_url, &cookie_a, proc_name, input).await;
+        assert_eq!(st, StatusCode::OK, "{proc_name} failed: {body}");
+        assert_no_secret_leak(&body, initial_pw);
+    }
+
+    // 4. updateEmail: omit password preserves existing ciphertext
+    let (st, upd_preserve) = trpc_mutation(
+        &h.client,
+        &h.base_url,
+        &cookie_a,
+        "notification.updateEmail",
+        json!({
+            "notificationId": notification_id,
+            "emailId": email_id,
+            "name": "Ops Alerts Updated"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "updateEmail preserve failed: {upd_preserve}");
+    assert_no_secret_leak(&upd_preserve, initial_pw);
+    let db_pw_after_omit: String =
+        sqlx::query_scalar(r#"SELECT "password" FROM "email" WHERE "emailId" = $1"#)
+            .bind(&email_id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(db_pw_after_omit, db_pw);
+
+    // updateEmail: new password replaces and re-encrypts
+    let rotated_pw = "rotated-smtp-password-456!";
+    let (st, upd_rotate) = trpc_mutation(
+        &h.client,
+        &h.base_url,
+        &cookie_a,
+        "notification.updateEmail",
+        json!({
+            "notificationId": notification_id,
+            "emailId": email_id,
+            "password": rotated_pw
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "updateEmail rotate failed: {upd_rotate}");
+    assert_no_secret_leak(&upd_rotate, rotated_pw);
+    let db_pw_rotated: String =
+        sqlx::query_scalar(r#"SELECT "password" FROM "email" WHERE "emailId" = $1"#)
+            .bind(&email_id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert!(db_pw_rotated.starts_with("enc:v1:"));
+    assert_eq!(h.cipher.decrypt(&db_pw_rotated).unwrap(), rotated_pw);
+
+    // updateEmail: explicit null clears password to empty string
+    let (st, upd_clear) = trpc_mutation(
+        &h.client,
+        &h.base_url,
+        &cookie_a,
+        "notification.updateEmail",
+        json!({
+            "notificationId": notification_id,
+            "emailId": email_id,
+            "password": null
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "updateEmail clear failed: {upd_clear}");
+    assert_no_secret_leak(&upd_clear, rotated_pw);
+    let db_pw_cleared: String =
+        sqlx::query_scalar(r#"SELECT "password" FROM "email" WHERE "emailId" = $1"#)
+            .bind(&email_id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(db_pw_cleared, "");
+
+    // 5. SSRF metadata hosts rejected with BAD_REQUEST on createEmail, updateEmail, testEmailConnection
+    for blocked_host in [
+        "169.254.169.254",
+        "100.100.100.200",
+        "64:ff9b::169.254.169.254",
+        "2852039166",
+    ] {
+        let (st, body) = trpc_mutation(
+            &h.client,
+            &h.base_url,
+            &cookie_a,
+            "notification.createEmail",
+            json!({
+                "name": "SSRF Test",
+                "smtpServer": blocked_host,
+                "smtpPort": 25,
+                "username": "u",
+                "password": "p",
+                "fromAddress": "from@example.com",
+                "toAddresses": ["to@example.com"]
+            }),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "createEmail should reject {blocked_host}: {body}"
+        );
+
+        let (st, body) = trpc_mutation(
+            &h.client,
+            &h.base_url,
+            &cookie_a,
+            "notification.updateEmail",
+            json!({
+                "notificationId": notification_id,
+                "emailId": email_id,
+                "smtpServer": blocked_host
+            }),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "updateEmail should reject {blocked_host}: {body}"
+        );
+
+        let (st, body) = trpc_mutation(
+            &h.client,
+            &h.base_url,
+            &cookie_a,
+            "notification.testEmailConnection",
+            json!({
+                "smtpServer": blocked_host,
+                "smtpPort": 25,
+                "username": "u",
+                "password": "p",
+                "fromAddress": "from@example.com",
+                "toAddresses": ["to@example.com"]
+            }),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "testEmailConnection should reject {blocked_host}: {body}"
+        );
+    }
+
+    // 6. CRLF header injection rejected in fromAddress, toAddresses, and name
+    for (field, payload) in [
+        (
+            "fromAddress",
+            json!({
+                "name": "CRLF",
+                "smtpServer": "127.0.0.1",
+                "smtpPort": 1025,
+                "username": "u",
+                "password": "p",
+                "fromAddress": "a@example.com\r\nBcc: evil@attacker.com",
+                "toAddresses": ["b@example.com"]
+            }),
+        ),
+        (
+            "toAddresses",
+            json!({
+                "name": "CRLF",
+                "smtpServer": "127.0.0.1",
+                "smtpPort": 1025,
+                "username": "u",
+                "password": "p",
+                "fromAddress": "a@example.com",
+                "toAddresses": ["b@example.com\r\nSubject: injected"]
+            }),
+        ),
+        (
+            "name",
+            json!({
+                "name": "Ops\r\nInjected",
+                "smtpServer": "127.0.0.1",
+                "smtpPort": 1025,
+                "username": "u",
+                "password": "p",
+                "fromAddress": "a@example.com",
+                "toAddresses": ["b@example.com"]
+            }),
+        ),
+    ] {
+        let (st, body) = trpc_mutation(
+            &h.client,
+            &h.base_url,
+            &cookie_a,
+            "notification.createEmail",
+            payload,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "CRLF injection in {field} should be rejected: {body}"
+        );
+    }
+
+    // 7. Cross-org isolation returns NOT_FOUND
+    let (st, body) = trpc_query(
+        &h.client,
+        &h.base_url,
+        &cookie_b,
+        "notification.one",
+        Some(json!({ "notificationId": notification_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "cross-org one: {body}");
+    assert_eq!(trpc_error_code(&body), Some("NOT_FOUND"));
+
+    let (st, body) = trpc_mutation(
+        &h.client,
+        &h.base_url,
+        &cookie_b,
+        "notification.updateEmail",
+        json!({
+            "notificationId": notification_id,
+            "emailId": email_id,
+            "name": "Hijack"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "cross-org updateEmail: {body}");
+
+    let (st, body) = trpc_mutation(
+        &h.client,
+        &h.base_url,
+        &cookie_b,
+        "notification.remove",
+        json!({ "notificationId": notification_id }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "cross-org remove: {body}");
+
+    // 8. Member RBAC returns FORBIDDEN
+    let (st, body) = trpc_query(&h.client, &h.base_url, &member_cookie, "notification.all", None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "member all: {body}");
+    let (st, body) = trpc_query(
+        &h.client,
+        &h.base_url,
+        &member_cookie,
+        "notification.getEmailProviders",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "member getEmailProviders: {body}");
+    let (st, body) = trpc_mutation(
+        &h.client,
+        &h.base_url,
+        &member_cookie,
+        "notification.createEmail",
+        json!({
+            "name": "Member Attempt",
+            "smtpServer": "127.0.0.1",
+            "smtpPort": 1025,
+            "username": "u",
+            "password": "p",
+            "fromAddress": "a@example.com",
+            "toAddresses": ["b@example.com"]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "member createEmail: {body}");
+    let (st, body) = trpc_mutation(
+        &h.client,
+        &h.base_url,
+        &member_cookie,
+        "notification.remove",
+        json!({ "notificationId": notification_id }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "member remove: {body}");
+
+    // 9. Remove deletes both notification and email rows cleanly
+    let (st, body) = trpc_mutation(
+        &h.client,
+        &h.base_url,
+        &cookie_a,
+        "notification.remove",
+        json!({ "notificationId": notification_id }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "remove failed: {body}");
+    let notif_count: i64 = sqlx::query_scalar(
+        r#"SELECT COUNT(*) FROM "notification" WHERE "notificationId" = $1"#,
+    )
+    .bind(&notification_id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    let email_count: i64 =
+        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "email" WHERE "emailId" = $1"#)
+            .bind(&email_id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(notif_count, 0);
+    assert_eq!(email_count, 0);
+
+    h.teardown().await;
+}
