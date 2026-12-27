@@ -12,6 +12,7 @@ pub mod project;
 pub mod registry;
 pub mod sensitive_action;
 pub mod server;
+pub mod server_security;
 pub mod ssh_key;
 pub mod tag;
 pub mod user;
@@ -34,6 +35,7 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     tag::register(&mut router, Arc::clone(&services));
     ssh_key::register(&mut router, Arc::clone(&services));
     server::register(&mut router, Arc::clone(&services));
+    server_security::register(&mut router, Arc::clone(&services));
     docker::register(&mut router, Arc::clone(&services));
     docker_resources::register(&mut router, Arc::clone(&services));
     network::register(&mut router, Arc::clone(&services));
