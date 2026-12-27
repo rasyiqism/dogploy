@@ -146,13 +146,11 @@ fn validate_safe_relative_path(raw: &str, label: &str) -> Result<String, String>
     if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
         return Err(format!("invalid {label}"));
     }
-    let trimmed = raw.trim_start_matches("./");
-    if trimmed.is_empty() {
+    let trimmed = raw.trim_start_matches("./").trim_start_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
         return Ok(".".to_owned());
     }
-    if trimmed.starts_with('/')
-        || trimmed.split('/').any(|seg| seg == "..")
-    {
+    if trimmed.split('/').any(|seg| seg == "..") {
         return Err(format!("invalid {label}: path traversal is not allowed"));
     }
     Ok(trimmed.to_owned())
@@ -448,7 +446,7 @@ async fn load_registry_auth(
     let password = deps
         .cipher
         .decrypt(&enc_pass)
-        .unwrap_or(enc_pass);
+        .map_err(|_| "failed to decrypt registry password".to_owned())?;
     Ok(Some(RegistryAuth {
         username: row.get("username"),
         password,
@@ -589,6 +587,7 @@ async fn write_file_target(
     target: Option<&SshTarget>,
     path: &str,
     content: &[u8],
+    mode_0600: bool,
     log: &LogSink,
 ) -> Result<(), String> {
     if let Some(ssh_target) = target {
@@ -598,7 +597,11 @@ async fn write_file_target(
             .unwrap_or(".");
         let q_parent = shell_quote(parent).map_err(|e| e.to_string())?;
         let q_path = shell_quote(path).map_err(|e| e.to_string())?;
-        let cmd = format!("mkdir -p {q_parent} && cat > {q_path}");
+        let cmd = if mode_0600 {
+            format!("umask 077 && mkdir -p {q_parent} && cat > {q_path}")
+        } else {
+            format!("mkdir -p {q_parent} && cat > {q_path}")
+        };
         let out = deps
             .ssh
             .exec_with_stdin(ssh_target, &cmd, content)
@@ -621,7 +624,7 @@ async fn write_file_target(
         let mut opts = OpenOptions::new();
         opts.create(true).write(true).truncate(true);
         #[cfg(unix)]
-        {
+        if mode_0600 {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
@@ -793,9 +796,9 @@ async fn finish_deployment(
     deployment_id: &str,
     status: &str,
     error_message: Option<&str>,
-) {
+) -> bool {
     let now = now_iso();
-    let _ = sqlx::query(
+    match sqlx::query(
         r#"
         UPDATE "deployment"
         SET "status" = $2::"deploymentStatus", "finishedAt" = $3, "errorMessage" = $4
@@ -807,7 +810,14 @@ async fn finish_deployment(
     .bind(&now)
     .bind(error_message)
     .execute(pool)
-    .await;
+    .await
+    {
+        Ok(res) => res.rows_affected() > 0,
+        Err(err) => {
+            tracing::warn!(error = %err, deployment_id = %deployment_id, "failed to finish deployment row");
+            false
+        }
+    }
 }
 
 async fn load_application_record(
@@ -962,12 +972,12 @@ async fn clone_git_repo(
 
         if let Some(pem) = key_pem {
             let key_path = format!("{dest_dir}.deploy-key");
-            write_file_target(deps, Some(ssh_target), &key_path, pem.as_bytes(), log).await?;
+            write_file_target(deps, Some(ssh_target), &key_path, pem.as_bytes(), true, log).await?;
             let q_key = shell_quote(&key_path).map_err(|e| e.to_string())?;
             let git_ssh = format!("ssh -i {q_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null");
             let q_git_ssh = shell_quote(&git_ssh).map_err(|e| e.to_string())?;
             let cmd = format!(
-                "chmod 600 {q_key} && rm -rf {q_dest} && GIT_SSH_COMMAND={q_git_ssh} git clone --depth 1{branch_flag} {q_url} {q_dest}; rc=$?; rm -f {q_key}; exit $rc"
+                "rm -rf {q_dest} && GIT_SSH_COMMAND={q_git_ssh} git clone --depth 1{branch_flag} {q_url} {q_dest}; rc=$?; rm -f {q_key}; exit $rc"
             );
             run_remote_streaming(deps, ssh_target, &cmd, log).await
         } else {
@@ -989,7 +999,7 @@ async fn clone_git_repo(
 
         if let Some(pem) = key_pem {
             let key_path = PathBuf::from(format!("{dest_dir}.deploy-key"));
-            write_file_target(deps, None, &key_path.to_string_lossy(), pem.as_bytes(), log).await?;
+            write_file_target(deps, None, &key_path.to_string_lossy(), pem.as_bytes(), true, log).await?;
             let q_key = shell_quote(&key_path.to_string_lossy()).map_err(|e| e.to_string())?;
             let mut cmd = Command::new("git");
             cmd.args(&args)
@@ -1077,6 +1087,7 @@ async fn build_application_image(
                     build_target,
                     &format!("{build_dir}/nginx.conf"),
                     NGINX_SPA_CONF.as_bytes(),
+                    false,
                     log,
                 )
                 .await?;
@@ -1103,6 +1114,7 @@ async fn build_application_image(
                 build_target,
                 &format!("{build_dir}/Dockerfile"),
                 dockerfile.as_bytes(),
+                false,
                 log,
             )
             .await?;
@@ -1206,7 +1218,14 @@ async fn run_docker_build(
 ) -> Result<(), String> {
     log.write_line("Starting Docker build...");
     let ctx_path = match app.docker_context_path.as_deref().filter(|s| !s.is_empty()) {
-        Some(c) => validate_safe_relative_path(c, "dockerContextPath")?,
+        Some(c) => {
+            let rel = validate_safe_relative_path(c, "dockerContextPath")?;
+            if rel == "." {
+                build_dir.to_owned()
+            } else {
+                format!("{build_dir}/{rel}")
+            }
+        }
         None => build_dir.to_owned(),
     };
     let df_full = if dockerfile.starts_with(&format!("{build_dir}/")) {
@@ -1572,25 +1591,27 @@ async fn run_application_job(
 
     match deploy_result {
         Ok(()) => {
-            finish_deployment(&deps.pool, &deployment_id, "done", None).await;
-            let _ = sqlx::query(
-                r#"UPDATE "application" SET "applicationStatus" = 'done'::"applicationStatus" WHERE "applicationId" = $1"#,
-            )
-            .bind(&app.application_id)
-            .execute(&deps.pool)
-            .await;
+            if finish_deployment(&deps.pool, &deployment_id, "done", None).await {
+                let _ = sqlx::query(
+                    r#"UPDATE "application" SET "applicationStatus" = 'done'::"applicationStatus" WHERE "applicationId" = $1"#,
+                )
+                .bind(&app.application_id)
+                .execute(&deps.pool)
+                .await;
+            }
             Ok(())
         }
         Err(err) => {
             let redacted = log.redact(&err);
             log.write_line(&format!("ERROR: {redacted}"));
-            finish_deployment(&deps.pool, &deployment_id, "error", Some(&redacted)).await;
-            let _ = sqlx::query(
-                r#"UPDATE "application" SET "applicationStatus" = 'error'::"applicationStatus" WHERE "applicationId" = $1"#,
-            )
-            .bind(&app.application_id)
-            .execute(&deps.pool)
-            .await;
+            if finish_deployment(&deps.pool, &deployment_id, "error", Some(&redacted)).await {
+                let _ = sqlx::query(
+                    r#"UPDATE "application" SET "applicationStatus" = 'error'::"applicationStatus" WHERE "applicationId" = $1"#,
+                )
+                .bind(&app.application_id)
+                .execute(&deps.pool)
+                .await;
+            }
             Err(redacted)
         }
     }
@@ -1687,6 +1708,7 @@ async fn run_compose_job(
                 target.as_ref(),
                 &compose_file_path,
                 cmp.compose_file.as_bytes(),
+                false,
                 &log,
             )
             .await?;
@@ -1718,8 +1740,12 @@ async fn run_compose_job(
                 lines.push(format!("{k}={v}"));
             }
             let content = lines.join("\n") + "\n";
-            write_file_target(deps, target.as_ref(), &env_path, content.as_bytes(), &log).await?;
+            write_file_target(deps, target.as_ref(), &env_path, content.as_bytes(), true, &log)
+                .await?;
         }
+
+        // Swarm conflict check prior to compose/stack deploy (matches upstream compose.ts).
+        check_swarm_conflicts(deps, target.as_ref(), &cmp.app_name, &log).await;
 
         if cmp.compose_type == "stack" {
             log.write_line(&format!("Deploying Swarm stack {}...", cmp.app_name));
@@ -1755,26 +1781,65 @@ async fn run_compose_job(
 
     match deploy_result {
         Ok(()) => {
-            finish_deployment(&deps.pool, &deployment_id, "done", None).await;
-            let _ = sqlx::query(
-                r#"UPDATE "compose" SET "composeStatus" = 'done'::"applicationStatus" WHERE "composeId" = $1"#,
-            )
-            .bind(&cmp.compose_id)
-            .execute(&deps.pool)
-            .await;
+            if finish_deployment(&deps.pool, &deployment_id, "done", None).await {
+                let _ = sqlx::query(
+                    r#"UPDATE "compose" SET "composeStatus" = 'done'::"applicationStatus" WHERE "composeId" = $1"#,
+                )
+                .bind(&cmp.compose_id)
+                .execute(&deps.pool)
+                .await;
+            }
             Ok(())
         }
         Err(err) => {
             let redacted = log.redact(&err);
             log.write_line(&format!("ERROR: {redacted}"));
-            finish_deployment(&deps.pool, &deployment_id, "error", Some(&redacted)).await;
-            let _ = sqlx::query(
-                r#"UPDATE "compose" SET "composeStatus" = 'error'::"applicationStatus" WHERE "composeId" = $1"#,
-            )
-            .bind(&cmp.compose_id)
-            .execute(&deps.pool)
-            .await;
+            if finish_deployment(&deps.pool, &deployment_id, "error", Some(&redacted)).await {
+                let _ = sqlx::query(
+                    r#"UPDATE "compose" SET "composeStatus" = 'error'::"applicationStatus" WHERE "composeId" = $1"#,
+                )
+                .bind(&cmp.compose_id)
+                .execute(&deps.pool)
+                .await;
+            }
             Err(redacted)
+        }
+    }
+}
+
+async fn check_swarm_conflicts(
+    deps: &DeployerDeps,
+    target: Option<&SshTarget>,
+    app_name: &str,
+    log: &LogSink,
+) {
+    if let Some(ssh_target) = target {
+        let q_app_arg = match shell_quote(&format!("app={app_name}")) {
+            Ok(q) => q,
+            Err(_) => return,
+        };
+        let cmd = format!(
+            r#"{{ docker ps --format '{{{{.Label "com.docker.compose.project"}}}}{{{{.Label "com.docker.stack.namespace"}}}}|{{{{.Label "com.docker.compose.service"}}}}|{{{{.Label "com.docker.swarm.service.name"}}}}|{{{{.Networks}}}}'; docker service ls --format '{{{{.Name}}}}' 2>/dev/null; }} 2>/dev/null | awk -v {q_app_arg} 'BEGIN{{FS="|"}} $1!="" && $1!=app {{print "WARN:" $1 ":" $2}}' || true"#
+        );
+        if let Ok(out) = deps.ssh.exec(ssh_target, &cmd).await {
+            if !out.stdout.trim().is_empty() {
+                log.write_line(&format!(
+                    "Warning: Swarm/compose service check output: {}",
+                    out.stdout.trim()
+                ));
+            }
+        }
+    } else if let Some(ref docker) = deps.docker {
+        if let Ok(services) = docker.list_services().await {
+            for svc in services {
+                if let Some(name) = svc.spec.and_then(|s| s.name) {
+                    if name == app_name || name.starts_with(&format!("{app_name}_")) {
+                        log.write_line(&format!(
+                            "Warning: existing Swarm service '{name}' shares namespace with compose project '{app_name}'"
+                        ));
+                    }
+                }
+            }
         }
     }
 }

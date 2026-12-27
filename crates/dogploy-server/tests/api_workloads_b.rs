@@ -106,7 +106,7 @@ struct SshBehavior {
     events: Arc<Mutex<Vec<String>>>,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct RecordedStdin {
     command: String,
     stdin: String,
@@ -740,12 +740,211 @@ async fn run_all_tests(pool: PgPool, base_dir: PathBuf) {
         "expected compose YAML sent via stdin"
     );
     assert!(
-        cmp_stdins.iter().any(|s| s.command.contains(".env") && s.stdin.contains(SECRET_COMPOSE_ENV)),
-        "expected .env sent via stdin"
+        cmp_stdins
+            .iter()
+            .any(|s| s.command.starts_with("umask 077 &&")
+                && s.command.contains(".env")
+                && s.stdin.contains(SECRET_COMPOSE_ENV)),
+        "expected .env sent via stdin with umask 077, got {cmp_stdins:?}"
+    );
+    let conflict_idx = cmp_cmds
+        .iter()
+        .position(|c| c.contains("docker service ls"))
+        .expect("expected Swarm conflict check before docker compose up");
+    let up_idx = cmp_cmds
+        .iter()
+        .position(|c| c.contains("'docker' 'compose'") && c.contains("'up' '-d' '--remove-orphans'"))
+        .expect("expected docker compose up -d --remove-orphans");
+    assert!(
+        conflict_idx < up_idx,
+        "Swarm conflict check ({conflict_idx}) must run before docker compose up ({up_idx}): {cmp_cmds:?}"
+    );
+
+    // 5b. dockerContextPath ("./apps/web") is resolved relative to build_dir.
+    ssh_server.commands.lock().unwrap().clear();
+    let ctx_app_id = "app-ctx-1";
+    let ctx_app_name = "ctx-app";
+    sqlx::query(
+        r#"
+        INSERT INTO "application" (
+            "applicationId", "name", "appName", "sourceType", "buildType",
+            "dockerfile", "dockerContextPath", "applicationStatus", "replicas",
+            "createdAt", "environmentId", "serverId"
+        ) VALUES (
+            $1, 'Ctx App', $2, 'git', 'dockerfile',
+            'apps/web/Dockerfile', './apps/web', 'idle', 1,
+            $3, $4, $5
+        )
+        "#,
+    )
+    .bind(ctx_app_id)
+    .bind(ctx_app_name)
+    .bind(&now)
+    .bind(&fixture.env_id)
+    .bind(&fixture.server_id)
+    .execute(&pool)
+    .await
+    .expect("insert ctx application");
+
+    queue
+        .add(
+            "deploy".to_owned(),
+            DeploymentJob {
+                server_id: Some(fixture.server_id.clone()),
+                target: DeploymentTarget::Application {
+                    application_id: ctx_app_id.to_owned(),
+                },
+                payload: json!({ "deploymentId": "dep-ctx-1", "type": "deploy" }),
+            },
+        )
+        .await
+        .expect("enqueue ctx app deploy");
+
+    let (ctx_status, _, ctx_err) = wait_for_deployment_terminal(&pool, "dep-ctx-1").await;
+    assert_eq!(ctx_status, "done", "ctx deploy err={ctx_err:?}");
+    let ctx_cmds = ssh_server.commands.lock().unwrap().clone();
+    assert!(
+        ctx_cmds.iter().any(|c| c.contains("'docker' 'build'")
+            && c.ends_with("'/etc/dokploy/applications/ctx-app/code/apps/web'")),
+        "expected dockerContextPath resolved under build_dir, got {ctx_cmds:?}"
+    );
+
+    // 5c. Corrupted enc:v1: registry password fails cleanly instead of passing ciphertext.
+    ssh_server.commands.lock().unwrap().clear();
+    let bad_reg_id = "reg-bad-1";
+    let bad_app_id = "app-bad-reg-1";
+    sqlx::query(
+        r#"INSERT INTO "registry" ("registryId", "registryName", "username", "password", "registryUrl", "selfHosted", "imagePrefix", "organizationId", "createdAt") VALUES ($1, 'BadReg', 'reguser', 'enc:v1:corrupted-ciphertext', 'ghcr.io', 'cloud'::"RegistryType", 'acme', $2, $3)"#,
+    )
+    .bind(bad_reg_id)
+    .bind(&fixture.org_id)
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .expect("insert bad registry");
+
+    sqlx::query(
+        r#"
+        INSERT INTO "application" (
+            "applicationId", "name", "appName", "sourceType", "dockerImage",
+            "applicationStatus", "buildType", "replicas", "createdAt",
+            "environmentId", "serverId", "registryId"
+        ) VALUES (
+            $1, 'Bad Reg App', 'bad-reg-app', 'docker', 'ghcr.io/acme/web:v1',
+            'idle', 'dockerfile', 1, $2,
+            $3, $4, $5
+        )
+        "#,
+    )
+    .bind(bad_app_id)
+    .bind(&now)
+    .bind(&fixture.env_id)
+    .bind(&fixture.server_id)
+    .bind(bad_reg_id)
+    .execute(&pool)
+    .await
+    .expect("insert bad reg application");
+
+    queue
+        .add(
+            "deploy".to_owned(),
+            DeploymentJob {
+                server_id: Some(fixture.server_id.clone()),
+                target: DeploymentTarget::Application {
+                    application_id: bad_app_id.to_owned(),
+                },
+                payload: json!({ "deploymentId": "dep-badreg-1", "type": "deploy" }),
+            },
+        )
+        .await
+        .expect("enqueue bad reg deploy");
+
+    let (bad_status, _, bad_err) = wait_for_deployment_terminal(&pool, "dep-badreg-1").await;
+    assert_eq!(bad_status, "error");
+    let bad_err_msg = bad_err.unwrap_or_default();
+    assert!(
+        bad_err_msg.contains("failed to decrypt registry password"),
+        "expected decrypt failure error, got {bad_err_msg:?}"
     );
     assert!(
-        cmp_cmds.iter().any(|c| c.contains("'docker' 'compose'") && c.contains("'up' '-d' '--remove-orphans'")),
-        "expected docker compose up -d --remove-orphans, got {cmp_cmds:?}"
+        !bad_err_msg.contains("enc:v1:corrupted-ciphertext"),
+        "ciphertext must not leak into errorMessage: {bad_err_msg:?}"
+    );
+    assert!(
+        ssh_server
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| !c.contains("docker login")),
+        "corrupted registry password must never invoke docker login"
+    );
+
+    // 5d. Mid-flight cancellation does NOT overwrite owning applicationStatus.
+    ssh_server.behavior.lock().unwrap().delay_on_service_ms = 300;
+    queue
+        .add(
+            "deploy".to_owned(),
+            DeploymentJob {
+                server_id: Some(fixture.server_id.clone()),
+                target: DeploymentTarget::Application {
+                    application_id: app_id.to_owned(),
+                },
+                payload: json!({ "deploymentId": "dep-midcancel-1", "type": "redeploy" }),
+            },
+        )
+        .await
+        .expect("enqueue mid-flight cancel deploy");
+
+    let wait_running = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let st: Option<String> = sqlx::query_scalar(
+            r#"SELECT "status"::text FROM "deployment" WHERE "deploymentId" = 'dep-midcancel-1'"#,
+        )
+        .fetch_optional(&pool)
+        .await
+        .expect("poll running");
+        if st.as_deref() == Some("running") {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < wait_running, "timed out waiting for running");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    sqlx::query(
+        r#"UPDATE "deployment" SET "status" = 'cancelled'::"deploymentStatus" WHERE "deploymentId" = 'dep-midcancel-1'"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("cancel mid-flight deployment");
+    sqlx::query(
+        r#"UPDATE "application" SET "applicationStatus" = 'idle'::"applicationStatus" WHERE "applicationId" = $1"#,
+    )
+    .bind(app_id)
+    .execute(&pool)
+    .await
+    .expect("reset applicationStatus to idle");
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ssh_server.behavior.lock().unwrap().delay_on_service_ms = 0;
+
+    let mid_dep_status: String = sqlx::query_scalar(
+        r#"SELECT "status"::text FROM "deployment" WHERE "deploymentId" = 'dep-midcancel-1'"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query mid-flight deployment");
+    let mid_app_status: String = sqlx::query_scalar(
+        r#"SELECT "applicationStatus"::text FROM "application" WHERE "applicationId" = $1"#,
+    )
+    .bind(app_id)
+    .fetch_one(&pool)
+    .await
+    .expect("query mid-flight applicationStatus");
+    assert_eq!(mid_dep_status, "cancelled", "mid-flight cancelled deployment must stay cancelled");
+    assert_eq!(
+        mid_app_status, "idle",
+        "mid-flight cancelled deployment must NOT overwrite applicationStatus"
     );
 
     // 6. Pre-cancelled deployment is not overwritten and executes no SSH commands.
