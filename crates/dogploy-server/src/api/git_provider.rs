@@ -15,7 +15,7 @@
 //! - `toggleShare`, `updateRepositoryExclusions`, and `remove` enforce
 //!   `require_sensitive_verification`.
 
-use std::collections::{HashSet, LinkedList};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use dogploy_auth::{is_admin_or_owner, MemberPermissions};
@@ -223,12 +223,12 @@ async fn load_provider_for_exclusions(
 fn deduplicate_exclusions(items: Vec<ExcludedRepository>) -> Vec<ExcludedRepository> {
     // Mirrors upstream `new Map(items.map(r => [r.id, r])).values()` while
     // preserving first-seen key order and last-seen value.
-    let mut order: LinkedList<String> = LinkedList::new();
+    let mut order: Vec<String> = Vec::with_capacity(items.len());
     let mut map: std::collections::HashMap<String, ExcludedRepository> =
         std::collections::HashMap::with_capacity(items.len());
     for item in items {
         if !map.contains_key(&item.id) {
-            order.push_back(item.id.clone());
+            order.push(item.id.clone());
         }
         map.insert(item.id.clone(), item);
     }

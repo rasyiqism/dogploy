@@ -38,7 +38,8 @@ use crate::api::context::{
 };
 use crate::api::git_http::{build_http_client, decrypt_secret_opt, validate_outbound_url};
 use crate::api::git_provider::{
-    assert_git_provider_access, get_accessible_git_provider_ids, parse_excluded_repositories,
+    assert_git_provider_access, can_manage_provider_secrets, get_accessible_git_provider_ids,
+    parse_excluded_repositories,
 };
 
 pub const DEFAULT_GITHUB_URL: &str = "https://github.com";
@@ -784,7 +785,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
 
                 let existing = sqlx::query(
                     r#"
-                    SELECT gp."gitProviderId", gp."organizationId"
+                    SELECT gp."gitProviderId", gp."organizationId", gp."userId"
                     FROM "github" gh
                     INNER JOIN "git_provider" gp ON gp."gitProviderId" = gh."gitProviderId"
                     WHERE gh."githubId" = $1
@@ -801,16 +802,27 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
 
                 let gp_id: String = existing.get("gitProviderId");
                 let gp_org_id: String = existing.get("organizationId");
+                let gp_user_id: String = existing.get("userId");
 
-                assert_git_provider_access(
-                    &services.pool,
+                if gp_org_id != org_id {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::NotFound,
+                        "Github Provider not found",
+                    ));
+                }
+
+                if !can_manage_provider_secrets(
                     &session.user_id,
                     &org_id,
                     &perms,
-                    &gp_id,
+                    &gp_user_id,
                     &gp_org_id,
-                )
-                .await?;
+                ) {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::Forbidden,
+                        "Only the provider owner or an admin can update this GitHub provider",
+                    ));
+                }
 
                 let normalized_url = match parsed.github_url.as_deref() {
                     Some(raw) => {

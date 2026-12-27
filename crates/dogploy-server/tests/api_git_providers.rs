@@ -903,7 +903,36 @@ mod pg_integration {
         // Provider has a fake private key so upstream fetch fails cleanly with listError populated
         assert!(excl_get.trpc_data()["listError"].is_string());
 
-        // 7. github.update encrypts secrets on write & never returns them
+        // 7. github.update: non-owner members with gitProviders.create and shared/assigned access get FORBIDDEN
+        let upd_shared_mem = trpc_mutate(
+            &server,
+            &member_none,
+            "github.update",
+            json!({
+                "githubId": "gh-a1",
+                "name": "Hijacked Shared",
+                "gitProviderId": "gp-a1",
+                "githubPrivateKey": "EVIL-KEY"
+            }),
+        )
+        .await;
+        assert_eq!(upd_shared_mem.trpc_error_code(), "FORBIDDEN");
+
+        let upd_assigned_mem = trpc_mutate(
+            &server,
+            &member_assigned,
+            "github.update",
+            json!({
+                "githubId": "gh-a2",
+                "name": "Hijacked Assigned",
+                "gitProviderId": "gp-a2",
+                "githubPrivateKey": "EVIL-KEY"
+            }),
+        )
+        .await;
+        assert_eq!(upd_assigned_mem.trpc_error_code(), "FORBIDDEN");
+
+        // 7b. github.update encrypts secrets on write & never returns them
         let upd_res = trpc_mutate(
             &server,
             &owner_a,
