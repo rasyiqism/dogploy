@@ -18,7 +18,7 @@
   "summary": {
     "total_oss_routers": 58,
     "total_oss_procedures": 669,
-    "total_implemented_procedures": 225,
+    "total_implemented_procedures": 350,
     "proprietary_leaks": 0,
     "by_kind": {
       "mutation": 401,
@@ -131,187 +131,187 @@
     "application": {
       "file": "application.ts",
       "procedure_count": 36,
-      "implemented_count": 0,
+      "implemented_count": 36,
       "procedures": {
         "cancelDeployment": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "cleanQueues": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "clearDeployments": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "create": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "delete": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "deploy": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "deployNginxQuickstart": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "disconnectGitProvider": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "dropDeployment": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "highAvailabilityReplicas": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "highAvailabilityStatus": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "killBuild": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "markRunning": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "move": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "one": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "readLogs": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "readTraefikConfig": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "rebalanceHighAvailability": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "redeploy": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "refreshToken": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "reload": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "saveAzureDevopsProvider": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "saveBitbucketProvider": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "saveBuildType": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "saveDockerProvider": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "saveEnvironment": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "saveGitProvider": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "saveGiteaProvider": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "saveGithubProvider": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "saveGitlabProvider": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "search": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "setHighAvailability": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "start": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "stop": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "update": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "updateTraefikConfig": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -484,32 +484,32 @@
     "certificates": {
       "file": "certificate.ts",
       "procedure_count": 5,
-      "implemented_count": 0,
+      "implemented_count": 5,
       "procedures": {
         "all": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "create": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "one": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "remove": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "update": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -543,214 +543,214 @@
     "compose": {
       "file": "compose.ts",
       "procedure_count": 31,
-      "implemented_count": 0,
+      "implemented_count": 31,
       "procedures": {
         "cancelDeployment": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "cleanQueues": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "clearDeployments": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "create": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "delete": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "deploy": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "deployTemplate": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "disconnectGitProvider": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "fetchSourceType": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "getConvertedCompose": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "getDefaultCommand": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "getTags": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "import": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "isolatedDeployment": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "killBuild": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "loadMountsByService": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "loadServices": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "move": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "one": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "previewTemplate": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "processTemplate": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "randomizeCompose": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "readLogs": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "redeploy": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "refreshToken": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "saveEnvironment": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "search": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "start": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "stop": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "templates": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "update": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         }
       }
     },
     "deployment": {
       "file": "deployment.ts",
       "procedure_count": 9,
-      "implemented_count": 0,
+      "implemented_count": 9,
       "procedures": {
         "all": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "allByCompose": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "allByServer": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "allByType": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "allCentralized": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "killProcess": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "queueList": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "readLogs": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "removeDeployment": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -1054,62 +1054,62 @@
     "domain": {
       "file": "domain.ts",
       "procedure_count": 11,
-      "implemented_count": 0,
+      "implemented_count": 11,
       "procedures": {
         "byApplicationId": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "byComposeId": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "canGenerateTraefikMeDomains": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "create": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "delete": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "generateDomain": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "one": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "restriction": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "toggleEnable": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "update": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "validateDomain": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -1619,42 +1619,42 @@
     "mounts": {
       "file": "mount.ts",
       "procedure_count": 7,
-      "implemented_count": 0,
+      "implemented_count": 7,
       "procedures": {
         "allNamedByApplicationId": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "create": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "listByServiceId": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "one": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "readFileContent": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "remove": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "update": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -2158,94 +2158,94 @@
     "patch": {
       "file": "patch.ts",
       "procedure_count": 12,
-      "implemented_count": 0,
+      "implemented_count": 12,
       "procedures": {
         "byEntityId": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "cleanPatchRepos": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "create": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "delete": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "ensureRepo": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "markFileForDeletion": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "one": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "readRepoDirectories": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "readRepoFile": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "saveFileAsPatch": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "toggleEnabled": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "update": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         }
       }
     },
     "port": {
       "file": "port.ts",
       "procedure_count": 4,
-      "implemented_count": 0,
+      "implemented_count": 4,
       "procedures": {
         "create": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "delete": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "one": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "update": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -2475,27 +2475,27 @@
     "redirects": {
       "file": "redirects.ts",
       "procedure_count": 4,
-      "implemented_count": 0,
+      "implemented_count": 4,
       "procedures": {
         "create": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "delete": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "one": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "update": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -2636,17 +2636,17 @@
     "rollback": {
       "file": "rollbacks.ts",
       "procedure_count": 2,
-      "implemented_count": 0,
+      "implemented_count": 2,
       "procedures": {
         "delete": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "rollback": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -2752,27 +2752,27 @@
     "security": {
       "file": "security.ts",
       "procedure_count": 4,
-      "implemented_count": 0,
+      "implemented_count": 4,
       "procedures": {
         "create": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "delete": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "one": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "update": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         }
       }
     },

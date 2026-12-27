@@ -189,30 +189,56 @@ pub(crate) async fn check_application_access(
     })
 }
 
-/// Reads `traefik/dynamic/middlewares.yml` (stored as YAML 1.2-compatible JSON)
-/// and mutates `http.middlewares` via `f`, persisting back outside any DB tx.
-pub(crate) fn update_local_middlewares<F>(services: &AppServices, f: F)
+/// Reads `traefik/dynamic/middlewares.yml` with `serde_yaml_ng` and mutates
+/// `http.middlewares` via `f`, persisting back outside any DB tx.
+/// Fails closed if an existing non-empty file cannot be parsed as a YAML mapping.
+pub(crate) fn update_local_middlewares<F>(services: &AppServices, f: F) -> Result<(), TrpcError>
 where
     F: FnOnce(&mut Map<String, Value>),
 {
     let dynamic_dir = services.paths.dynamic_traefik_path();
     let mw_path = dynamic_dir.join("middlewares.yml");
 
-    let mut root: Value = std::fs::read_to_string(&mw_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .unwrap_or_else(|| json!({ "http": { "middlewares": {} } }));
+    let mut root: Value = match std::fs::read_to_string(&mw_path) {
+        Ok(s) if !s.trim().is_empty() => {
+            let parsed: Value = serde_yaml_ng::from_str(&s).map_err(|err| {
+                tracing::error!(error = %err, path = %mw_path.display(), "failed to parse existing middlewares.yml");
+                TrpcError::new(
+                    TrpcErrorCode::InternalServerError,
+                    "Failed to parse existing middlewares.yml",
+                )
+            })?;
+            if !parsed.is_object() {
+                return Err(TrpcError::new(
+                    TrpcErrorCode::InternalServerError,
+                    "Existing middlewares.yml root must be a mapping",
+                ));
+            }
+            parsed
+        }
+        Ok(_) => json!({ "http": { "middlewares": {} } }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            json!({ "http": { "middlewares": {} } })
+        }
+        Err(err) => {
+            tracing::error!(error = %err, path = %mw_path.display(), "failed to read middlewares.yml");
+            return Err(TrpcError::new(
+                TrpcErrorCode::InternalServerError,
+                "Failed to read existing middlewares.yml",
+            ));
+        }
+    };
 
-    if !root.is_object() {
-        root = json!({ "http": { "middlewares": {} } });
-    }
     let http = root
         .as_object_mut()
         .expect("root object")
         .entry("http")
         .or_insert_with(|| json!({ "middlewares": {} }));
     if !http.is_object() {
-        *http = json!({ "middlewares": {} });
+        return Err(TrpcError::new(
+            TrpcErrorCode::InternalServerError,
+            "Existing middlewares.yml http section must be a mapping",
+        ));
     }
     let middlewares = http
         .as_object_mut()
@@ -220,20 +246,36 @@ where
         .entry("middlewares")
         .or_insert_with(|| json!({}));
     if !middlewares.is_object() {
-        *middlewares = json!({});
+        return Err(TrpcError::new(
+            TrpcErrorCode::InternalServerError,
+            "Existing middlewares.yml http.middlewares section must be a mapping",
+        ));
     }
 
     f(middlewares.as_object_mut().expect("middlewares object"));
 
-    if let Err(err) = std::fs::create_dir_all(&dynamic_dir) {
-        tracing::warn!(error = %err, dir = %dynamic_dir.display(), "failed to create dynamic traefik dir");
-        return;
-    }
-    if let Ok(serialized) = serde_json::to_string_pretty(&root) {
-        if let Err(err) = std::fs::write(&mw_path, serialized) {
-            tracing::warn!(error = %err, path = %mw_path.display(), "failed to write middlewares.yml");
-        }
-    }
+    std::fs::create_dir_all(&dynamic_dir).map_err(|err| {
+        tracing::error!(error = %err, dir = %dynamic_dir.display(), "failed to create dynamic traefik dir");
+        TrpcError::new(
+            TrpcErrorCode::InternalServerError,
+            "Failed to create Traefik dynamic config directory",
+        )
+    })?;
+    let serialized = serde_yaml_ng::to_string(&root).map_err(|err| {
+        tracing::error!(error = %err, "failed to serialize middlewares.yml");
+        TrpcError::new(
+            TrpcErrorCode::InternalServerError,
+            "Failed to serialize middlewares.yml",
+        )
+    })?;
+    std::fs::write(&mw_path, serialized).map_err(|err| {
+        tracing::error!(error = %err, path = %mw_path.display(), "failed to write middlewares.yml");
+        TrpcError::new(
+            TrpcErrorCode::InternalServerError,
+            "Failed to write middlewares.yml",
+        )
+    })?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -344,7 +386,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                                 }
                             }),
                         );
-                    });
+                    })?;
                 }
 
                 Ok(Value::Bool(true))
@@ -462,7 +504,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                                 }
                             }),
                         );
-                    });
+                    })?;
                 }
 
                 Ok(redirect_row_to_json(&row))
@@ -518,7 +560,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     let mw_name = format!("redirect-{}-{unique_key}", app_ctx.app_name);
                     update_local_middlewares(&svc, |middlewares| {
                         middlewares.remove(&mw_name);
-                    });
+                    })?;
                 }
 
                 Ok(redirect_row_to_json(&row))

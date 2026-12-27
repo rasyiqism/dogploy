@@ -913,3 +913,530 @@ async fn websocket_auth_confinement_logs_and_pty_terminal() {
     server_handle.abort();
     teardown_temp_db(&admin_url, &db_name, pool).await;
 }
+
+#[tokio::test]
+async fn full_phase1a2_flow_and_hardening_regressions() {
+    use axum::http::{HeaderMap, Method, StatusCode};
+    use dogploy_server::build_trpc_router;
+    use dogploy_trpc::TrpcContext;
+    use serde_json::{json, Value};
+
+    let admin_url = match std::env::var("TEST_DATABASE_URL") {
+        Ok(u) if !u.is_empty() => u,
+        _ => {
+            eprintln!("skipping full_phase1a2_flow_and_hardening_regressions: TEST_DATABASE_URL not set");
+            return;
+        }
+    };
+
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let base = TempBasePath::new();
+    let secrets = ResolvedSecrets {
+        better_auth_secret: TEST_SECRET.to_owned(),
+        encryption_secret: None,
+        allow_legacy_decrypt: false,
+    };
+    let cipher = FieldCipher::new(&secrets, None).expect("cipher");
+    let test_cipher = FieldCipher::new(&secrets, None).expect("test cipher");
+    let auth = Arc::new(AuthState::new(pool.clone(), TEST_SECRET, false).expect("auth state"));
+    let ssh = SshPool::new(SshPoolConfig {
+        connect_timeout: Duration::from_secs(5),
+        command_timeout: Duration::from_secs(5),
+        idle_ttl: Duration::from_secs(30),
+        max_sessions: 8,
+    });
+    let queue_hit = Arc::new(AtomicBool::new(false));
+    let queue_hit_clone = Arc::clone(&queue_hit);
+    let queue = DeploymentQueue::new(
+        Arc::new(|_| 1),
+        Arc::new(move |job| {
+            let hit = Arc::clone(&queue_hit_clone);
+            Box::pin(async move {
+                if job.data.payload.get("deploymentId").is_some() {
+                    hit.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            })
+        }),
+    );
+    let services = Arc::new(AppServices::new(
+        pool.clone(),
+        cipher,
+        ssh,
+        None,
+        queue,
+        auth,
+        BasePaths::new(base.path().to_path_buf()),
+        false,
+    ));
+    let trpc = Arc::new(build_trpc_router(Arc::clone(&services)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new(
+        Arc::clone(&services),
+        Arc::clone(&trpc),
+        None,
+        "127.0.0.1".to_owned(),
+        addr.port(),
+    );
+    let app = build_app(state);
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    // Helper for calling tRPC procedures over real HTTP against the live Axum server.
+    let call_trpc = |method: Method, proc: &'static str, input: Value, cookie: &str| {
+        let cookie = cookie.to_owned();
+        async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("connect to test server");
+            let req = if method == Method::GET {
+                let encoded = urlencoding::encode(
+                    &serde_json::to_string(&json!({ "json": input })).unwrap(),
+                )
+                .into_owned();
+                format!(
+                    "GET /api/trpc/{proc}?input={encoded} HTTP/1.0\r\nHost: {addr}\r\nCookie: {cookie}\r\n\r\n"
+                )
+            } else {
+                let body = serde_json::to_string(&json!({ "json": input })).unwrap();
+                format!(
+                    "POST /api/trpc/{proc} HTTP/1.0\r\nHost: {addr}\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            stream.write_all(req.as_bytes()).await.expect("write req");
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.expect("read resp");
+            let resp_str = String::from_utf8_lossy(&raw);
+            let (head, body) = resp_str.split_once("\r\n\r\n").expect("http split");
+            let status_code: u16 = head
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("500")
+                .parse()
+                .unwrap_or(500);
+            let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let val: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            (status, val)
+        }
+    };
+    let _ = HeaderMap::new();
+    let _ = std::any::type_name::<TrpcContext>();
+
+    let owner_a = seed_org_and_user(&pool, "org-e2e-a", "usr-e2e-a", "e2e-a@test.local", "owner").await;
+    let owner_b = seed_org_and_user(&pool, "org-e2e-b", "usr-e2e-b", "e2e-b@test.local", "owner").await;
+    let member_a = seed_org_and_user(&pool, "org-e2e-a", "usr-e2e-ma", "e2e-ma@test.local", "member").await;
+
+    // 1. project.create
+    let (st, proj_resp) = call_trpc(
+        Method::POST,
+        "project.create",
+        json!({ "name": "e2e-proj", "description": "Phase 1a-2 E2E" }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "project.create failed: {proj_resp}");
+    let project_id = proj_resp["result"]["data"]["json"]["project"]["projectId"]
+        .as_str()
+        .expect("projectId")
+        .to_owned();
+    let env_id = proj_resp["result"]["data"]["json"]["environment"]["environmentId"]
+        .as_str()
+        .expect("environmentId")
+        .to_owned();
+
+    // 2. application.create
+    let (st, app_resp) = call_trpc(
+        Method::POST,
+        "application.create",
+        json!({
+            "name": "e2e-app",
+            "environmentId": env_id,
+            "description": "full flow app"
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "application.create failed: {app_resp}");
+    let app_id = app_resp["result"]["data"]["json"]["applicationId"]
+        .as_str()
+        .expect("applicationId")
+        .to_owned();
+    let app_name = app_resp["result"]["data"]["json"]["appName"]
+        .as_str()
+        .expect("appName")
+        .to_owned();
+
+    // Save secret env so we can verify envVars:read gating later
+    let (st, env_resp) = call_trpc(
+        Method::POST,
+        "application.saveEnvironment",
+        json!({
+            "applicationId": app_id,
+            "env": "API_SECRET=super-secret-value",
+            "createEnvFile": true
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "saveEnvironment failed: {env_resp}");
+
+    // 3. domain.create
+    let (st, dom_resp) = call_trpc(
+        Method::POST,
+        "domain.create",
+        json!({
+            "host": "e2e.example.local",
+            "path": "/",
+            "port": 3000,
+            "https": false,
+            "applicationId": app_id,
+            "domainType": "application"
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "domain.create failed: {dom_resp}");
+
+    // 4. mounts.create
+    let (st, mnt_resp) = call_trpc(
+        Method::POST,
+        "mounts.create",
+        json!({
+            "type": "volume",
+            "volumeName": "e2e-data-vol",
+            "mountPath": "/data",
+            "serviceId": app_id,
+            "serviceType": "application"
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "mounts.create failed: {mnt_resp}");
+
+    // 5. security.create
+    let (st, sec_resp) = call_trpc(
+        Method::POST,
+        "security.create",
+        json!({
+            "username": "e2euser",
+            "password": "StrongBasicPassword!1",
+            "applicationId": app_id
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "security.create failed: {sec_resp}");
+
+    // 6. redirects.create
+    let (st, red_resp) = call_trpc(
+        Method::POST,
+        "redirects.create",
+        json!({
+            "regex": "^/old/(.*)",
+            "replacement": "/new/$1",
+            "permanent": true,
+            "applicationId": app_id
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "redirects.create failed: {red_resp}");
+
+    // 7. port.create
+    let (st, port_resp) = call_trpc(
+        Method::POST,
+        "port.create",
+        json!({
+            "publishedPort": 8089,
+            "targetPort": 3000,
+            "protocol": "tcp",
+            "publishMode": "ingress",
+            "applicationId": app_id
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "port.create failed: {port_resp}");
+
+    // 8. certificates.create
+    let (st, cert_resp) = call_trpc(
+        Method::POST,
+        "certificates.create",
+        json!({
+            "name": "e2e-cert",
+            "certificateData": "-----BEGIN CERTIFICATE-----\nFAKECERT\n-----END CERTIFICATE-----",
+            "privateKey": "-----BEGIN PRIVATE KEY-----\nFAKEKEY\n-----END PRIVATE KEY-----"
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "certificates.create failed: {cert_resp}");
+
+    // 9. application.deploy (enqueues job & creates deployment row)
+    let (st, dep_resp) = call_trpc(
+        Method::POST,
+        "application.deploy",
+        json!({
+            "applicationId": app_id,
+            "title": "E2E Initial Deploy",
+            "description": "full flow test"
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "application.deploy failed: {dep_resp}");
+
+    let dep_row = sqlx::query(
+        r#"SELECT "deploymentId", "logPath" FROM "deployment" WHERE "applicationId" = $1 ORDER BY "createdAt" DESC LIMIT 1"#,
+    )
+    .bind(&app_id)
+    .fetch_one(&pool)
+    .await
+    .expect("fetch deployment row");
+    let deployment_id: String = dep_row.get("deploymentId");
+    let dep_log_path: String = dep_row.get("logPath");
+
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !queue_hit.load(Ordering::SeqCst) && tokio::time::Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(queue_hit.load(Ordering::SeqCst), "deploy job must be dispatched to queue");
+
+    // 10. WS log stream on the deployment's logPath
+    if let Some(parent) = std::path::Path::new(&dep_log_path).parent() {
+        std::fs::create_dir_all(parent).expect("create log parent");
+    }
+    std::fs::write(&dep_log_path, "e2e-deploy-log: healthy\n").expect("write deploy log");
+    let enc_log = urlencoding::encode(&dep_log_path);
+    let mut ws = ws_connect_status(
+        &format!("ws://{addr}/listen-deployment?logPath={enc_log}"),
+        Some(&owner_a),
+        Some(&format!("http://{addr}")),
+    )
+    .await
+    .expect("ws listen-deployment should connect");
+    let mut streamed = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !streamed.contains("e2e-deploy-log: healthy") && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(Message::Text(txt)))) =
+            tokio::time::timeout(Duration::from_secs(2), ws.next()).await
+        {
+            streamed.push_str(&txt);
+        }
+    }
+    assert!(streamed.contains("e2e-deploy-log: healthy"), "got: {streamed:?}");
+    let _ = ws.close(None).await;
+
+    // 11. rollback.rollback (seeds rollback row linked to deployment; verifies queue enqueue)
+    let rollback_id = format!("rb-{}", unique_suffix());
+    sqlx::query(
+        r#"
+        INSERT INTO "rollback" ("rollbackId", "deploymentId", "version", "image", "createdAt", "fullContext")
+        VALUES ($1, $2, 1, 'nginx:alpine', $3, NULL)
+        "#,
+    )
+    .bind(&rollback_id)
+    .bind(&deployment_id)
+    .bind(Utc::now().to_rfc3339())
+    .execute(&pool)
+    .await
+    .expect("insert rollback row");
+
+    let (st, rb_resp) = call_trpc(
+        Method::POST,
+        "rollback.rollback",
+        json!({ "rollbackId": rollback_id }),
+        &owner_a,
+    )
+    .await;
+    // Note: without a real Docker daemon, local rollback may return an error or OK;
+    // we assert it does NOT return 401/403/404 (auth & lookup succeeded).
+    assert!(
+        !matches!(st, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+        "rollback auth/lookup failed unexpectedly: status={st}, body={rb_resp}"
+    );
+
+    // --- Hardening Regressions ---
+
+    // R1: UTF-8 `validate_since` must return 400 (never panic/500)
+    for bad_since in ["é", "10é", "s", "m"] {
+        let (st, resp) = call_trpc(
+            Method::GET,
+            "application.readLogs",
+            json!({ "applicationId": app_id, "since": bad_since }),
+            &owner_a,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for since={bad_since:?}, got {st}: {resp}");
+    }
+
+    // R2: Cross-org `registryId` in `application.update` must return 403
+    let reg_b = format!("reg-b-{}", unique_suffix());
+    let enc_pw = test_cipher.encrypt("pw").expect("enc");
+    sqlx::query(
+        r#"
+        INSERT INTO "registry" (
+            "registryId", "registryName", "username", "password", "registryUrl",
+            "createdAt", "selfHosted", "organizationId"
+        )
+        VALUES ($1, 'org-b-reg', 'u', $2, 'https://registry.example', $3, 'cloud'::"RegistryType", 'org-e2e-b')
+        "#,
+    )
+    .bind(&reg_b)
+    .bind(&enc_pw)
+    .bind(Utc::now().to_rfc3339())
+    .execute(&pool)
+    .await
+    .expect("insert org-b registry");
+
+    let (st, reg_resp) = call_trpc(
+        Method::POST,
+        "application.update",
+        json!({ "applicationId": app_id, "registryId": reg_b }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 for cross-org registryId, got {st}: {reg_resp}");
+    let _ = owner_b;
+
+    // R3: `application.search` scopes members strictly to `accesedServices`, and `application.one` enforces project/env/service allowlist
+    let (st, search_resp) = call_trpc(
+        Method::GET,
+        "application.search",
+        json!({ "q": "e2e" }),
+        &member_a,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "member search should return empty page: {search_resp}");
+    assert_eq!(
+        search_resp["result"]["data"]["json"]["total"].as_i64(),
+        Some(0),
+        "member without accessed services must see 0 apps: {search_resp}"
+    );
+
+    let (st, one_denied) = call_trpc(
+        Method::GET,
+        "application.one",
+        json!({ "applicationId": app_id }),
+        &member_a,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "member without access must get 403 on application.one: {one_denied}");
+
+    sqlx::query(
+        r#"
+        UPDATE "member"
+        SET "accesedProjects" = ARRAY[$1],
+            "accessedEnvironments" = ARRAY[$2],
+            "accesedServices" = ARRAY[$3]
+        WHERE "user_id" = 'usr-e2e-ma' AND "organization_id" = 'org-e2e-a'
+        "#,
+    )
+    .bind(&project_id)
+    .bind(&env_id)
+    .bind(&app_id)
+    .execute(&pool)
+    .await
+    .expect("grant member access to e2e app");
+
+    let (st, one_resp) = call_trpc(
+        Method::GET,
+        "application.one",
+        json!({ "applicationId": app_id }),
+        &member_a,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "member with allowlist access should allow application.one: {one_resp}");
+    assert_eq!(
+        one_resp["result"]["data"]["json"]["env"].as_str(),
+        Some("API_SECRET=super-secret-value"),
+        "member with envVars:read should receive decrypted env"
+    );
+
+    // R4: `update_local_middlewares` must fail closed on unparseable non-empty YAML instead of wiping
+    let mw_path = base.path().join("traefik").join("dynamic").join("middlewares.yml");
+    let broken_yaml = "http: [unclosed: yaml: {{{";
+    std::fs::write(&mw_path, broken_yaml).expect("write broken yaml");
+    let (st, mw_resp) = call_trpc(
+        Method::POST,
+        "redirects.create",
+        json!({
+            "regex": "^/a",
+            "replacement": "/b",
+            "permanent": false,
+            "applicationId": app_id
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "expected 500 on broken middlewares.yml: {mw_resp}");
+    let after = std::fs::read_to_string(&mw_path).expect("read middlewares.yml");
+    assert_eq!(after, broken_yaml, "broken middlewares.yml must NOT be overwritten");
+
+    // R5: `certificates.update` and `certificates.remove` must reject unauthorized callers BEFORE mutation/deletion
+    let (priv_pem, _pub_openssh) = generate_ed25519_keypair("cert-e2e").expect("gen key");
+    seed_ssh_server(&pool, &test_cipher, "org-e2e-a", "srv-cert-a", "key-cert-a", 2222, &priv_pem).await;
+    let cert_id = format!("cert-srv-{}", unique_suffix());
+    sqlx::query(
+        r#"
+        INSERT INTO "certificate" ("certificateId", "name", "certificateData", "privateKey", "certificatePath", "organizationId", "serverId")
+        VALUES ($1, 'srv-cert', 'CERT', $2, $1, 'org-e2e-a', 'srv-cert-a')
+        "#,
+    )
+    .bind(&cert_id)
+    .bind(test_cipher.encrypt("KEY").expect("enc"))
+    .execute(&pool)
+    .await
+    .expect("insert server-scoped cert");
+
+    sqlx::query(
+        r#"
+        UPDATE "member"
+        SET "accessedServers" = ARRAY[]::text[]
+        WHERE "user_id" = 'usr-e2e-ma' AND "organization_id" = 'org-e2e-a'
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("clear member accessedServers");
+
+    let (st, upd_resp) = call_trpc(
+        Method::POST,
+        "certificates.update",
+        json!({ "certificateId": cert_id, "name": "hacked-name" }),
+        &member_a,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 on unauthorized server cert update: {upd_resp}");
+
+    let (st, del_resp) = call_trpc(
+        Method::POST,
+        "certificates.remove",
+        json!({ "certificateId": cert_id }),
+        &member_a,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 on unauthorized server cert remove: {del_resp}");
+
+    let still_name: String = sqlx::query_scalar(r#"SELECT "name" FROM "certificate" WHERE "certificateId" = $1"#)
+        .bind(&cert_id)
+        .fetch_one(&pool)
+        .await
+        .expect("cert must still exist");
+    assert_eq!(still_name, "srv-cert", "cert name must remain unchanged after 403");
+
+    let _ = app_name;
+    server_handle.abort();
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}

@@ -390,13 +390,77 @@ fn validate_safe_build_path(raw: &str) -> Result<(), TrpcError> {
     Ok(())
 }
 
+async fn verify_registry_org(
+    services: &AppServices,
+    org_id: &str,
+    registry_id: &str,
+) -> Result<(), TrpcError> {
+    let reg_org: Option<String> = sqlx::query_scalar(
+        r#"SELECT "organizationId" FROM "registry" WHERE "registryId" = $1 LIMIT 1"#,
+    )
+    .bind(registry_id)
+    .fetch_optional(&services.pool)
+    .await
+    .map_err(map_db_err)?;
+
+    let Some(reg_org_id) = reg_org else {
+        return Err(TrpcError::new(
+            TrpcErrorCode::Forbidden,
+            "You are not authorized to use this registry",
+        ));
+    };
+    if reg_org_id != org_id {
+        return Err(TrpcError::new(
+            TrpcErrorCode::Forbidden,
+            "You are not authorized to use this registry",
+        ));
+    }
+    Ok(())
+}
+
+async fn verify_git_provider_fk_org(
+    services: &AppServices,
+    org_id: &str,
+    table: &str,
+    pk_col: &str,
+    id: &str,
+) -> Result<(), TrpcError> {
+    let sql = format!(
+        r#"
+        SELECT gp."organizationId"
+        FROM "{table}" p
+        INNER JOIN "git_provider" gp ON gp."gitProviderId" = p."gitProviderId"
+        WHERE p."{pk_col}" = $1
+        LIMIT 1
+        "#
+    );
+    let prov_org: Option<String> = sqlx::query_scalar(&sql)
+        .bind(id)
+        .fetch_optional(&services.pool)
+        .await
+        .map_err(map_db_err)?;
+
+    let Some(prov_org_id) = prov_org else {
+        return Err(TrpcError::new(
+            TrpcErrorCode::Forbidden,
+            "You are not authorized to use this git provider",
+        ));
+    };
+    if prov_org_id != org_id {
+        return Err(TrpcError::new(
+            TrpcErrorCode::Forbidden,
+            "You are not authorized to use this git provider",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_since(raw: &str) -> Result<(), TrpcError> {
     if raw == "all" {
         return Ok(());
     }
-    if raw.len() >= 2 {
-        let (num, unit) = raw.split_at(raw.len() - 1);
-        if matches!(unit, "s" | "m" | "h" | "d") && num.bytes().all(|b| b.is_ascii_digit()) {
+    if let Some(num) = raw.strip_suffix(['s', 'm', 'h', 'd']) {
+        if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
             return Ok(());
         }
     }
@@ -447,6 +511,16 @@ fn row_to_application_json(
     can_read_password: bool,
     can_read_refresh_token: bool,
 ) -> Result<Value, TrpcError> {
+    row_to_application_json_gated(row, cipher, cipher.is_some(), can_read_password, can_read_refresh_token)
+}
+
+fn row_to_application_json_gated(
+    row: &PgRow,
+    cipher: Option<&FieldCipher>,
+    can_read_env: bool,
+    can_read_password: bool,
+    can_read_refresh_token: bool,
+) -> Result<Value, TrpcError> {
     let get_secret = |col: &str| -> Result<Option<String>, TrpcError> {
         let raw: Option<String> = row.get(col);
         match cipher {
@@ -454,13 +528,23 @@ fn row_to_application_json(
             None => Ok(redact_opt(raw)),
         }
     };
+    let get_env_secret = |col: &str| -> Result<Option<String>, TrpcError> {
+        let raw: Option<String> = row.get(col);
+        if !can_read_env {
+            return Ok(redact_opt(raw));
+        }
+        match cipher {
+            Some(c) => decrypt_opt_fail_closed(c, raw),
+            None => Ok(redact_opt(raw)),
+        }
+    };
 
-    let env = get_secret("env")?;
-    let preview_env = get_secret("previewEnv")?;
-    let build_args = get_secret("buildArgs")?;
-    let build_secrets = get_secret("buildSecrets")?;
-    let preview_build_args = get_secret("previewBuildArgs")?;
-    let preview_build_secrets = get_secret("previewBuildSecrets")?;
+    let env = get_env_secret("env")?;
+    let preview_env = get_env_secret("previewEnv")?;
+    let build_args = get_env_secret("buildArgs")?;
+    let build_secrets = get_env_secret("buildSecrets")?;
+    let preview_build_args = get_env_secret("previewBuildArgs")?;
+    let preview_build_secrets = get_env_secret("previewBuildSecrets")?;
     let password = if can_read_password {
         get_secret("password")?
     } else {
@@ -1298,9 +1382,16 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 let req: AppIdInput = parse_input(input)?;
                 load_app_access(&s, &org_id, &perms, &req.application_id, "service", "read").await?;
                 let row = fetch_application_row(&s, &req.application_id).await?;
+                let can_read_env = has_permission(&perms, "envVars", "read");
                 let can_edit = has_permission(&perms, "service", "create");
                 let can_deploy = has_permission(&perms, "deployment", "create");
-                let mut val = row_to_application_json(&row, Some(&s.cipher), can_edit, can_deploy)?;
+                let mut val = row_to_application_json_gated(
+                    &row,
+                    Some(&s.cipher),
+                    can_read_env,
+                    can_edit,
+                    can_deploy,
+                )?;
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("hasGitProviderAccess".to_owned(), json!(true));
                     obj.insert("unauthorizedProvider".to_owned(), Value::Null);
@@ -1652,6 +1743,9 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 if let Some(ref bp) = req.build_path {
                     validate_safe_build_path(bp)?;
                 }
+                if let Some(ref gid) = req.github_id {
+                    verify_git_provider_fk_org(&s, &org_id, "github", "githubId", gid).await?;
+                }
                 let trigger = match req.trigger_type.as_deref() {
                     Some(t) => validate_trigger_type(t)?,
                     None => "push",
@@ -1697,6 +1791,9 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 if let Some(ref bp) = req.gitlab_build_path {
                     validate_safe_build_path(bp)?;
                 }
+                if let Some(ref gid) = req.gitlab_id {
+                    verify_git_provider_fk_org(&s, &org_id, "gitlab", "gitlabId", gid).await?;
+                }
                 sqlx::query(
                     r#"
                     UPDATE "application"
@@ -1738,6 +1835,9 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 if let Some(ref bp) = req.bitbucket_build_path {
                     validate_safe_build_path(bp)?;
                 }
+                if let Some(ref gid) = req.bitbucket_id {
+                    verify_git_provider_fk_org(&s, &org_id, "bitbucket", "bitbucketId", gid).await?;
+                }
                 sqlx::query(
                     r#"
                     UPDATE "application"
@@ -1778,6 +1878,9 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 if let Some(ref bp) = req.gitea_build_path {
                     validate_safe_build_path(bp)?;
                 }
+                if let Some(ref gid) = req.gitea_id {
+                    verify_git_provider_fk_org(&s, &org_id, "gitea", "giteaId", gid).await?;
+                }
                 sqlx::query(
                     r#"
                     UPDATE "application"
@@ -1815,6 +1918,16 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     .await?;
                 if let Some(ref bp) = req.azure_devops_build_path {
                     validate_safe_build_path(bp)?;
+                }
+                if let Some(ref gid) = req.azure_devops_id {
+                    verify_git_provider_fk_org(
+                        &s,
+                        &org_id,
+                        "azure_devops",
+                        "azureDevopsId",
+                        gid,
+                    )
+                    .await?;
                 }
                 sqlx::query(
                     r#"
@@ -2015,6 +2128,15 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 }
                 if let Some(Some(ref bsid)) = req.build_server_id {
                     check_server_access(&s, &org_id, &perms, bsid).await?;
+                }
+                if let Some(Some(ref rid)) = req.registry_id {
+                    verify_registry_org(&s, &org_id, rid).await?;
+                }
+                if let Some(Some(ref brid)) = req.build_registry_id {
+                    verify_registry_org(&s, &org_id, brid).await?;
+                }
+                if let Some(Some(ref rrid)) = req.rollback_registry_id {
+                    verify_registry_org(&s, &org_id, rrid).await?;
                 }
 
                 let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(r#"UPDATE "application" SET "#);
@@ -2579,6 +2701,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
             let s = Arc::clone(&s);
             async move {
                 let (_session, org_id, perms) = require_org_ctx(&s, &ctx).await?;
+                require_permission(&perms, "service", "read")?;
                 let req: SearchInput = parse_input(input)?;
                 let limit = req.limit.clamp(1, 100);
                 let offset = req.offset.max(0);

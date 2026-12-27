@@ -509,6 +509,13 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     ));
                 }
 
+                let server_id: Option<String> = existing.get("serverId");
+                let ssh_target = if let Some(ref sid) = server_id {
+                    check_server_access(&svc, &org_id, &perms, sid).await?
+                } else {
+                    None
+                };
+
                 let next_name = match parsed.name.as_deref() {
                     Some(raw) => Some(validate_cert_name(raw, "name")?),
                     None => None,
@@ -554,7 +561,6 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 // Rewrite certificate files if certData or privateKey changed.
                 if next_cert_data.is_some() || next_private_key_plain.is_some() {
                     let cert_path: String = existing.get("certificatePath");
-                    let server_id: Option<String> = existing.get("serverId");
                     let eff_cert_data = next_cert_data
                         .unwrap_or_else(|| existing.get::<String, _>("certificateData"));
                     let eff_key_plain = match next_private_key_plain {
@@ -566,20 +572,16 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     };
 
                     if let Some(key_plain) = eff_key_plain {
-                        if let Some(ref sid) = server_id {
-                            if let Ok(Some(target)) =
-                                check_server_access(&svc, &org_id, &perms, sid).await
-                            {
-                                sync_remote_cert_files(
-                                    &svc,
-                                    &target,
-                                    &cert_path,
-                                    &eff_cert_data,
-                                    &key_plain,
-                                )
-                                .await;
-                            }
-                        } else {
+                        if let Some(target) = ssh_target {
+                            sync_remote_cert_files(
+                                &svc,
+                                &target,
+                                &cert_path,
+                                &eff_cert_data,
+                                &key_plain,
+                            )
+                            .await;
+                        } else if server_id.is_none() {
                             write_local_cert_files(&svc, &cert_path, &eff_cert_data, &key_plain);
                         }
                     }
@@ -631,6 +633,11 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     ));
                 }
 
+                let server_id: Option<String> = existing.get("serverId");
+                if let Some(ref sid) = server_id {
+                    check_server_access(&svc, &org_id, &perms, sid).await?;
+                }
+
                 sqlx::query(
                     r#"DELETE FROM "certificate" WHERE "certificateId" = $1 AND "organizationId" = $2"#,
                 )
@@ -641,7 +648,6 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 .map_err(map_db_err)?;
 
                 let cert_path: String = existing.get("certificatePath");
-                let server_id: Option<String> = existing.get("serverId");
                 if server_id.is_none() {
                     remove_local_cert_files(&svc, &cert_path);
                 }

@@ -113,7 +113,7 @@ async fn sync_security_middleware(services: &AppServices, app_ctx: &AppAccessCon
         })
         .collect();
 
-    update_local_middlewares(services, |middlewares| {
+    if let Err(err) = update_local_middlewares(services, |middlewares| {
         if users.is_empty() {
             middlewares.remove(&mw_name);
         } else {
@@ -127,7 +127,9 @@ async fn sync_security_middleware(services: &AppServices, app_ctx: &AppAccessCon
                 }),
             );
         }
-    });
+    }) {
+        tracing::warn!(error = %err.message, app_id = %app_ctx.application_id, "failed to sync security middleware");
+    }
 }
 
 pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
