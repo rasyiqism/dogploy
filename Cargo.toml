@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dogploy-crypto",
+    "crates/dogploy-db",
+    "crates/dogploy-trpc",
+    "crates/dogploy-auth",
+    "crates/dogploy-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+tokio = { version = "1.54", features = ["full"] }
+axum = { version = "0.8", features = ["ws", "json", "query"] }
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "chrono", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+aes-gcm = "0.10"
+hmac = "0.12"
+sha2 = "0.10"
+bcrypt = "0.17"
+base64 = "0.22"
+hex = "0.4"
+rand = "0.8"
+rust-embed = "8"
+mime_guess = "2"
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+urlencoding = "2"

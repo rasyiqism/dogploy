@@ -1,0 +1,29 @@
+dogploy
+Copyright 2026 rasyiqi and contributors
+
+This product includes software and database schema definitions derived from
+Dokploy (https://github.com/Dokploy/dokploy), copyright 2026-present
+Dokploy Technology, Inc., licensed under the Apache License, Version 2.0.
+
+Upstream reference:
+- Repository: https://github.com/Dokploy/dokploy
+- Release/version: v0.32.0
+- Pinned commit: e4e60cf64ed7c7c4081783ca843e387a4854be1b
+
+Scope & Licensing Exclusion:
+- All content under Dokploy's `/proprietary` directory (`LICENSE_PROPRIETARY`)
+  is strictly excluded from dogploy and must not be copied, ported, or
+  implemented. Excluded proprietary routers:
+  audit-log, cloud-server, custom-role, forward-auth, license-key,
+  resource-limit-profile, scim, sso, whitelabeling.
+- SaaS/billing functionality (`stripe` router and `IS_CLOUD` mode) is also
+  excluded from dogploy self-hosted.
+
+Upstream Database Migrations (`migrations-upstream/`):
+- Copied verbatim from Dokploy `apps/dokploy/drizzle/` (Apache License 2.0).
+- Total SQL files: 230
+- Journaled entries in `migrations-upstream/meta/_journal.json`: 229
+  (idx 0 through 228, ending at `0228_vault_onepassword`).
+- Unjournaled SQL file present in upstream directory (MUST BE SKIPPED by the
+  migration runner to match Drizzle's migrator behavior):
+  - `0130_abandoned_dagger.sql`
