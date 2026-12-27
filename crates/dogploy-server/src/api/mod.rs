@@ -5,7 +5,9 @@ pub mod connect;
 pub mod context;
 pub mod docker;
 pub mod docker_resources;
+pub mod domain;
 pub mod environment;
+pub mod mounts;
 pub mod network;
 pub mod org;
 pub mod overview;
@@ -48,6 +50,8 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     redirects::register(&mut router, Arc::clone(&services));
     security::register(&mut router, Arc::clone(&services));
     port::register(&mut router, Arc::clone(&services));
+    mounts::register(&mut router, Arc::clone(&services));
+    domain::register(&mut router, Arc::clone(&services));
     settings::register(&mut router, Arc::clone(&services));
     overview::register(&mut router, services);
     router

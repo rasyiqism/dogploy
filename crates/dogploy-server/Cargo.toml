@@ -18,6 +18,7 @@ dogploy-crypto = { path = "../dogploy-crypto" }
 dogploy-db = { path = "../dogploy-db" }
 dogploy-queue = { path = "../dogploy-queue" }
 dogploy-runtime = { path = "../dogploy-runtime" }
+dogploy-traefik = { path = "../dogploy-traefik" }
 dogploy-trpc = { path = "../dogploy-trpc" }
 hex.workspace = true
 mime_guess.workspace = true

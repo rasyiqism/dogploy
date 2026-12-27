@@ -25,6 +25,92 @@ pub(crate) struct AppAccessContext {
     pub server_id: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ComposeAccessContext {
+    pub compose_id: String,
+    pub app_name: String,
+    pub server_id: Option<String>,
+}
+
+/// Verifies that `compose_id` exists, belongs to `org_id`, and that the
+/// caller holds `resource:<action>` plus project/environment/service allowlist
+/// access (matching upstream `checkServicePermissionAndAccess`).
+pub(crate) async fn check_compose_access(
+    services: &AppServices,
+    org_id: &str,
+    perms: &MemberPermissions,
+    compose_id: &str,
+    resource: &str,
+    action: &str,
+) -> Result<ComposeAccessContext, TrpcError> {
+    let row = sqlx::query(
+        r#"
+        SELECT
+            c."composeId",
+            c."appName",
+            c."serverId",
+            e."environmentId",
+            p."projectId",
+            p."organizationId"
+        FROM "compose" c
+        INNER JOIN "environment" e ON e."environmentId" = c."environmentId"
+        INNER JOIN "project" p ON p."projectId" = e."projectId"
+        WHERE c."composeId" = $1
+        LIMIT 1
+        "#,
+    )
+    .bind(compose_id)
+    .fetch_optional(&services.pool)
+    .await
+    .map_err(map_db_err)?;
+
+    let Some(row) = row else {
+        return Err(TrpcError::new(
+            TrpcErrorCode::NotFound,
+            "Compose service not found",
+        ));
+    };
+
+    let cmp_org_id: String = row.get("organizationId");
+    if cmp_org_id != org_id {
+        return Err(TrpcError::new(
+            TrpcErrorCode::Forbidden,
+            "You are not allowed to access this compose service",
+        ));
+    }
+
+    require_permission(perms, resource, action)?;
+
+    match perms.role.as_str() {
+        "owner" | "admin" => {}
+        "member" => {
+            let project_id: String = row.get("projectId");
+            let env_id: String = row.get("environmentId");
+            if !can_access_project(perms, &project_id)
+                || !can_access_environment(perms, &env_id)
+                || !perms.accessed_services.iter().any(|id| id == compose_id)
+            {
+                return Err(TrpcError::new(
+                    TrpcErrorCode::Forbidden,
+                    "You are not allowed to access this compose service",
+                ));
+            }
+        }
+        _ => {
+            return Err(TrpcError::new(
+                TrpcErrorCode::Forbidden,
+                "You are not allowed to access this compose service",
+            ));
+        }
+    }
+
+    Ok(ComposeAccessContext {
+        compose_id: row.get("composeId"),
+        app_name: row.get("appName"),
+        server_id: row.get("serverId"),
+    })
+}
+
 /// Verifies that `application_id` exists, belongs to `org_id`, and that the
 /// caller holds `service:<action>` plus project/environment/service allowlist
 /// access (matching upstream `checkServicePermissionAndAccess`).

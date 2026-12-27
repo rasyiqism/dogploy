@@ -1,5 +1,6 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{Duration, Utc};
@@ -10,6 +11,9 @@ use dogploy_queue::DeploymentQueue;
 use dogploy_runtime::{BasePaths, SshPool, SshPoolConfig};
 use dogploy_server::api::{build_trpc_router, AppServices};
 use dogploy_server::{build_app, AppState};
+use russh::keys::{PrivateKey, PublicKey};
+use russh::server::{self, Auth, ChannelOpenHandle, Msg, Server as _, Session, VerifiedPublicKey};
+use russh::{Channel, ChannelId, MethodSet};
 use serde_json::{json, Value};
 use sqlx::Row;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1078,7 +1082,750 @@ async fn run_all_tests(pool: PgPool, base_dir: PathBuf) {
     .await;
     assert_eq!(res.status, 200);
 
+    // =========================================================================
+    // 5. MOUNTS (7 procedures)
+    // =========================================================================
+
+    // Seed compose services for org-a and org-b
+    let now_str = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"INSERT INTO "compose" ("composeId", "name", "appName", "createdAt", "environmentId") VALUES ($1, $2, $3, $4, $5)"#,
+    )
+    .bind("cmp-a")
+    .bind("compose-a")
+    .bind("demo-cmp-a")
+    .bind(&now_str)
+    .bind("env-a")
+    .execute(&pool)
+    .await
+    .expect("insert compose a");
+    sqlx::query(
+        r#"INSERT INTO "compose" ("composeId", "name", "appName", "createdAt", "environmentId") VALUES ($1, $2, $3, $4, $5)"#,
+    )
+    .bind("cmp-b")
+    .bind("compose-b")
+    .bind("demo-cmp-b")
+    .bind(&now_str)
+    .bind("env-b")
+    .execute(&pool)
+    .await
+    .expect("insert compose b");
+
+    // Cross-org mounts.create denied
+    assert_eq!(
+        trpc_mutation(
+            &addr,
+            "mounts.create",
+            json!({
+                "type": "volume",
+                "volumeName": "data",
+                "mountPath": "/data",
+                "serviceId": "app-b",
+                "serviceType": "application",
+            }),
+            &owner_a.cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "FORBIDDEN"
+    );
+
+    // Restricted member denied
+    assert_eq!(
+        trpc_mutation(
+            &addr,
+            "mounts.create",
+            json!({
+                "type": "volume",
+                "volumeName": "data",
+                "mountPath": "/data",
+                "serviceId": "app-a",
+                "serviceType": "application",
+            }),
+            &member_a.cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "FORBIDDEN"
+    );
+
+    // Create valid volume mount on app-a
+    let res = trpc_mutation(
+        &addr,
+        "mounts.create",
+        json!({
+            "type": "volume",
+            "volumeName": "app_a_data",
+            "mountPath": "/var/data",
+            "serviceId": "app-a",
+            "serviceType": "application",
+        }),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200, "create mount failed: {}", res.text());
+    let mount_id = res.trpc_data()["mountId"].as_str().expect("mountId").to_owned();
+
+    // mounts.listByServiceId
+    let res = trpc_query(
+        &addr,
+        "mounts.listByServiceId",
+        Some(json!({ "serviceId": "app-a", "serviceType": "application" })),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.trpc_data().as_array().expect("arr").len(), 1);
+
+    // Cross-org listByServiceId denied
+    assert_eq!(
+        trpc_query(
+            &addr,
+            "mounts.listByServiceId",
+            Some(json!({ "serviceId": "app-a", "serviceType": "application" })),
+            &owner_b.cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "FORBIDDEN"
+    );
+
+    // mounts.one & cross-org denied
+    let res = trpc_query(
+        &addr,
+        "mounts.one",
+        Some(json!({ "mountId": mount_id })),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.trpc_data()["volumeName"], "app_a_data");
+
+    assert_eq!(
+        trpc_query(
+            &addr,
+            "mounts.one",
+            Some(json!({ "mountId": mount_id })),
+            &owner_b.cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "FORBIDDEN"
+    );
+
+    // mounts.update
+    let res = trpc_mutation(
+        &addr,
+        "mounts.update",
+        json!({ "mountId": mount_id, "mountPath": "/var/data2" }),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.trpc_data()["mountPath"], "/var/data2");
+
+    // mounts.allNamedByApplicationId (returns [] when no docker client in test)
+    let res = trpc_query(
+        &addr,
+        "mounts.allNamedByApplicationId",
+        Some(json!({ "applicationId": "app-a" })),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert!(res.trpc_data().is_array());
+
+    // Cross-org allNamedByApplicationId denied
+    assert_eq!(
+        trpc_query(
+            &addr,
+            "mounts.allNamedByApplicationId",
+            Some(json!({ "applicationId": "app-a" })),
+            &owner_b.cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "FORBIDDEN"
+    );
+
+    // mounts.readFileContent: write legitimate file inside app-a/files
+    let app_files_dir = base_dir.join("applications/demo-app-a/files");
+    std::fs::create_dir_all(&app_files_dir).expect("create app files dir");
+    std::fs::write(app_files_dir.join("config.yml"), "hello: world\n").expect("write config.yml");
+
+    let res = trpc_mutation(
+        &addr,
+        "mounts.create",
+        json!({
+            "type": "file",
+            "filePath": "config.yml",
+            "content": "hello: world\n",
+            "mountPath": "/app/config.yml",
+            "serviceId": "app-a",
+            "serviceType": "application",
+        }),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200, "create file mount failed: {}", res.text());
+    let file_mount_id = res.trpc_data()["mountId"].as_str().expect("mountId").to_owned();
+
+    let res = trpc_query(
+        &addr,
+        "mounts.readFileContent",
+        Some(json!({ "mountId": file_mount_id })),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.trpc_data(), Value::String("hello: world\n".to_owned()));
+
+    // mounts.create rejects raw NUL byte in filePath before DB insert
+    assert_eq!(
+        trpc_mutation(
+            &addr,
+            "mounts.create",
+            json!({
+                "type": "file",
+                "filePath": "bad\0file.txt",
+                "mountPath": "/app/bad",
+                "serviceId": "app-a",
+                "serviceType": "application",
+            }),
+            &owner_a.cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "BAD_REQUEST"
+    );
+
+    // mounts.readFileContent: reject traversal, %00, %2e%2e, mixed %2e. / .%2e
+    for (idx, bad_path) in [
+        "../secret.txt",
+        "sub/../../secret.txt",
+        "bad%00file.txt",
+        "%2e%2e/secret.txt",
+        "%2e./secret.txt",
+        ".%2e/secret.txt",
+        "%2E%2E%2Fsecret.txt",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bad_id = format!("bad-mnt-{idx}");
+        sqlx::query(
+            r#"
+            INSERT INTO "mount" ("mountId", "type", "filePath", "mountPath", "serviceType", "applicationId")
+            VALUES ($1, 'file', $2, '/app/x', 'application', 'app-a')
+            "#,
+        )
+        .bind(&bad_id)
+        .bind(*bad_path)
+        .execute(&pool)
+        .await
+        .expect("insert bad mount");
+
+        let res = trpc_query(
+            &addr,
+            "mounts.readFileContent",
+            Some(json!({ "mountId": bad_id })),
+            &owner_a.cookie,
+        )
+        .await;
+        assert_eq!(
+            res.trpc_error_code(),
+            "BAD_REQUEST",
+            "expected BAD_REQUEST for traversal filePath {bad_path:?}, got {}",
+            res.text()
+        );
+    }
+
+    // mounts.readFileContent: reject symlink escape outside app files dir
+    #[cfg(unix)]
+    {
+        let outside_file = base_dir.join("outside-secret.txt");
+        std::fs::write(&outside_file, "TOP_SECRET").expect("write outside secret");
+        let link_path = app_files_dir.join("escape-link.txt");
+        let _ = std::fs::remove_file(&link_path);
+        std::os::unix::fs::symlink(&outside_file, &link_path).expect("create symlink");
+
+        sqlx::query(
+            r#"
+            INSERT INTO "mount" ("mountId", "type", "filePath", "mountPath", "serviceType", "applicationId")
+            VALUES ('sym-mnt', 'file', 'escape-link.txt', '/app/escape', 'application', 'app-a')
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .expect("insert symlink mount");
+
+        let res = trpc_query(
+            &addr,
+            "mounts.readFileContent",
+            Some(json!({ "mountId": "sym-mnt" })),
+            &owner_a.cookie,
+        )
+        .await;
+        assert_eq!(
+            res.trpc_error_code(),
+            "BAD_REQUEST",
+            "expected BAD_REQUEST for symlink escape, got {}",
+            res.text()
+        );
+        assert!(!res.text().contains("TOP_SECRET"));
+    }
+
+    // mounts.remove
+    let res = trpc_mutation(
+        &addr,
+        "mounts.remove",
+        json!({ "mountId": mount_id }),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+
+    // =========================================================================
+    // 6. DOMAIN (11 procedures) with Traefik YAML sync + SSH mock
+    // =========================================================================
+
+    // Traefik rule-injection protection on host & path
+    for bad_host in [
+        "a.com`) || PathPrefix(`/",
+        "evil.com\nHost(`x`)",
+        "bad host.com",
+        "bad\"quote.com",
+        "bad\\slash.com",
+        "bad'single.com",
+        "bad\0.com",
+        "-leading-dash.com",
+    ] {
+        let res = trpc_mutation(
+            &addr,
+            "domain.create",
+            json!({
+                "host": bad_host,
+                "port": 3000,
+                "path": "/",
+                "applicationId": "app-a",
+            }),
+            &owner_a.cookie,
+        )
+        .await;
+        assert_eq!(
+            res.trpc_error_code(),
+            "BAD_REQUEST",
+            "expected BAD_REQUEST for injected host {bad_host:?}, got {}",
+            res.text()
+        );
+    }
+
+    for bad_path in [
+        "/`) || Host(`evil.com",
+        "/foo\nbar",
+        "/foo bar",
+        "/foo`bar",
+        "/../etc",
+        "noslash",
+    ] {
+        let res = trpc_mutation(
+            &addr,
+            "domain.create",
+            json!({
+                "host": "safe.example.com",
+                "port": 3000,
+                "path": bad_path,
+                "applicationId": "app-a",
+            }),
+            &owner_a.cookie,
+        )
+        .await;
+        assert_eq!(
+            res.trpc_error_code(),
+            "BAD_REQUEST",
+            "expected BAD_REQUEST for injected path {bad_path:?}, got {}",
+            res.text()
+        );
+    }
+
+    // No Traefik YAML should have been written by rejected inputs
+    let app_traefik_yml = base_dir.join("traefik/dynamic/demo-app-a.yml");
+    assert!(!app_traefik_yml.exists(), "rejected domain inputs must not write YAML");
+
+    // Cross-org domain.create denied
+    assert_eq!(
+        trpc_mutation(
+            &addr,
+            "domain.create",
+            json!({ "host": "evil.example.com", "applicationId": "app-b" }),
+            &owner_a.cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "FORBIDDEN"
+    );
+
+    // Create valid local app domain (forwardAuthEnabled must be forced false)
+    let res = trpc_mutation(
+        &addr,
+        "domain.create",
+        json!({
+            "host": "app-a.example.com",
+            "port": 8080,
+            "path": "/api",
+            "https": true,
+            "certificateType": "letsencrypt",
+            "forwardAuthEnabled": true,
+            "applicationId": "app-a",
+        }),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200, "create domain failed: {}", res.text());
+    let created_domain = res.trpc_data();
+    let domain_id = created_domain["domainId"].as_str().expect("domainId").to_owned();
+    assert_eq!(created_domain["forwardAuthEnabled"], Value::Bool(false));
+
+    // Verify local Traefik dynamic YAML written by dogploy-traefik
+    assert!(app_traefik_yml.exists(), "expected Traefik YAML at {}", app_traefik_yml.display());
+    let yml_content = std::fs::read_to_string(&app_traefik_yml).expect("read traefik yml");
+    assert!(yml_content.contains("Host(`app-a.example.com`) && PathPrefix(`/api`)"), "yml: {yml_content}");
+    assert!(yml_content.contains("http://demo-app-a:8080"), "yml: {yml_content}");
+
+    // domain.byApplicationId
+    let res = trpc_query(
+        &addr,
+        "domain.byApplicationId",
+        Some(json!({ "applicationId": "app-a" })),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.trpc_data().as_array().expect("arr").len(), 1);
+
+    // domain.byComposeId
+    let res = trpc_mutation(
+        &addr,
+        "domain.create",
+        json!({
+            "host": "cmp-a.example.com",
+            "composeId": "cmp-a",
+            "domainType": "compose",
+        }),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    let res = trpc_query(
+        &addr,
+        "domain.byComposeId",
+        Some(json!({ "composeId": "cmp-a" })),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.trpc_data().as_array().expect("arr").len(), 1);
+
+    // domain.one & cross-org denied
+    assert_eq!(
+        trpc_query(
+            &addr,
+            "domain.one",
+            Some(json!({ "domainId": domain_id })),
+            &owner_a.cookie,
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        trpc_query(
+            &addr,
+            "domain.one",
+            Some(json!({ "domainId": domain_id })),
+            &owner_b.cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "FORBIDDEN"
+    );
+
+    // domain.update rejects rule injection
+    assert_eq!(
+        trpc_mutation(
+            &addr,
+            "domain.update",
+            json!({
+                "domainId": domain_id,
+                "host": "ok.com`) || Host(`pwn",
+            }),
+            &owner_a.cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "BAD_REQUEST"
+    );
+
+    // domain.update valid change updates Traefik YAML
+    let res = trpc_mutation(
+        &addr,
+        "domain.update",
+        json!({
+            "domainId": domain_id,
+            "host": "updated-a.example.com",
+            "port": 9000,
+        }),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    let yml_updated = std::fs::read_to_string(&app_traefik_yml).expect("read updated yml");
+    assert!(yml_updated.contains("Host(`updated-a.example.com`)"), "yml: {yml_updated}");
+    assert!(yml_updated.contains("http://demo-app-a:9000"), "yml: {yml_updated}");
+
+    // domain.toggleEnable disables router and removes local YAML
+    let res = trpc_mutation(
+        &addr,
+        "domain.toggleEnable",
+        json!({ "domainId": domain_id }),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.trpc_data()["enabled"], Value::Bool(false));
+    assert!(!app_traefik_yml.exists(), "disabled domain should remove empty app YAML");
+
+    // Re-enable restores YAML
+    let res = trpc_mutation(
+        &addr,
+        "domain.toggleEnable",
+        json!({ "domainId": domain_id }),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.trpc_data()["enabled"], Value::Bool(true));
+    assert!(app_traefik_yml.exists());
+
+    // domain.restriction
+    let res = trpc_query(&addr, "domain.restriction", None, &owner_a.cookie).await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.trpc_data(), Value::Null);
+
+    // domain.generateDomain & domain.canGenerateTraefikMeDomains
+    let res = trpc_mutation(
+        &addr,
+        "domain.generateDomain",
+        json!({ "appName": "demo-app-a" }),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert!(res.trpc_data().as_str().expect("str").contains("traefik.me"));
+
+    // Cross-org serverId denied on canGenerateTraefikMeDomains
+    assert_eq!(
+        trpc_query(
+            &addr,
+            "domain.canGenerateTraefikMeDomains",
+            Some(json!({ "serverId": "srv-b" })),
+            &owner_a.cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "FORBIDDEN"
+    );
+
+    // domain.validateDomain rejects injection host
+    assert_eq!(
+        trpc_mutation(
+            &addr,
+            "domain.validateDomain",
+            json!({ "domain": "bad`) || Host(`x" }),
+            &owner_a.cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "BAD_REQUEST"
+    );
+
+    // Remote Traefik YAML sync via in-process russh::server using exec_with_stdin
+    let (ssh_port, ssh_key_pem, ssh_commands, ssh_stdins) = start_recording_ssh_server().await;
+    let enc_key = services.cipher.encrypt(&ssh_key_pem).expect("encrypt ssh key");
+    let now_s = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"INSERT INTO "ssh-key" ("sshKeyId", "name", "privateKey", "publicKey", "createdAt", "organizationId") VALUES ('ssh-a', 'key-a', $1, 'ssh-ed25519 AAAA', $2, 'org-a')"#,
+    )
+    .bind(&enc_key)
+    .bind(&now_s)
+    .execute(&pool)
+    .await
+    .expect("insert ssh key");
+    sqlx::query(
+        r#"INSERT INTO "server" ("serverId", "name", "ipAddress", "port", "username", "appName", "createdAt", "organizationId", "sshKeyId") VALUES ('srv-a', 'Org A Server', '127.0.0.1', $1, 'root', 'srv-a', $2, 'org-a', 'ssh-a')"#,
+    )
+    .bind(i32::from(ssh_port))
+    .bind(&now_s)
+    .execute(&pool)
+    .await
+    .expect("insert server a");
+    sqlx::query(
+        r#"INSERT INTO "application" ("applicationId", "name", "appName", "createdAt", "environmentId", "serverId") VALUES ('app-remote', 'remote-app', 'demo-remote-app', $1, 'env-a', 'srv-a')"#,
+    )
+    .bind(&now_s)
+    .execute(&pool)
+    .await
+    .expect("insert remote app");
+
+    let res = trpc_mutation(
+        &addr,
+        "domain.create",
+        json!({
+            "host": "remote.example.com",
+            "port": 4000,
+            "applicationId": "app-remote",
+        }),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200, "create remote domain failed: {}", res.text());
+    let cmds = ssh_commands.lock().unwrap().clone();
+    let stdins = ssh_stdins.lock().unwrap().clone();
+    assert!(
+        cmds.iter().any(|c| c.contains("demo-remote-app.yml")),
+        "expected SSH command targeting demo-remote-app.yml, got {cmds:?}"
+    );
+    assert!(
+        stdins.iter().any(|s| s.contains("Host(`remote.example.com`)")),
+        "expected Traefik YAML sent via SSH stdin, got {stdins:?}"
+    );
+
+    // domain.delete removes local YAML
+    let res = trpc_mutation(
+        &addr,
+        "domain.delete",
+        json!({ "domainId": domain_id }),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert!(!app_traefik_yml.exists(), "deleted last domain should remove YAML");
+
     handle.abort();
+}
+
+#[derive(Clone)]
+struct RecordingTraefikSsh {
+    authorized_key: PublicKey,
+    commands: Arc<Mutex<Vec<String>>>,
+    stdins: Arc<Mutex<Vec<String>>>,
+    last_stdin: Arc<Mutex<Vec<u8>>>,
+}
+
+impl server::Server for RecordingTraefikSsh {
+    type Handler = Self;
+
+    fn new_client(&mut self, _peer_addr: Option<SocketAddr>) -> Self::Handler {
+        self.clone()
+    }
+}
+
+impl server::Handler for RecordingTraefikSsh {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if user == "root" && key.public_key.key_data() == self.authorized_key.key_data() {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let cmd = String::from_utf8_lossy(data).into_owned();
+        self.commands.lock().unwrap().push(cmd);
+        self.last_stdin.lock().unwrap().clear();
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        _channel: ChannelId,
+        data: &[u8],
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.last_stdin.lock().unwrap().extend_from_slice(data);
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let buf = self.last_stdin.lock().unwrap().clone();
+        if !buf.is_empty() {
+            self.stdins
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf).into_owned());
+        }
+        session.exit_status_request(channel, 0)?;
+        session.eof(channel)?;
+        session.close(channel)?;
+        Ok(())
+    }
+}
+
+async fn start_recording_ssh_server() -> (u16, String, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>) {
+    let mut rng = ssh_key::rand_core::UnwrapErr(ssh_key::getrandom::SysRng);
+    let client_key = PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).expect("client key");
+    let client_pem = client_key.to_openssh(ssh_key::LineEnding::LF).expect("pem").to_string();
+    let authorized_key = client_key.public_key().clone();
+    let host_key = PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).expect("host key");
+
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let stdins = Arc::new(Mutex::new(Vec::new()));
+    let handler = RecordingTraefikSsh {
+        authorized_key,
+        commands: Arc::clone(&commands),
+        stdins: Arc::clone(&stdins),
+        last_stdin: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    let mut cfg = server::Config::default();
+    cfg.keys.push(host_key);
+    cfg.methods = MethodSet::from([russh::MethodKind::PublicKey].as_slice());
+    let cfg = Arc::new(cfg);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ssh");
+    let port = listener.local_addr().expect("ssh addr").port();
+    tokio::spawn(async move {
+        let mut srv = handler;
+        let _ = srv.run_on_socket(cfg, &listener).await;
+    });
+
+    (port, client_pem, commands, stdins)
 }
 
 #[tokio::test]
