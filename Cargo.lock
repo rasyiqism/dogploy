@@ -504,8 +504,10 @@ name = "dogploy-auth"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64",
  "bcrypt",
  "chrono",
+ "dogploy-crypto",
  "dogploy-db",
  "hex",
  "hmac",
@@ -513,7 +515,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sqlx",
  "thiserror",
+ "tokio",
  "tracing",
 ]
 
