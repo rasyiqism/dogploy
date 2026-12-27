@@ -765,18 +765,24 @@ async fn docker_resources_rbac_path_traversal_and_remote_ssh() {
         );
     }
 
-    // deleteVolumeFile rejects root "/"
-    let resp_root = trpc_mutation(
-        addr,
-        "dockerVolume.deleteVolumeFile",
-        json!({ "volumeName": "app_data", "path": "/", "serverId": server_id }),
-        &cookie_owner_a,
-    )
-    .await;
-    assert_eq!(resp_root.status, 400, "deleteVolumeFile must reject /");
+    // deleteVolumeFile rejects root "/" and equivalent normalized forms
+    for root_variant in ["/", "//", "/.", "/./", "///"] {
+        let resp_root = trpc_mutation(
+            addr,
+            "dockerVolume.deleteVolumeFile",
+            json!({ "volumeName": "app_data", "path": root_variant, "serverId": server_id }),
+            &cookie_owner_a,
+        )
+        .await;
+        assert_eq!(
+            resp_root.status, 400,
+            "deleteVolumeFile must reject root variant {root_variant:?}"
+        );
+        assert_eq!(resp_root.trpc_error_code(), "BAD_REQUEST");
+    }
 
-    // Invalid volume names rejected
-    for bad_vol in ["bad;id", "../vol", "vol name", "vol\0name", ""] {
+    // Invalid volume names rejected (including leading '-' option injection)
+    for bad_vol in ["bad;id", "../vol", "vol name", "vol\0name", "", "-flag"] {
         let resp = trpc_query(
             addr,
             "dockerVolume.getVolumeConfig",
@@ -786,6 +792,42 @@ async fn docker_resources_rbac_path_traversal_and_remote_ssh() {
         .await;
         assert_eq!(resp.status, 400, "must reject volumeName {bad_vol:?}");
     }
+
+    // Leading '-' rejected on imageRef and removeImage id
+    let resp_bad_img_ref = trpc_query(
+        addr,
+        "dockerImage.getImageConfig",
+        json!({ "imageRef": "--help", "serverId": server_id }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(resp_bad_img_ref.status, 400, "must reject leading - imageRef");
+    assert_eq!(resp_bad_img_ref.trpc_error_code(), "BAD_REQUEST");
+
+    let resp_bad_img_id = trpc_mutation(
+        addr,
+        "dockerImage.removeImage",
+        json!({ "repository": "<none>", "tag": "<none>", "id": "-f", "serverId": server_id }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(resp_bad_img_id.status, 400, "must reject leading - image id");
+    assert_eq!(resp_bad_img_id.trpc_error_code(), "BAD_REQUEST");
+
+    // writeVolumeFile rejects >512 KiB raw content
+    let oversized = "a".repeat(512 * 1024 + 1);
+    let resp_oversized = trpc_mutation(
+        addr,
+        "dockerVolume.writeVolumeFile",
+        json!({ "volumeName": "app_data", "path": "/big.txt", "content": oversized, "serverId": server_id }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(
+        resp_oversized.status, 400,
+        "writeVolumeFile must reject >512 KiB raw content"
+    );
+    assert_eq!(resp_oversized.trpc_error_code(), "BAD_REQUEST");
 
     assert!(
         ssh_commands.lock().unwrap().is_empty(),
@@ -886,6 +928,17 @@ async fn docker_resources_rbac_path_traversal_and_remote_ssh() {
     .await;
     assert_eq!(write_file.status, 200, "{}", write_file.text());
 
+    // Large (>100 KiB) writeVolumeFile passes base64 over stdin (not argv)
+    let large_payload = "x".repeat(120 * 1024);
+    let write_large = trpc_mutation(
+        addr,
+        "dockerVolume.writeVolumeFile",
+        json!({ "volumeName": "app_data", "path": "/large.txt", "content": large_payload, "serverId": server_id }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(write_large.status, 200, "{}", write_large.text());
+
     let del_file = trpc_mutation(
         addr,
         "dockerVolume.deleteVolumeFile",
@@ -949,6 +1002,12 @@ async fn docker_resources_rbac_path_traversal_and_remote_ssh() {
             .iter()
             .any(|c| c.contains("'app_data:/__volume:ro'") && c.contains("'/__volume/data.json'")),
         "expected shell_quoted volume mount and path, got {recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|c| c.contains("docker run --rm -i ") && c.contains("base64 -d") && c.len() < 1024),
+        "expected writeVolumeFile to stream base64 via stdin instead of argv, got {recorded:?}"
     );
     for resp_text in [
         imgs.text(),

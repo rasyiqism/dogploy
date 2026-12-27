@@ -84,7 +84,7 @@ fn normalize_server_id(server_id: Option<&str>) -> Option<&str> {
 }
 
 fn validate_volume_name(name: &str) -> Result<(), TrpcError> {
-    if name.is_empty() || name.len() > 255 {
+    if name.is_empty() || name.len() > 255 || name.starts_with('-') {
         return Err(TrpcError::bad_request("Invalid volume name."));
     }
     if name.contains('\0')
@@ -108,16 +108,20 @@ fn validate_volume_path(path: &str, allow_root: bool) -> Result<(), TrpcError> {
     if !path.starts_with('/') {
         return Err(TrpcError::bad_request("Path must be absolute."));
     }
-    if !allow_root && path == "/" {
-        return Err(TrpcError::bad_request("Cannot delete the volume root."));
-    }
 
     let lower = path.to_ascii_lowercase();
-    if lower.contains("%2e%2e") || lower.contains("%00") || lower.contains("%2f..") || lower.contains("..%2f") {
+    if lower.contains("%2e%2e")
+        || lower.contains("%00")
+        || lower.contains("%2f..")
+        || lower.contains("..%2f")
+    {
         return Err(TrpcError::bad_request("Path traversal is not allowed."));
     }
     if path.split('/').any(|seg| seg == "..") {
         return Err(TrpcError::bad_request("Path traversal is not allowed."));
+    }
+    if !allow_root && path.split('/').all(|seg| seg.is_empty() || seg == ".") {
+        return Err(TrpcError::bad_request("Cannot delete the volume root."));
     }
 
     Ok(())
@@ -227,7 +231,10 @@ async fn authorize_docker(
     Ok((session, perms, target))
 }
 
-async fn run_local_docker(args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<(String, String), TrpcError> {
+async fn run_local_docker_bytes(
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+) -> Result<(Vec<u8>, String), TrpcError> {
     let mut cmd = Command::new("docker");
     cmd.args(args)
         .stdout(Stdio::piped())
@@ -243,21 +250,28 @@ async fn run_local_docker(args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<(
         .spawn()
         .map_err(|err| internal_err(format!("Failed to execute docker: {err}")))?;
 
-    if let Some(bytes) = stdin_bytes {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(bytes)
-                .await
-                .map_err(|err| internal_err(format!("Failed to write docker stdin: {err}")))?;
+    let output = tokio::time::timeout(LOCAL_CMD_TIMEOUT, async {
+        if let Some(bytes) = stdin_bytes {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(bytes)
+                    .await
+                    .map_err(|err| internal_err(format!("Failed to write docker stdin: {err}")))?;
+                stdin
+                    .shutdown()
+                    .await
+                    .map_err(|err| internal_err(format!("Failed to close docker stdin: {err}")))?;
+                drop(stdin);
+            }
         }
-    }
+        child
+            .wait_with_output()
+            .await
+            .map_err(|err| internal_err(format!("Failed waiting for docker: {err}")))
+    })
+    .await
+    .map_err(|_| internal_err("Docker command timed out"))??;
 
-    let output = tokio::time::timeout(LOCAL_CMD_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| internal_err("Docker command timed out"))?
-        .map_err(|err| internal_err(format!("Failed waiting for docker: {err}")))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() {
         let code = output.status.code().unwrap_or(-1);
@@ -266,7 +280,36 @@ async fn run_local_docker(args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<(
             stderr.trim()
         ))));
     }
-    Ok((stdout, stderr))
+    Ok((output.stdout, stderr))
+}
+
+async fn run_local_docker(
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+) -> Result<(String, String), TrpcError> {
+    let (stdout, stderr) = run_local_docker_bytes(args, stdin_bytes).await?;
+    Ok((String::from_utf8_lossy(&stdout).into_owned(), stderr))
+}
+
+async fn run_remote_cmd_with_stdin(
+    services: &AppServices,
+    target: &SshTarget,
+    command: &str,
+    stdin_bytes: &[u8],
+) -> Result<(String, String), TrpcError> {
+    let output = services
+        .ssh
+        .exec_with_stdin(target, command, stdin_bytes)
+        .await
+        .map_err(|err| internal_err(sanitize_error_message(&err.to_string())))?;
+    if output.exit_code != 0 {
+        return Err(internal_err(sanitize_error_message(&format!(
+            "Docker command failed (exit {}): {}",
+            output.exit_code,
+            output.stderr.trim()
+        ))));
+    }
+    Ok((output.stdout, output.stderr))
 }
 
 async fn run_remote_cmd(
@@ -314,7 +357,7 @@ async fn get_image_config_impl(
     target: Option<&SshTarget>,
     image_ref: &str,
 ) -> Result<Value, TrpcError> {
-    if image_ref.is_empty() || image_ref.contains('\0') {
+    if image_ref.is_empty() || image_ref.contains('\0') || image_ref.starts_with('-') {
         return Err(TrpcError::bad_request("Invalid image reference"));
     }
 
@@ -419,7 +462,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
             let svc = Arc::clone(&svc);
             async move {
                 let parsed: RemoveImageInput = parse_input(input)?;
-                if parsed.id.is_empty() || parsed.id.contains('\0') {
+                if parsed.id.is_empty() || parsed.id.contains('\0') || parsed.id.starts_with('-') {
                     return Err(TrpcError::bad_request("Invalid image id"));
                 }
                 let (_session, _perms, target) =
@@ -703,12 +746,11 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                         })?
                     }
                     None => {
-                        let (stdout, _) = run_local_docker(
+                        let (bytes, _) = run_local_docker_bytes(
                             &["run", "--rm", "-v", &mount_spec, "busybox", "cat", &full_path],
                             None,
                         )
                         .await?;
-                        let bytes = stdout.into_bytes();
                         if bytes.len() > CONTAINER_FILE_SIZE_LIMIT + 1 {
                             bytes[..CONTAINER_FILE_SIZE_LIMIT + 1].to_vec()
                         } else {
@@ -743,24 +785,24 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 let (_session, _perms, target) =
                     authorize_docker(&svc, &ctx, parsed.server_id.as_deref()).await?;
 
-                let b64_content = BASE64.encode(parsed.content.as_bytes());
-                if b64_content.len() > CONTAINER_FILE_SIZE_LIMIT * 2 {
+                if parsed.content.len() > CONTAINER_FILE_SIZE_LIMIT {
                     return Err(TrpcError::bad_request(
                         "File is too large to save from the editor (max 512KB)",
                     ));
                 }
 
+                let b64_content = BASE64.encode(parsed.content.as_bytes());
                 let mount_spec = format!("{}:{VOLUME_MOUNT}", parsed.volume_name);
                 let full_path = format!("{VOLUME_MOUNT}{}", parsed.path);
                 match target.as_ref() {
                     Some(ssh_target) => {
                         let q_mount = quote_arg(&mount_spec, "volume mount")?;
                         let q_path = quote_arg(&full_path, "volume path")?;
-                        let q_b64 = quote_arg(&b64_content, "file content")?;
-                        let inner = format!("printf '%s' {q_b64} | base64 -d > {q_path}");
+                        let inner = format!("base64 -d > {q_path}");
                         let q_inner = quote_arg(&inner, "command")?;
-                        let cmd = format!("docker run --rm -v {q_mount} busybox sh -c {q_inner}");
-                        run_remote_cmd(&svc, ssh_target, &cmd).await?;
+                        let cmd = format!("docker run --rm -i -v {q_mount} busybox sh -c {q_inner}");
+                        run_remote_cmd_with_stdin(&svc, ssh_target, &cmd, b64_content.as_bytes())
+                            .await?;
                     }
                     None => {
                         let q_path = quote_arg(&full_path, "volume path")?;
