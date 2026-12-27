@@ -491,6 +491,71 @@ impl server::Handler for RecordingDockerSsh {
             String::new()
         } else if cmd.starts_with("docker builder prune --all --force") {
             "Total reclaimed space: 12MB\n".to_owned()
+        } else if cmd.starts_with("docker ps -a --format") && cmd.contains("label=com.docker.compose.project=") {
+            "CONTAINER ID : c111 | Name: myapp-web-1 | State: running | Status: Up 2 hours\n".to_owned()
+        } else if cmd.starts_with("docker ps -a --format") && cmd.contains("grep") {
+            "CONTAINER ID : c222 | Name: myapp-api-1 | State: running | Status: Up 1 hour\n".to_owned()
+        } else if cmd.starts_with("docker ps -a --format") {
+            concat!(
+                "CONTAINER ID : aaa111 | Name: web-app | Image: nginx:1.27 | Ports: 80/tcp | State: running | Status: Up 3 hours\n",
+                "CONTAINER ID : bbb222 | Name: dokploy | Image: dokploy:latest | Ports: 3000/tcp | State: running | Status: Up 3 hours\n",
+                "CONTAINER ID : ccc333 | Name: dokploy-agent | Image: agent:latest | Ports:  | State: running | Status: Up 3 hours\n"
+            )
+            .to_owned()
+        } else if cmd.starts_with("docker ps --filter") {
+            "CONTAINER ID : l111 | Name: myapp-worker | State: running\n".to_owned()
+        } else if cmd.starts_with("docker inspect ") {
+            json!({ "Id": "aaa111", "Name": "/web-app", "State": { "Running": true } }).to_string() + "\n"
+        } else if cmd.starts_with("docker stack ps ") && cmd.contains("__DOKPLOY_DIVIDER__") {
+            "TASK : t1 | Name: myapp_web | Node: node1 | CurrentState: Running 1 hour ago | Error: \n__DOKPLOY_DIVIDER__\nTASK : t1 | ContainerId: 1234567890abcdef\n".to_owned()
+        } else if cmd.starts_with("docker stack ps ") {
+            "CONTAINER ID : st1 | Name: myapp_web | State: Running | Node: node1 | CurrentState: Running 1 hour ago | Error: \n".to_owned()
+        } else if cmd.starts_with("docker service ps ") {
+            "CONTAINER ID : sv1 | Name: myapp.1 | State: Running | Node: node1 | CurrentState: Running 2 hours ago | Error: \n".to_owned()
+        } else if cmd.starts_with("docker events ") {
+            format!(
+                "{}\n{}\n",
+                json!({ "Type": "container", "Action": "start", "Actor": { "ID": "aaa111" }, "time": 100 }),
+                json!({ "Type": "container", "Action": "die", "Actor": { "ID": "bbb222" }, "time": 200 })
+            )
+        } else if cmd.starts_with("docker container start ")
+            || cmd.starts_with("docker container stop ")
+            || cmd.starts_with("docker container restart ")
+            || cmd.starts_with("docker container kill ")
+            || cmd.starts_with("docker rm -f ")
+        {
+            String::new()
+        } else if cmd.starts_with("docker exec ") && cmd.contains("ls -1Ap ") {
+            "app.conf\nlogs/\n".to_owned()
+        } else if cmd.starts_with("docker exec ") && cmd.contains("cat ") {
+            format!("{}\n", BASE64.encode(b"\x00\x01\xffhello"))
+        } else if (cmd.starts_with("docker exec ") && cmd.contains("rm -rf "))
+            || (cmd.contains("base64 -d > ") && cmd.contains("docker cp "))
+        {
+            String::new()
+        } else if cmd.contains("containerCount=$(docker ps") {
+            let pools = BASE64.encode(r#"[{"Base":"10.0.0.0/8","Size":24}]"#);
+            let errs = BASE64.encode("oom killer invoked\n");
+            json!({
+                "containerCount": 3,
+                "serviceCount": 1,
+                "memTotalBytes": 8589934592_i64,
+                "memUsedBytes": 2147483648_i64,
+                "cpuCount": 4,
+                "inotifyMaxWatches": 524288,
+                "inotifyMaxInstances": 512,
+                "inotifyMaxQueuedEvents": 16384,
+                "inotifyCurrentInstances": 12,
+                "inotifyPersistedCount": 1,
+                "diskTotalBytes": 100000000000_i64,
+                "diskUsedBytes": 25000000000_i64,
+                "networkCount": 4,
+                "daemonConfigBase64": pools,
+                "daemonErrorsBase64": errs,
+                "daemonLogsFromEpoch": 1000,
+                "daemonLogsToEpoch": 87400
+            })
+            .to_string()
         } else {
             String::new()
         };
@@ -1061,6 +1126,310 @@ async fn docker_resources_rbac_path_traversal_and_remote_ssh() {
         before_count,
         "SSH must not execute when sensitive verification blocks"
     );
+
+    server_handle.abort();
+    ssh_handle.abort();
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}
+
+#[tokio::test]
+async fn docker_router_rbac_validation_lifecycle_health_and_files() {
+    let Some(admin_url) = std::env::var("TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping docker_router_rbac_validation_lifecycle_health_and_files: TEST_DATABASE_URL not set");
+        return;
+    };
+
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let (addr, services, server_handle) = spawn_test_server(pool.clone()).await;
+
+    let mut rng = ssh_key::rand_core::UnwrapErr(ssh_key::getrandom::SysRng);
+    let client_key =
+        PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).expect("client key");
+    let pub_openssh = client_key.public_key().to_openssh().expect("openssh pubkey");
+    let priv_pem = client_key
+        .to_openssh(ssh_key::LineEnding::LF)
+        .expect("priv pem")
+        .to_string();
+    let (ssh_port, ssh_commands, ssh_handle) = spawn_recording_ssh(&pub_openssh).await;
+
+    let (_owner_a, org_a, _sess_owner_a, cookie_owner_a) =
+        seed_org_and_user(&pool, "owner", None, true, &[]).await;
+    let (_no_docker, _org_a2, _sess_no_docker, cookie_no_docker) =
+        seed_org_and_user(&pool, "member", Some(&org_a), false, &[]).await;
+    let (_wrong_srv, _org_a3, _sess_wrong_srv, cookie_wrong_srv) =
+        seed_org_and_user(&pool, "member", Some(&org_a), true, &["other-server-id"]).await;
+    let (_owner_b, org_b, _sess_owner_b, cookie_owner_b) =
+        seed_org_and_user(&pool, "owner", None, true, &[]).await;
+
+    let (server_id, _encrypted_key) =
+        seed_ssh_server(&pool, &services, &org_a, ssh_port, &priv_pem).await;
+
+    // 1. RBAC denial before Docker/SSH
+    let before = ssh_commands.lock().unwrap().len();
+    for (proc_name, input, cookie) in [
+        ("docker.getContainers", json!({ "serverId": server_id }), &cookie_no_docker),
+        ("docker.getContainers", json!({ "serverId": server_id }), &cookie_wrong_srv),
+        ("docker.getContainers", json!({ "serverId": server_id }), &cookie_owner_b),
+        ("docker.getServerHealth", json!({ "serverId": server_id }), &cookie_no_docker),
+        ("docker.getConfig", json!({ "containerId": "aaa111", "serverId": server_id }), &cookie_no_docker),
+        ("docker.getEvents", json!({ "serverId": server_id, "minutes": 10 }), &cookie_no_docker),
+    ] {
+        let resp = trpc_query(addr, proc_name, input, cookie).await;
+        assert_eq!(resp.status, 403, "{proc_name}: {}", resp.text());
+        assert_eq!(resp.trpc_error_code(), "FORBIDDEN");
+    }
+    let start_denied = trpc_mutation(
+        addr,
+        "docker.startContainer",
+        json!({ "containerId": "aaa111", "serverId": server_id }),
+        &cookie_no_docker,
+    )
+    .await;
+    assert_eq!(start_denied.status, 403, "{}", start_denied.text());
+    assert_eq!(ssh_commands.lock().unwrap().len(), before, "SSH must not run on RBAC denial");
+
+    // 2. Input validation: containerId, appName, path traversal, root-deletion guard
+    for bad_id in ["", "-f", "abc;id", "abc$(id)", "abc\0def", "abc/def"] {
+        let resp = trpc_mutation(
+            addr,
+            "docker.startContainer",
+            json!({ "containerId": bad_id, "serverId": server_id }),
+            &cookie_owner_a,
+        )
+        .await;
+        assert_eq!(resp.status, 400, "bad_id={bad_id:?}: {}", resp.text());
+        assert_eq!(resp.trpc_error_code(), "BAD_REQUEST");
+    }
+    for bad_app in ["", "--filter=x", "app;rm -rf /", "app`id`", "app\nname"] {
+        let resp = trpc_query(
+            addr,
+            "docker.getContainersByAppLabel",
+            json!({ "appName": bad_app, "type": "standalone", "serverId": server_id }),
+            &cookie_owner_a,
+        )
+        .await;
+        assert_eq!(resp.status, 400, "bad_app={bad_app:?}: {}", resp.text());
+        assert_eq!(resp.trpc_error_code(), "BAD_REQUEST");
+    }
+    for bad_path in [
+        "relative/path",
+        "/etc/../shadow",
+        "/etc/%2e%2e/shadow",
+        "/etc/%2e./shadow",
+        "/etc/.%2e/shadow",
+        "/etc/foo\0bar",
+    ] {
+        let resp = trpc_query(
+            addr,
+            "docker.readContainerFile",
+            json!({ "containerId": "aaa111", "path": bad_path, "serverId": server_id }),
+            &cookie_owner_a,
+        )
+        .await;
+        assert_eq!(resp.status, 400, "bad_path={bad_path:?}: {}", resp.text());
+        assert_eq!(resp.trpc_error_code(), "BAD_REQUEST");
+    }
+    for root_path in ["/", "//", "/.", "///", "/./."] {
+        let resp = trpc_mutation(
+            addr,
+            "docker.deleteContainerFile",
+            json!({ "containerId": "aaa111", "path": root_path, "serverId": server_id }),
+            &cookie_owner_a,
+        )
+        .await;
+        assert_eq!(resp.status, 400, "root_path={root_path:?}: {}", resp.text());
+        assert_eq!(resp.trpc_error_code(), "BAD_REQUEST");
+    }
+    assert_eq!(ssh_commands.lock().unwrap().len(), before, "SSH must not run on invalid input");
+
+    // 3. Container listing, inspect, label/match/stack/service, events, health
+    let list = trpc_query(addr, "docker.getContainers", json!({ "serverId": server_id }), &cookie_owner_a).await;
+    assert_eq!(list.status, 200, "{}", list.text());
+    let list_arr = list.trpc_data();
+    assert_eq!(list_arr.as_array().unwrap().len(), 2, "should filter out dokploy except dokploy-agent: {list_arr}");
+    assert_eq!(list_arr[0]["name"], "web-app");
+    assert_eq!(list_arr[1]["name"], "dokploy-agent");
+
+    let cfg = trpc_query(addr, "docker.getConfig", json!({ "containerId": "aaa111", "serverId": server_id }), &cookie_owner_a).await;
+    assert_eq!(cfg.status, 200, "{}", cfg.text());
+    assert_eq!(cfg.trpc_data()["Id"], "aaa111");
+
+    let by_label = trpc_query(
+        addr,
+        "docker.getContainersByAppLabel",
+        json!({ "appName": "myapp", "type": "swarm", "serverId": server_id }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(by_label.status, 200, "{}", by_label.text());
+    assert_eq!(by_label.trpc_data()[0]["containerId"], "l111");
+
+    let by_match_compose = trpc_query(
+        addr,
+        "docker.getContainersByAppNameMatch",
+        json!({ "appName": "myapp", "appType": "docker-compose", "serverId": server_id }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(by_match_compose.status, 200, "{}", by_match_compose.text());
+    assert_eq!(by_match_compose.trpc_data()[0]["containerId"], "c111");
+
+    let by_match_stack = trpc_query(
+        addr,
+        "docker.getContainersByAppNameMatch",
+        json!({ "appName": "myapp", "appType": "stack", "serverId": server_id }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(by_match_stack.status, 200, "{}", by_match_stack.text());
+    assert_eq!(by_match_stack.trpc_data()[0]["containerId"], "1234567890ab");
+
+    let stack_c = trpc_query(
+        addr,
+        "docker.getStackContainersByAppName",
+        json!({ "appName": "myapp", "serverId": server_id }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(stack_c.status, 200, "{}", stack_c.text());
+    assert_eq!(stack_c.trpc_data()[0]["containerId"], "st1");
+
+    let svc_c = trpc_query(
+        addr,
+        "docker.getServiceContainersByAppName",
+        json!({ "appName": "myapp", "serverId": server_id }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(svc_c.status, 200, "{}", svc_c.text());
+    assert_eq!(svc_c.trpc_data()[0]["containerId"], "sv1");
+
+    let events = trpc_query(
+        addr,
+        "docker.getEvents",
+        json!({ "serverId": server_id, "minutes": 15 }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(events.status, 200, "{}", events.text());
+    assert_eq!(events.trpc_data()["events"][0]["Action"], "die", "events should be newest-first");
+
+    let health = trpc_query(
+        addr,
+        "docker.getServerHealth",
+        json!({ "serverId": server_id, "sinceHours": 24 }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(health.status, 200, "{}", health.text());
+    assert_eq!(health.trpc_data()["containers"]["containerCount"], 3);
+    assert_eq!(health.trpc_data()["resources"]["cpuCount"], 4);
+    assert_eq!(health.trpc_data()["inotify"]["persisted"], true);
+    assert_eq!(health.trpc_data()["daemonErrors"][0], "oom killer invoked");
+
+    // 4. Lifecycle mutations
+    for proc_name in [
+        "docker.startContainer",
+        "docker.stopContainer",
+        "docker.restartContainer",
+        "docker.killContainer",
+        "docker.removeContainer",
+    ] {
+        let resp = trpc_mutation(
+            addr,
+            proc_name,
+            json!({ "containerId": "aaa111", "serverId": server_id }),
+            &cookie_owner_a,
+        )
+        .await;
+        assert_eq!(resp.status, 200, "{proc_name}: {}", resp.text());
+    }
+
+    // 5. Container file ops (binary-safe read, stdin write/upload with size cap, delete)
+    let files = trpc_query(
+        addr,
+        "docker.listContainerFiles",
+        json!({ "containerId": "aaa111", "path": "/etc", "serverId": server_id }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(files.status, 200, "{}", files.text());
+    assert_eq!(files.trpc_data()[0]["name"], "logs");
+    assert_eq!(files.trpc_data()[0]["isDirectory"], true);
+    assert_eq!(files.trpc_data()[1]["name"], "app.conf");
+
+    let read = trpc_query(
+        addr,
+        "docker.readContainerFile",
+        json!({ "containerId": "aaa111", "path": "/etc/bin.dat", "serverId": server_id }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(read.status, 200, "{}", read.text());
+    assert_eq!(read.trpc_data()["content"], BASE64.encode(b"\x00\x01\xffhello"));
+    assert_eq!(read.trpc_data()["truncated"], false);
+
+    // Oversized write (>512KB) rejected
+    let too_big = "a".repeat(512 * 1024 + 1);
+    let write_big = trpc_mutation(
+        addr,
+        "docker.writeContainerFile",
+        json!({ "containerId": "aaa111", "path": "/etc/big.txt", "content": too_big, "serverId": server_id }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(write_big.status, 400, "{}", write_big.text());
+
+    // Large (120KB) write passes base64 over stdin, NOT argv
+    let large = "y".repeat(120 * 1024);
+    let write_ok = trpc_mutation(
+        addr,
+        "docker.writeContainerFile",
+        json!({ "containerId": "aaa111", "path": "/etc/large.txt", "content": large, "serverId": server_id }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(write_ok.status, 200, "{}", write_ok.text());
+
+    let upload_ok = trpc_mutation(
+        addr,
+        "docker.uploadFileToContainer",
+        json!({
+            "containerId": "aaa111",
+            "fileName": "hello.txt",
+            "contentBase64": BASE64.encode(b"uploaded payload"),
+            "destinationPath": "/tmp/hello.txt",
+            "serverId": server_id
+        }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(upload_ok.status, 200, "{}", upload_ok.text());
+    assert_eq!(upload_ok.trpc_data()["success"], true);
+
+    let del_ok = trpc_mutation(
+        addr,
+        "docker.deleteContainerFile",
+        json!({ "containerId": "aaa111", "path": "/tmp/hello.txt", "serverId": server_id }),
+        &cookie_owner_a,
+    )
+    .await;
+    assert_eq!(del_ok.status, 200, "{}", del_ok.text());
+
+    let recorded = ssh_commands.lock().unwrap().clone();
+    assert!(
+        recorded.iter().all(|c| c.len() < 4096),
+        "expected no large base64 payloads in argv, found cmd len {}",
+        recorded.iter().map(String::len).max().unwrap_or(0)
+    );
+    assert!(recorded.iter().any(|c| c.contains("docker container start 'aaa111'")));
+    assert!(recorded.iter().any(|c| c.contains("docker container stop 'aaa111'")));
+    assert!(recorded.iter().any(|c| c.contains("docker container restart 'aaa111'")));
+    assert!(recorded.iter().any(|c| c.contains("docker container kill 'aaa111'")));
+    assert!(recorded.iter().any(|c| c.contains("docker rm -f 'aaa111'")));
+
+    // Confirm org_b cannot access org_a server
+    let _ = org_b;
 
     server_handle.abort();
     ssh_handle.abort();

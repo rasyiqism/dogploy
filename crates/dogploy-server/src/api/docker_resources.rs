@@ -22,7 +22,7 @@ use crate::api::context::{
 };
 
 const VOLUME_MOUNT: &str = "/__volume";
-const CONTAINER_FILE_SIZE_LIMIT: usize = 512 * 1024;
+pub(super) const CONTAINER_FILE_SIZE_LIMIT: usize = 512 * 1024;
 const LOCAL_CMD_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize, Default)]
@@ -127,7 +127,7 @@ fn validate_volume_path(path: &str, allow_root: bool) -> Result<(), TrpcError> {
     Ok(())
 }
 
-fn sanitize_error_message(msg: &str) -> String {
+pub(super) fn sanitize_error_message(msg: &str) -> String {
     let mut cleaned = msg.to_owned();
     if let Some(idx) = cleaned.find("enc:v1:") {
         cleaned.truncate(idx);
@@ -139,11 +139,11 @@ fn sanitize_error_message(msg: &str) -> String {
     cleaned
 }
 
-fn internal_err(msg: impl Into<String>) -> TrpcError {
+pub(super) fn internal_err(msg: impl Into<String>) -> TrpcError {
     TrpcError::new(TrpcErrorCode::InternalServerError, msg)
 }
 
-fn quote_arg(value: &str, label: &str) -> Result<String, TrpcError> {
+pub(super) fn quote_arg(value: &str, label: &str) -> Result<String, TrpcError> {
     shell_quote(value).map_err(|_| TrpcError::bad_request(format!("Invalid {label}")))
 }
 
@@ -217,7 +217,7 @@ async fn load_authorized_ssh_target(
 
 /// Authorizes Docker access (`docker:read`) AND server access (`organizationId` +
 /// `accessedServers`) **before** any Docker or SSH command executes.
-async fn authorize_docker(
+pub(super) async fn authorize_docker(
     services: &AppServices,
     ctx: &TrpcContext,
     server_id: Option<&str>,
@@ -231,7 +231,7 @@ async fn authorize_docker(
     Ok((session, perms, target))
 }
 
-async fn run_local_docker_bytes(
+pub(super) async fn run_local_docker_bytes(
     args: &[&str],
     stdin_bytes: Option<&[u8]>,
 ) -> Result<(Vec<u8>, String), TrpcError> {
@@ -283,7 +283,7 @@ async fn run_local_docker_bytes(
     Ok((output.stdout, stderr))
 }
 
-async fn run_local_docker(
+pub(super) async fn run_local_docker(
     args: &[&str],
     stdin_bytes: Option<&[u8]>,
 ) -> Result<(String, String), TrpcError> {
@@ -291,7 +291,7 @@ async fn run_local_docker(
     Ok((String::from_utf8_lossy(&stdout).into_owned(), stderr))
 }
 
-async fn run_remote_cmd_with_stdin(
+pub(super) async fn run_remote_cmd_with_stdin(
     services: &AppServices,
     target: &SshTarget,
     command: &str,
@@ -312,7 +312,7 @@ async fn run_remote_cmd_with_stdin(
     Ok((output.stdout, output.stderr))
 }
 
-async fn run_remote_cmd(
+pub(super) async fn run_remote_cmd(
     services: &AppServices,
     target: &SshTarget,
     command: &str,
