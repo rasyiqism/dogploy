@@ -3,6 +3,7 @@
 //! Unported `user.*` procedures are intentionally NOT registered so they return
 //! `501 NOT_IMPLEMENTED` via the tRPC dispatcher.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
@@ -11,7 +12,7 @@ use dogploy_auth::{
     MemberPermissions,
 };
 use dogploy_trpc::{SuperValue, TrpcError, TrpcErrorCode, TrpcOutput, TrpcRouter};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::Row;
 
@@ -89,140 +90,239 @@ struct DeleteApiKeyInput {
     api_key_id: String,
 }
 
-struct ApiKeyResourceScope {
-    projects: Vec<String>,
-    envs: Vec<String>,
-    services: Vec<String>,
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ApiKeyResources {
+    accessed_projects: Vec<String>,
+    accessed_environments: Vec<String>,
+    accessed_services: Vec<String>,
 }
 
-fn validate_api_key_access_resources(value: &Value) -> Result<ApiKeyResourceScope, TrpcError> {
-    let parse_vec = |key: &str| -> Result<Vec<String>, TrpcError> {
-        let arr = value
-            .get(key)
-            .and_then(Value::as_array)
-            .ok_or_else(|| TrpcError::bad_request(format!("Invalid access.resources.{key}")))?;
-        arr.iter()
-            .map(|v| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| TrpcError::bad_request(format!("Invalid ID in {key}")))
-            })
-            .collect()
-    };
-    Ok(ApiKeyResourceScope {
-        projects: parse_vec("accessedProjects")?,
-        envs: parse_vec("accessedEnvironments")?,
-        services: parse_vec("accessedServices")?,
-    })
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ApiKeyCapabilities {
+    #[serde(default)]
+    can_create_projects: bool,
+    #[serde(default)]
+    can_delete_projects: bool,
+    #[serde(default)]
+    can_create_environments: bool,
+    #[serde(default)]
+    can_delete_environments: bool,
+    #[serde(default)]
+    can_create_services: bool,
+    #[serde(default)]
+    can_delete_services: bool,
+    #[serde(default)]
+    can_access_to_docker: bool,
+    #[serde(default)]
+    can_access_to_traefik_files: bool,
+    #[serde(default)]
+    can_access_to_ssh_keys: bool,
+    #[serde(default)]
+    can_access_to_git_providers: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+enum ApiKeyAccess {
+    ReadOnly {
+        #[serde(default)]
+        resources: Option<ApiKeyResources>,
+    },
+    Custom {
+        capabilities: ApiKeyCapabilities,
+        #[serde(default)]
+        resources: Option<ApiKeyResources>,
+    },
+    Role {
+        #[allow(dead_code)]
+        role: String,
+        #[serde(default)]
+        #[allow(dead_code)]
+        resources: Option<ApiKeyResources>,
+    },
+}
+
+fn unique_ids(ids: &[String]) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(ids.len());
+    ids.iter()
+        .filter(|id| seen.insert((*id).clone()))
+        .cloned()
+        .collect()
 }
 
 async fn validate_api_key_access(
     services: &AppServices,
     perms: &MemberPermissions,
-    access: &Value,
-) -> Result<(), TrpcError> {
-    let access_type = access
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| TrpcError::bad_request("Invalid access.type"))?;
+    raw_access: &Value,
+) -> Result<Value, TrpcError> {
+    let access: ApiKeyAccess = serde_json::from_value(raw_access.clone())
+        .map_err(|err| TrpcError::bad_request(format!("Invalid access configuration: {err}")))?;
 
-    match access_type {
-        "role" => {
+    let resources = match &access {
+        ApiKeyAccess::Role { .. } => {
             return Err(TrpcError::new(
                 TrpcErrorCode::Forbidden,
                 "Custom roles on API keys require an enterprise license and an owner or admin",
             ));
         }
-        "readOnly" | "custom" => {}
-        _ => return Err(TrpcError::bad_request("Unsupported API key access type")),
-    }
-
-    let Some(resources) = access.get("resources") else {
-        return Ok(());
+        ApiKeyAccess::ReadOnly { resources } | ApiKeyAccess::Custom { resources, .. } => resources,
     };
-    if resources.is_null() {
-        return Ok(());
+
+    if let Some(resources) = resources {
+        let projects = unique_ids(&resources.accessed_projects);
+        let envs = unique_ids(&resources.accessed_environments);
+        let services_list = unique_ids(&resources.accessed_services);
+        let privileged = is_admin_or_owner(perms);
+
+        if !projects.is_empty() {
+            let valid_count: i64 = sqlx::query_scalar(
+                r#"
+                SELECT count(*) FROM "project"
+                WHERE "projectId" = ANY($1) AND "organizationId" = $2
+                "#,
+            )
+            .bind(&projects)
+            .bind(&perms.organization_id)
+            .fetch_one(&services.pool)
+            .await
+            .map_err(map_db_err)?;
+            if valid_count != projects.len() as i64 {
+                return Err(TrpcError::new(
+                    TrpcErrorCode::Forbidden,
+                    "You don't have access to some of the selected resources",
+                ));
+            }
+            if !privileged
+                && !projects
+                    .iter()
+                    .all(|id| perms.accessed_projects.iter().any(|p| p == id))
+            {
+                return Err(TrpcError::new(
+                    TrpcErrorCode::Forbidden,
+                    "You don't have access to some of the selected resources",
+                ));
+            }
+        }
+
+        if !envs.is_empty() {
+            let valid_count: i64 = sqlx::query_scalar(
+                r#"
+                SELECT count(*)
+                FROM "environment" e
+                INNER JOIN "project" p ON p."projectId" = e."projectId"
+                WHERE e."environmentId" = ANY($1) AND p."organizationId" = $2
+                "#,
+            )
+            .bind(&envs)
+            .bind(&perms.organization_id)
+            .fetch_one(&services.pool)
+            .await
+            .map_err(map_db_err)?;
+            if valid_count != envs.len() as i64 {
+                return Err(TrpcError::new(
+                    TrpcErrorCode::Forbidden,
+                    "You don't have access to some of the selected resources",
+                ));
+            }
+            if !privileged
+                && !envs
+                    .iter()
+                    .all(|id| perms.accessed_environments.iter().any(|e| e == id))
+            {
+                return Err(TrpcError::new(
+                    TrpcErrorCode::Forbidden,
+                    "You don't have access to some of the selected resources",
+                ));
+            }
+        }
+
+        if !services_list.is_empty() {
+            let valid_count: i64 = sqlx::query_scalar(
+                r#"
+                SELECT count(*) FROM (
+                    SELECT a."applicationId" AS id
+                    FROM "application" a
+                    INNER JOIN "environment" e ON e."environmentId" = a."environmentId"
+                    INNER JOIN "project" p ON p."projectId" = e."projectId"
+                    WHERE p."organizationId" = $2 AND a."applicationId" = ANY($1)
+                    UNION
+                    SELECT c."composeId" AS id
+                    FROM "compose" c
+                    INNER JOIN "environment" e ON e."environmentId" = c."environmentId"
+                    INNER JOIN "project" p ON p."projectId" = e."projectId"
+                    WHERE p."organizationId" = $2 AND c."composeId" = ANY($1)
+                    UNION
+                    SELECT s."postgresId" AS id
+                    FROM "postgres" s
+                    INNER JOIN "environment" e ON e."environmentId" = s."environmentId"
+                    INNER JOIN "project" p ON p."projectId" = e."projectId"
+                    WHERE p."organizationId" = $2 AND s."postgresId" = ANY($1)
+                    UNION
+                    SELECT s."mysqlId" AS id
+                    FROM "mysql" s
+                    INNER JOIN "environment" e ON e."environmentId" = s."environmentId"
+                    INNER JOIN "project" p ON p."projectId" = e."projectId"
+                    WHERE p."organizationId" = $2 AND s."mysqlId" = ANY($1)
+                    UNION
+                    SELECT s."mariadbId" AS id
+                    FROM "mariadb" s
+                    INNER JOIN "environment" e ON e."environmentId" = s."environmentId"
+                    INNER JOIN "project" p ON p."projectId" = e."projectId"
+                    WHERE p."organizationId" = $2 AND s."mariadbId" = ANY($1)
+                    UNION
+                    SELECT s."mongoId" AS id
+                    FROM "mongo" s
+                    INNER JOIN "environment" e ON e."environmentId" = s."environmentId"
+                    INNER JOIN "project" p ON p."projectId" = e."projectId"
+                    WHERE p."organizationId" = $2 AND s."mongoId" = ANY($1)
+                    UNION
+                    SELECT s."redisId" AS id
+                    FROM "redis" s
+                    INNER JOIN "environment" e ON e."environmentId" = s."environmentId"
+                    INNER JOIN "project" p ON p."projectId" = e."projectId"
+                    WHERE p."organizationId" = $2 AND s."redisId" = ANY($1)
+                    UNION
+                    SELECT s."libsqlId" AS id
+                    FROM "libsql" s
+                    INNER JOIN "environment" e ON e."environmentId" = s."environmentId"
+                    INNER JOIN "project" p ON p."projectId" = e."projectId"
+                    WHERE p."organizationId" = $2 AND s."libsqlId" = ANY($1)
+                ) org_services
+                "#,
+            )
+            .bind(&services_list)
+            .bind(&perms.organization_id)
+            .fetch_one(&services.pool)
+            .await
+            .map_err(map_db_err)?;
+
+            if valid_count != services_list.len() as i64 {
+                return Err(TrpcError::new(
+                    TrpcErrorCode::Forbidden,
+                    "You don't have access to some of the selected resources",
+                ));
+            }
+            if !privileged
+                && !services_list
+                    .iter()
+                    .all(|id| perms.accessed_services.iter().any(|s| s == id))
+            {
+                return Err(TrpcError::new(
+                    TrpcErrorCode::Forbidden,
+                    "You don't have access to some of the selected resources",
+                ));
+            }
+        }
     }
 
-    let scope = validate_api_key_access_resources(resources)?;
-    let (projects, envs, services_list) = (scope.projects, scope.envs, scope.services);
-    let privileged = is_admin_or_owner(perms);
-
-    if !projects.is_empty() {
-        let valid_count: i64 = sqlx::query_scalar(
-            r#"
-            SELECT count(*) FROM "project"
-            WHERE "projectId" = ANY($1) AND "organizationId" = $2
-            "#,
+    serde_json::to_value(&access).map_err(|_| {
+        TrpcError::new(
+            TrpcErrorCode::InternalServerError,
+            "Failed to encode access configuration",
         )
-        .bind(&projects)
-        .bind(&perms.organization_id)
-        .fetch_one(&services.pool)
-        .await
-        .map_err(map_db_err)?;
-        if valid_count != projects.len() as i64 {
-            return Err(TrpcError::new(
-                TrpcErrorCode::Forbidden,
-                "You don't have access to some of the selected resources",
-            ));
-        }
-        if !privileged
-            && !projects
-                .iter()
-                .all(|id| perms.accessed_projects.iter().any(|p| p == id))
-        {
-            return Err(TrpcError::new(
-                TrpcErrorCode::Forbidden,
-                "You don't have access to some of the selected resources",
-            ));
-        }
-    }
-
-    if !envs.is_empty() {
-        let valid_count: i64 = sqlx::query_scalar(
-            r#"
-            SELECT count(*)
-            FROM "environment" e
-            INNER JOIN "project" p ON p."projectId" = e."projectId"
-            WHERE e."environmentId" = ANY($1) AND p."organizationId" = $2
-            "#,
-        )
-        .bind(&envs)
-        .bind(&perms.organization_id)
-        .fetch_one(&services.pool)
-        .await
-        .map_err(map_db_err)?;
-        if valid_count != envs.len() as i64 {
-            return Err(TrpcError::new(
-                TrpcErrorCode::Forbidden,
-                "You don't have access to some of the selected resources",
-            ));
-        }
-        if !privileged
-            && !envs
-                .iter()
-                .all(|id| perms.accessed_environments.iter().any(|e| e == id))
-        {
-            return Err(TrpcError::new(
-                TrpcErrorCode::Forbidden,
-                "You don't have access to some of the selected resources",
-            ));
-        }
-    }
-
-    if !services_list.is_empty()
-        && !privileged
-        && !services_list
-            .iter()
-            .all(|id| perms.accessed_services.iter().any(|s| s == id))
-    {
-        return Err(TrpcError::new(
-            TrpcErrorCode::Forbidden,
-            "You don't have access to some of the selected resources",
-        ));
-    }
-
-    Ok(())
+    })
 }
 
 pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
@@ -779,7 +879,14 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     }
                 }
 
-                if parsed.password.is_some() || parsed.current_password.is_some() {
+                let new_password_hash = if parsed.password.is_some() || parsed.current_password.is_some() {
+                    if !svc.consume_verification_attempt(&session.user_id) {
+                        return Err(TrpcError::new(
+                            TrpcErrorCode::TooManyRequests,
+                            "Too many failed attempts. Try again in a few minutes.",
+                        ));
+                    }
+
                     let current_pw = parsed.current_password.clone().unwrap_or_default();
                     let stored_hash: Option<Option<String>> = sqlx::query_scalar(
                         r#"
@@ -827,9 +934,18 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                             )
                         })?
                         .map_err(map_auth_err)?;
+                    Some(new_hash)
+                } else {
+                    None
+                };
 
-                    let now = Utc::now().naive_utc();
-                    let mut tx = svc.pool.begin().await.map_err(map_db_err)?;
+                let update_image = parsed.image.is_some();
+                let image_val = parsed.image.flatten();
+                let now = Utc::now().naive_utc();
+                let did_change_password = new_password_hash.is_some();
+
+                let mut tx = svc.pool.begin().await.map_err(map_db_err)?;
+                if let Some(ref new_hash) = new_password_hash {
                     sqlx::query(
                         r#"
                         UPDATE "account"
@@ -837,7 +953,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                         WHERE "user_id" = $3 AND "provider_id" = 'credential'
                         "#,
                     )
-                    .bind(&new_hash)
+                    .bind(new_hash)
                     .bind(now)
                     .bind(&session.user_id)
                     .execute(&mut *tx)
@@ -852,12 +968,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     .execute(&mut *tx)
                     .await
                     .map_err(map_db_err)?;
-                    tx.commit().await.map_err(map_db_err)?;
                 }
-
-                let update_image = parsed.image.is_some();
-                let image_val = parsed.image.flatten();
-                let now = Utc::now().naive_utc();
 
                 let row = sqlx::query(
                     r#"
@@ -884,7 +995,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 .bind(parsed.last_name)
                 .bind(now)
                 .bind(&session.user_id)
-                .fetch_one(&svc.pool)
+                .fetch_one(&mut *tx)
                 .await
                 .map_err(|err| {
                     if let sqlx::Error::Database(ref db_err) = err {
@@ -894,6 +1005,11 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     }
                     map_db_err(err)
                 })?;
+
+                tx.commit().await.map_err(map_db_err)?;
+                if did_change_password {
+                    svc.reset_verification_attempts(&session.user_id);
+                }
 
                 Ok(json!({
                     "id": row.get::<String, _>("id"),
@@ -951,9 +1067,10 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
 
                 require_permission(&target_perms, "api", "read")?;
 
-                if let Some(ref access) = parsed.access {
-                    validate_api_key_access(&svc, &target_perms, access).await?;
-                }
+                let validated_access = match parsed.access {
+                    Some(ref access) => Some(validate_api_key_access(&svc, &target_perms, access).await?),
+                    None => None,
+                };
 
                 if let Some(secs) = parsed.expires_in {
                     if secs <= 0 || secs > MAX_API_KEY_EXPIRES_IN_SECS {
@@ -1009,7 +1126,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 .bind(expires_at)
                 .bind(now)
                 .bind(&metadata_json)
-                .bind(&parsed.access)
+                .bind(&validated_access)
                 .fetch_one(&svc.pool)
                 .await
                 .map_err(map_db_err)?;

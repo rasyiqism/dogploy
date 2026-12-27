@@ -483,6 +483,44 @@ async fn run_all_tests(pool: PgPool) {
 
     seed_server(&pool, "srv-org-b", "org-b", "Beta Server").await;
 
+    // Seed cross-org project -> environment -> application inside org-b for accessedServices isolation test.
+    let now_iso = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"INSERT INTO "project" ("projectId", "name", "createdAt", "organizationId") VALUES ('proj-org-b', 'Beta Proj', $1, 'org-b')"#,
+    )
+    .bind(&now_iso)
+    .execute(&pool)
+    .await
+    .expect("insert org-b project");
+    sqlx::query(
+        r#"INSERT INTO "environment" ("environmentId", "name", "createdAt", "projectId") VALUES ('env-org-b', 'prod', $1, 'proj-org-b')"#,
+    )
+    .bind(&now_iso)
+    .execute(&pool)
+    .await
+    .expect("insert org-b environment");
+    sqlx::query(
+        r#"INSERT INTO "application" ("applicationId", "name", "appName", "createdAt", "environmentId") VALUES ('app-org-b', 'Beta App', 'beta-app', $1, 'env-org-b')"#,
+    )
+    .bind(&now_iso)
+    .execute(&pool)
+    .await
+    .expect("insert org-b application");
+
+    let rl_upd_user = seed_user(
+        &pool,
+        "rl-upd-a",
+        "rl-upd-a@example.com",
+        Some(TEST_PASS),
+        "org-a",
+        "member",
+        "tok-rl-upd-a",
+        0,
+        false,
+    )
+    .await;
+    let auth_rl_upd = ("Cookie", rl_upd_user.cookie.as_str());
+
     // Grant member-a specific legacy flags to verify getPermissions reflection.
     sqlx::query(
         r#"
@@ -930,6 +968,61 @@ async fn run_all_tests(pool: PgPool) {
     .await;
     assert_eq!(key_ent.status, 403, "{}", key_ent.text());
 
+    // Reject cross-org accessedServices and unknown/invalid access.capabilities keys.
+    let key_cross_svc = trpc_mutation(
+        &addr,
+        "user.createApiKey",
+        json!({
+            "name": "cross-svc",
+            "metadata": { "organizationId": "org-a" },
+            "access": {
+                "type": "readOnly",
+                "resources": {
+                    "accessedProjects": [],
+                    "accessedEnvironments": [],
+                    "accessedServices": ["app-org-b"]
+                }
+            }
+        }),
+        Some(auth_a),
+    )
+    .await;
+    assert_eq!(key_cross_svc.status, 403, "{}", key_cross_svc.text());
+
+    let key_bad_cap = trpc_mutation(
+        &addr,
+        "user.createApiKey",
+        json!({
+            "name": "bad-cap",
+            "metadata": { "organizationId": "org-a" },
+            "access": {
+                "type": "custom",
+                "capabilities": { "isSuperAdmin": true },
+                "resources": null
+            }
+        }),
+        Some(auth_a),
+    )
+    .await;
+    assert_eq!(key_bad_cap.status, 400, "{}", key_bad_cap.text());
+
+    let key_bad_cap_type = trpc_mutation(
+        &addr,
+        "user.createApiKey",
+        json!({
+            "name": "bad-cap-type",
+            "metadata": { "organizationId": "org-a" },
+            "access": {
+                "type": "custom",
+                "capabilities": { "canCreateProjects": "yes" },
+                "resources": null
+            }
+        }),
+        Some(auth_a),
+    )
+    .await;
+    assert_eq!(key_bad_cap_type.status, 400, "{}", key_bad_cap_type.text());
+
     let key_res = trpc_mutation(
         &addr,
         "user.createApiKey",
@@ -1064,6 +1157,72 @@ async fn run_all_tests(pool: PgPool) {
             .await
             .expect("count extra session");
     assert_eq!(other_sess_count, 0, "other sessions must be revoked on password change");
+
+    // Atomic rollback: password change + colliding email (23505) must leave password & other session intact.
+    let rollback_sess = seed_user(
+        &pool,
+        "owner-a",
+        "owner-a@example.com",
+        None,
+        "org-a",
+        "owner",
+        "tok-owner-a-rollback",
+        0,
+        false,
+    )
+    .await;
+    let pw_before: String = sqlx::query_scalar(
+        r#"SELECT "password" FROM "account" WHERE "user_id" = 'owner-a' AND "provider_id" = 'credential'"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("password before rollback");
+    let conflict_upd = trpc_mutation(
+        &addr,
+        "user.update",
+        json!({
+            "email": "owner-b@example.com",
+            "currentPassword": NEW_PASS,
+            "password": "An0ther!Strong#Pass2028"
+        }),
+        Some(auth_a),
+    )
+    .await;
+    assert_eq!(conflict_upd.status, 400, "{}", conflict_upd.text());
+    let pw_after: String = sqlx::query_scalar(
+        r#"SELECT "password" FROM "account" WHERE "user_id" = 'owner-a' AND "provider_id" = 'credential'"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("password after rollback");
+    assert_eq!(pw_after, pw_before, "password update must roll back on email conflict");
+    let rollback_sess_count: i64 =
+        sqlx::query_scalar(r#"SELECT count(*) FROM "session" WHERE "id" = $1"#)
+            .bind(&rollback_sess.session_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count rollback session");
+    assert_eq!(rollback_sess_count, 1, "other session must survive rolled-back update");
+
+    // Rate limit repeated wrong currentPassword attempts on user.update (5 attempts then 429).
+    for _ in 0..5 {
+        let r = trpc_mutation(
+            &addr,
+            "user.update",
+            json!({ "currentPassword": "wrong-current-password", "password": NEW_PASS }),
+            Some(auth_rl_upd),
+        )
+        .await;
+        assert_eq!(r.status, 400, "{}", r.text());
+    }
+    let rl_upd_429 = trpc_mutation(
+        &addr,
+        "user.update",
+        json!({ "currentPassword": TEST_PASS, "password": NEW_PASS }),
+        Some(auth_rl_upd),
+    )
+    .await;
+    assert_eq!(rl_upd_429.status, 429, "expected 429 rate limit on user.update: {}", rl_upd_429.text());
 
     // -------------------------------------------------------------------------
     // 3. sensitiveAction router (3 procedures)
@@ -1305,11 +1464,16 @@ async fn run_all_tests(pool: PgPool) {
         "ghcr.io;id",
         "169.254.169.254",
         "169.254.170.2:80",
+        "100.100.100.200",
+        "2852039166",
+        "0xa9fea9fe",
+        "0251.0376.0251.0376",
         "metadata.google.internal",
         "0.0.0.0:5000",
         "fe80::1",
         "fd00:ec2::254",
         "::ffff:169.254.169.254",
+        "64:ff9b::169.254.169.254",
     ] {
         let bad = trpc_mutation(
             &addr,
@@ -1330,6 +1494,26 @@ async fn run_all_tests(pool: PgPool) {
             bad.text()
         );
     }
+
+    // DNS failure must fail closed with 400 (never silently proceed to Docker login).
+    let dns_fail = trpc_mutation(
+        &addr,
+        "registry.testRegistry",
+        json!({
+            "registryUrl": "registry.nonexistent.invalid:5000",
+            "username": "u",
+            "password": "p",
+            "registryType": "cloud"
+        }),
+        Some(auth_a),
+    )
+    .await;
+    assert_eq!(dns_fail.status, 400, "{}", dns_fail.text());
+    assert!(
+        dns_fail.text().to_ascii_lowercase().contains("resolve"),
+        "expected fail-closed DNS resolution error, got {}",
+        dns_fail.text()
+    );
 
     // RFC1918 and Tailscale CGNAT addresses are NOT SSRF-blocked; they fail gracefully without Docker.
     for allowed in ["10.0.0.5:5000", "100.64.0.10:5000"] {

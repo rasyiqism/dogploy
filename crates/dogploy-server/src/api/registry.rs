@@ -186,19 +186,40 @@ fn validate_registry_url(raw: &str) -> Result<String, TrpcError> {
 }
 
 fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
-    ip.is_unspecified() || ip.is_link_local()
+    let octets = ip.octets();
+    // Block unspecified / "this network" (0.0.0.0/8), link-local/IMDS (169.254.0.0/16),
+    // and Alibaba Cloud metadata (100.100.100.200/32, which sits inside 100.64.0.0/10).
+    octets[0] == 0 || ip.is_link_local() || ip == Ipv4Addr::new(100, 100, 100, 200)
 }
 
 fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    // Allow IPv6 loopback (::1) explicitly because deprecated `to_ipv4()` maps ::1 to 0.0.0.1.
+    if ip.is_loopback() {
+        return false;
+    }
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_blocked_ipv4(v4);
+    }
+    if let Some(v4) = ip.to_ipv4() {
+        return is_blocked_ipv4(v4);
+    }
+    let segs = ip.segments();
+    let octets = ip.octets();
+    // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48) embedded IPv4 checks.
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && (segs[2..6] == [0, 0, 0, 0] || segs[2] == 0x0001)
+    {
+        let embedded = Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
+        if is_blocked_ipv4(embedded) {
+            return true;
+        }
     }
     if ip.is_unspecified() {
         return true;
     }
-    let seg0 = ip.segments()[0];
     // fe80::/10 link-local
-    if (seg0 & 0xffc0) == 0xfe80 {
+    if (segs[0] & 0xffc0) == 0xfe80 {
         return true;
     }
     // AWS IMDSv2 IPv6 endpoint fd00:ec2::254
@@ -212,11 +233,31 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Blocks cloud metadata endpoints, link-local ranges, and unspecified addresses
-/// while explicitly allowing RFC1918/LAN, loopback (`localhost:5000`), and Tailscale `100.64.0.0/10`.
-async fn check_ssrf_registry_host(registry_url: &str) -> Result<(), TrpcError> {
+/// Rejects alternate numeric IPv4 representations (single integer decimal, hex,
+/// octal, or shortened dotted-numeric forms) that bypass canonical `Ipv4Addr` checks.
+fn is_non_canonical_numeric_ipv4(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.is_empty() || labels.len() > 4 {
+        return false;
+    }
+    let all_numeric = labels.iter().all(|label| {
+        if label.is_empty() {
+            return false;
+        }
+        if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            label.bytes().all(|b| b.is_ascii_digit())
+        }
+    });
+    all_numeric && host.parse::<Ipv4Addr>().is_err()
+}
+
+/// Validates static SSRF rules without performing DNS resolution:
+/// blocks metadata hostnames, non-canonical numeric IPv4 forms, and blocked IP literals.
+fn check_ssrf_registry_host_static(registry_url: &str) -> Result<(String, u16), TrpcError> {
     if registry_url.is_empty() {
-        return Ok(());
+        return Ok((String::new(), 443));
     }
 
     let (host_raw, port) = match registry_url.rsplit_once(':') {
@@ -232,19 +273,41 @@ async fn check_ssrf_registry_host(registry_url: &str) -> Result<(), TrpcError> {
         return Err(TrpcError::bad_request("Registry URL target is blocked"));
     }
 
+    if is_non_canonical_numeric_ipv4(&host) {
+        return Err(TrpcError::bad_request("Registry URL target is blocked"));
+    }
+
     if let Ok(ip) = host.parse::<IpAddr>() {
         if is_blocked_ip(ip) {
             return Err(TrpcError::bad_request("Registry URL target is blocked"));
         }
+    }
+
+    Ok((host, port))
+}
+
+/// Blocks cloud metadata endpoints, link-local ranges, unspecified addresses,
+/// Alibaba metadata (`100.100.100.200`), NAT64-embedded blocked IPv4s, and
+/// non-canonical numeric IPv4 forms while allowing RFC1918/LAN, loopback, and
+/// Tailscale `100.64.0.0/10`. Fails closed if DNS resolution fails.
+async fn check_ssrf_registry_host(registry_url: &str) -> Result<(), TrpcError> {
+    let (host, port) = check_ssrf_registry_host_static(registry_url)?;
+    if host.is_empty() || host.parse::<IpAddr>().is_ok() {
         return Ok(());
     }
 
-    if let Ok(addrs) = lookup_host((host.as_str(), port)).await {
-        for addr in addrs {
-            if is_blocked_ip(addr.ip()) {
-                return Err(TrpcError::bad_request("Registry URL target is blocked"));
-            }
+    let addrs = lookup_host((host.as_str(), port))
+        .await
+        .map_err(|_| TrpcError::bad_request("Failed to resolve registry host"))?;
+    let mut resolved_any = false;
+    for addr in addrs {
+        resolved_any = true;
+        if is_blocked_ip(addr.ip()) {
+            return Err(TrpcError::bad_request("Registry URL target is blocked"));
         }
+    }
+    if !resolved_any {
+        return Err(TrpcError::bad_request("Failed to resolve registry host"));
     }
 
     Ok(())
@@ -380,6 +443,7 @@ async fn docker_login(
 
     let mut child = Command::new("docker")
         .args(args)
+        .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -391,28 +455,27 @@ async fn docker_login(
             ))
         })?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(password.as_bytes())
-            .await
-            .map_err(|err| {
+    let output = tokio::time::timeout(DOCKER_LOGIN_TIMEOUT, async {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(password.as_bytes()).await.map_err(|err| {
                 TrpcError::bad_request(sanitize_registry_error(
                     &format!("Failed to pass registry credentials: {err}"),
                     password,
                 ))
             })?;
-        drop(stdin);
-    }
+            let _ = stdin.shutdown().await;
+            drop(stdin);
+        }
 
-    let output = tokio::time::timeout(DOCKER_LOGIN_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| TrpcError::bad_request("Registry login timed out"))?
-        .map_err(|err| {
+        child.wait_with_output().await.map_err(|err| {
             TrpcError::bad_request(sanitize_registry_error(
                 &format!("Failed to wait for docker login: {err}"),
                 password,
             ))
-        })?;
+        })
+    })
+    .await
+    .map_err(|_| TrpcError::bad_request("Registry login timed out"))??;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -448,7 +511,21 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 }
 
                 let registry_url = validate_registry_url(&parsed.registry_url)?;
-                check_ssrf_registry_host(&registry_url).await?;
+                check_ssrf_registry_host_static(&registry_url)?;
+
+                // Perform external SSH/Docker login BEFORE opening the DB transaction.
+                let has_remote = normalize_server_id(parsed.server_id.as_deref()).is_some();
+                if has_remote || svc.docker.is_some() {
+                    docker_login(
+                        &svc,
+                        &perms,
+                        &registry_url,
+                        &username,
+                        &parsed.password,
+                        parsed.server_id.as_deref(),
+                    )
+                    .await?;
+                }
 
                 let encrypted_pw = svc
                     .cipher
@@ -458,7 +535,6 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 let registry_id = generate_id();
                 let created_at = Utc::now().to_rfc3339();
 
-                let mut tx = svc.pool.begin().await.map_err(map_db_err)?;
                 let row = sqlx::query(&format!(
                     r#"
                     INSERT INTO "registry" (
@@ -478,24 +554,10 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 .bind(&created_at)
                 .bind(&parsed.registry_type)
                 .bind(&org_id)
-                .fetch_one(&mut *tx)
+                .fetch_one(&svc.pool)
                 .await
                 .map_err(map_db_err)?;
 
-                let has_remote = normalize_server_id(parsed.server_id.as_deref()).is_some();
-                if has_remote || svc.docker.is_some() {
-                    docker_login(
-                        &svc,
-                        &perms,
-                        &registry_url,
-                        &username,
-                        &parsed.password,
-                        parsed.server_id.as_deref(),
-                    )
-                    .await?;
-                }
-
-                tx.commit().await.map_err(map_db_err)?;
                 Ok(registry_row_to_json(&row))
             }
         });
@@ -623,7 +685,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
 
                 let next_url = if let Some(ref raw_url) = parsed.registry_url {
                     let u = validate_registry_url(raw_url)?;
-                    check_ssrf_registry_host(&u).await?;
+                    check_ssrf_registry_host_static(&u)?;
                     Some(u)
                 } else {
                     None
@@ -636,6 +698,36 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 }
 
                 let new_plaintext_pw = parsed.password.filter(|p| !p.is_empty());
+
+                // Perform external SSH/Docker login BEFORE writing to Postgres.
+                let has_remote = normalize_server_id(parsed.server_id.as_deref()).is_some();
+                if has_remote || svc.docker.is_some() {
+                    let effective_url = next_url
+                        .clone()
+                        .unwrap_or_else(|| existing.get::<String, _>("registryUrl"));
+                    let effective_user = next_username
+                        .clone()
+                        .unwrap_or_else(|| existing.get::<String, _>("username"));
+                    let effective_pw = match new_plaintext_pw {
+                        Some(ref pw) => pw.clone(),
+                        None => svc
+                            .cipher
+                            .decrypt(&existing.get::<String, _>("password"))
+                            .map_err(|_| {
+                                TrpcError::bad_request("Failed to decrypt stored registry password")
+                            })?,
+                    };
+                    docker_login(
+                        &svc,
+                        &perms,
+                        &effective_url,
+                        &effective_user,
+                        &effective_pw,
+                        parsed.server_id.as_deref(),
+                    )
+                    .await?;
+                }
+
                 let encrypted_pw = match new_plaintext_pw {
                     Some(ref pw) => Some(svc.cipher.encrypt(pw).map_err(|_| {
                         TrpcError::new(
@@ -649,7 +741,6 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 let update_image_prefix = parsed.image_prefix.is_some();
                 let image_prefix_val = parsed.image_prefix.flatten();
 
-                let mut tx = svc.pool.begin().await.map_err(map_db_err)?;
                 sqlx::query(
                     r#"
                     UPDATE "registry"
@@ -672,37 +763,10 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 .bind(image_prefix_val)
                 .bind(&parsed.registry_id)
                 .bind(&org_id)
-                .execute(&mut *tx)
+                .execute(&svc.pool)
                 .await
                 .map_err(map_db_err)?;
 
-                let has_remote = normalize_server_id(parsed.server_id.as_deref()).is_some();
-                if has_remote || svc.docker.is_some() {
-                    let effective_url = next_url
-                        .unwrap_or_else(|| existing.get::<String, _>("registryUrl"));
-                    let effective_user = next_username
-                        .unwrap_or_else(|| existing.get::<String, _>("username"));
-                    let effective_pw = match new_plaintext_pw {
-                        Some(pw) => pw,
-                        None => svc
-                            .cipher
-                            .decrypt(&existing.get::<String, _>("password"))
-                            .map_err(|_| {
-                                TrpcError::bad_request("Failed to decrypt stored registry password")
-                            })?,
-                    };
-                    docker_login(
-                        &svc,
-                        &perms,
-                        &effective_url,
-                        &effective_user,
-                        &effective_pw,
-                        parsed.server_id.as_deref(),
-                    )
-                    .await?;
-                }
-
-                tx.commit().await.map_err(map_db_err)?;
                 Ok(Value::Bool(true))
             }
         });
@@ -861,5 +925,80 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 Ok(Value::Bool(true))
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssrf_blocks_alibaba_metadata_nat64_and_non_canonical_ipv4() {
+        for blocked in [
+            "169.254.169.254",
+            "169.254.170.2",
+            "100.100.100.200",
+            "0.0.0.0",
+            "0.1.2.3",
+            "::",
+            "fe80::1",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+            "::ffff:100.100.100.200",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::100.100.100.200",
+            "64:ff9b:1::169.254.169.254",
+        ] {
+            let ip: IpAddr = blocked.parse().expect("valid IP literal");
+            assert!(is_blocked_ip(ip), "expected {blocked} to be blocked");
+        }
+
+        for allowed in [
+            "10.0.0.5",
+            "172.16.0.10",
+            "192.168.1.20",
+            "100.64.0.10",
+            "127.0.0.1",
+            "::1",
+            "64:ff9b::8.8.8.8",
+        ] {
+            let ip: IpAddr = allowed.parse().expect("valid IP literal");
+            assert!(!is_blocked_ip(ip), "expected {allowed} to be allowed");
+        }
+
+        for non_canonical in [
+            "2852039166",
+            "0xa9fea9fe",
+            "0xA9.0xFE.0xA9.0xFE",
+            "0251.0376.0251.0376",
+            "169.254.43518",
+            "127.1",
+        ] {
+            assert!(
+                is_non_canonical_numeric_ipv4(non_canonical),
+                "expected {non_canonical} to be flagged as non-canonical IPv4"
+            );
+        }
+
+        for canonical_or_domain in ["10.0.0.5", "100.64.0.10", "ghcr.io", "registry.example.com"] {
+            assert!(
+                !is_non_canonical_numeric_ipv4(canonical_or_domain),
+                "expected {canonical_or_domain} to not be flagged as non-canonical IPv4"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ssrf_dns_failure_fails_closed() {
+        let err = check_ssrf_registry_host("registry.nonexistent.invalid:5000")
+            .await
+            .expect_err("DNS failure must fail closed");
+        assert_eq!(err.code, TrpcErrorCode::BadRequest);
+        assert!(
+            err.message.to_ascii_lowercase().contains("resolve"),
+            "unexpected error message: {}",
+            err.message
+        );
     }
 }
