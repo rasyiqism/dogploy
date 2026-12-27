@@ -12,6 +12,7 @@ pub mod mounts;
 pub mod network;
 pub mod org;
 pub mod overview;
+pub mod patch;
 pub mod port;
 pub mod project;
 pub mod redirects;
@@ -56,6 +57,7 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     domain::register(&mut router, Arc::clone(&services));
     deployment::register(&mut router, Arc::clone(&services));
     rollback::register(&mut router, Arc::clone(&services));
+    patch::register(&mut router, Arc::clone(&services));
     settings::register(&mut router, Arc::clone(&services));
     overview::register(&mut router, services);
     router

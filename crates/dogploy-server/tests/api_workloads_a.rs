@@ -1722,7 +1722,538 @@ async fn run_all_tests(pool: PgPool, base_dir: PathBuf) {
     )
     .await;
 
+    test_patch_router(
+        &addr,
+        &pool,
+        &base_dir,
+        &owner_a.cookie,
+        &owner_b.cookie,
+        &member_a.cookie,
+    )
+    .await;
+
     handle.abort();
+}
+
+async fn test_patch_router(
+    addr: &str,
+    pool: &PgPool,
+    base_dir: &std::path::Path,
+    owner_a_cookie: &str,
+    owner_b_cookie: &str,
+    member_a_cookie: &str,
+) {
+    // Prepare a real local patch repo for app-a ("demo-app-a") with:
+    // - normal file src/index.ts
+    // - nested dir src/utils/helper.ts
+    // - symlink to an outside secret file
+    // - symlink loop pointing back to repo root
+    let repo_dir = base_dir
+        .join("patch-repos")
+        .join("application")
+        .join("demo-app-a");
+    std::fs::create_dir_all(repo_dir.join("src/utils")).expect("create repo dirs");
+    std::fs::write(repo_dir.join("src/index.ts"), "export const ok = true;\n")
+        .expect("write index.ts");
+    std::fs::write(
+        repo_dir.join("src/utils/helper.ts"),
+        "export const help = 1;\n",
+    )
+    .expect("write helper.ts");
+
+    let outside_secret = base_dir.join("outside-secret.txt");
+    std::fs::write(&outside_secret, "TOP_SECRET_OUTSIDE").expect("write outside secret");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_secret, repo_dir.join("leak.txt"))
+            .expect("create symlink escape file");
+        std::os::unix::fs::symlink(&repo_dir, repo_dir.join("loop-dir"))
+            .expect("create symlink loop dir");
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Path traversal, NUL, encoded traversal, leading slash rejections
+    // -------------------------------------------------------------------------
+    let bad_paths = [
+        "",
+        "../secret",
+        "src/../../secret",
+        "%2e%2e/secret",
+        "%2E%2E/secret",
+        "%2e./secret",
+        ".%2e/secret",
+        "/etc/passwd",
+        "src/bad\0file.ts",
+        "src\\..\\secret",
+    ];
+
+    for bad in bad_paths {
+        let res = trpc_mutation(
+            addr,
+            "patch.create",
+            json!({
+                "filePath": bad,
+                "content": "x",
+                "type": "update",
+                "applicationId": "app-a",
+            }),
+            owner_a_cookie,
+        )
+        .await;
+        assert_eq!(
+            res.trpc_error_code(),
+            "BAD_REQUEST",
+            "patch.create must reject {bad:?}, got {}",
+            res.text()
+        );
+
+        let res = trpc_query(
+            addr,
+            "patch.readRepoFile",
+            Some(json!({
+                "id": "app-a",
+                "type": "application",
+                "filePath": bad,
+            })),
+            owner_a_cookie,
+        )
+        .await;
+        assert_eq!(
+            res.trpc_error_code(),
+            "BAD_REQUEST",
+            "patch.readRepoFile must reject {bad:?}, got {}",
+            res.text()
+        );
+
+        let res = trpc_mutation(
+            addr,
+            "patch.saveFileAsPatch",
+            json!({
+                "id": "app-a",
+                "type": "application",
+                "filePath": bad,
+                "content": "x",
+            }),
+            owner_a_cookie,
+        )
+        .await;
+        assert_eq!(
+            res.trpc_error_code(),
+            "BAD_REQUEST",
+            "patch.saveFileAsPatch must reject {bad:?}, got {}",
+            res.text()
+        );
+
+        let res = trpc_mutation(
+            addr,
+            "patch.markFileForDeletion",
+            json!({
+                "id": "app-a",
+                "type": "application",
+                "filePath": bad,
+            }),
+            owner_a_cookie,
+        )
+        .await;
+        assert_eq!(
+            res.trpc_error_code(),
+            "BAD_REQUEST",
+            "patch.markFileForDeletion must reject {bad:?}, got {}",
+            res.text()
+        );
+
+        if !bad.is_empty() {
+            let res = trpc_query(
+                addr,
+                "patch.readRepoDirectories",
+                Some(json!({
+                    "id": "app-a",
+                    "type": "application",
+                    "repoPath": bad,
+                })),
+                owner_a_cookie,
+            )
+            .await;
+            assert_eq!(
+                res.trpc_error_code(),
+                "BAD_REQUEST",
+                "patch.readRepoDirectories must reject {bad:?}, got {}",
+                res.text()
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Symlink loop & symlink escape protection
+    // -------------------------------------------------------------------------
+    let res = trpc_query(
+        addr,
+        "patch.readRepoDirectories",
+        Some(json!({
+            "id": "app-a",
+            "type": "application",
+            "repoPath": "",
+        })),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(
+        res.status,
+        200,
+        "readRepoDirectories failed: {}",
+        res.text()
+    );
+    let tree_text = res.text();
+    assert!(tree_text.contains("index.ts"), "expected index.ts in {tree_text}");
+    assert!(tree_text.contains("helper.ts"), "expected helper.ts in {tree_text}");
+    #[cfg(unix)]
+    {
+        assert!(
+            !tree_text.contains("leak.txt"),
+            "symlink file must be skipped in directory traversal: {tree_text}"
+        );
+        assert!(
+            !tree_text.contains("loop-dir"),
+            "symlink dir must be skipped to prevent symlink loops: {tree_text}"
+        );
+
+        let res = trpc_query(
+            addr,
+            "patch.readRepoFile",
+            Some(json!({
+                "id": "app-a",
+                "type": "application",
+                "filePath": "leak.txt",
+            })),
+            owner_a_cookie,
+        )
+        .await;
+        assert_eq!(
+            res.trpc_error_code(),
+            "BAD_REQUEST",
+            "symlink escape readRepoFile must fail: {}",
+            res.text()
+        );
+        assert!(!res.text().contains("TOP_SECRET_OUTSIDE"));
+    }
+
+    // Valid repo file read
+    let res = trpc_query(
+        addr,
+        "patch.readRepoFile",
+        Some(json!({
+            "id": "app-a",
+            "type": "application",
+            "filePath": "src/index.ts",
+        })),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200, "readRepoFile failed: {}", res.text());
+    assert_eq!(res.trpc_data().as_str(), Some("export const ok = true;\n"));
+
+    // -------------------------------------------------------------------------
+    // 3. Cross-org isolation & RBAC
+    // -------------------------------------------------------------------------
+    assert_eq!(
+        trpc_mutation(
+            addr,
+            "patch.create",
+            json!({
+                "filePath": "a.txt",
+                "content": "hello",
+                "applicationId": "app-b",
+            }),
+            owner_a_cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        trpc_query(
+            addr,
+            "patch.byEntityId",
+            Some(json!({ "id": "app-b", "type": "application" })),
+            owner_a_cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        trpc_query(
+            addr,
+            "patch.readRepoDirectories",
+            Some(json!({ "id": "app-b", "type": "application", "repoPath": "" })),
+            owner_a_cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        trpc_query(
+            addr,
+            "patch.readRepoFile",
+            Some(json!({ "id": "app-b", "type": "application", "filePath": "README.md" })),
+            owner_a_cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        trpc_mutation(
+            addr,
+            "patch.ensureRepo",
+            json!({ "id": "app-b", "type": "application" }),
+            owner_a_cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        trpc_mutation(
+            addr,
+            "patch.cleanPatchRepos",
+            json!({ "serverId": "srv-b" }),
+            owner_a_cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "FORBIDDEN"
+    );
+
+    // Restricted member denied
+    assert_eq!(
+        trpc_query(
+            addr,
+            "patch.byEntityId",
+            Some(json!({ "id": "app-a", "type": "application" })),
+            member_a_cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        trpc_mutation(
+            addr,
+            "patch.cleanPatchRepos",
+            json!({}),
+            member_a_cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "FORBIDDEN"
+    );
+
+    // -------------------------------------------------------------------------
+    // 4. Full CRUD lifecycle
+    // -------------------------------------------------------------------------
+    let res = trpc_mutation(
+        addr,
+        "patch.create",
+        json!({
+            "filePath": "src/index.ts",
+            "content": "export const patched = true;\n",
+            "type": "update",
+            "applicationId": "app-a",
+        }),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200, "patch.create failed: {}", res.text());
+    let created = res.trpc_data();
+    let patch_id = created["patchId"].as_str().expect("patchId").to_owned();
+    assert_eq!(created["enabled"], Value::Bool(true));
+
+    // readRepoFile prefers saved patch content when present
+    let res = trpc_query(
+        addr,
+        "patch.readRepoFile",
+        Some(json!({
+            "id": "app-a",
+            "type": "application",
+            "filePath": "src/index.ts",
+        })),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.trpc_data().as_str(), Some("export const patched = true;\n"));
+
+    // Cross-org denied on one/update/toggleEnabled/delete
+    for (kind, path, payload) in [
+        ("q", "patch.one", json!({ "patchId": patch_id })),
+        ("m", "patch.update", json!({ "patchId": patch_id, "content": "hijack" })),
+        ("m", "patch.toggleEnabled", json!({ "patchId": patch_id, "enabled": false })),
+        ("m", "patch.delete", json!({ "patchId": patch_id })),
+    ] {
+        let r = if kind == "q" {
+            trpc_query(addr, path, Some(payload), owner_b_cookie).await
+        } else {
+            trpc_mutation(addr, path, payload, owner_b_cookie).await
+        };
+        assert_eq!(r.trpc_error_code(), "FORBIDDEN", "{path} cross-org must be FORBIDDEN");
+    }
+
+    // one
+    let res = trpc_query(
+        addr,
+        "patch.one",
+        Some(json!({ "patchId": patch_id })),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.trpc_data()["filePath"], "src/index.ts");
+
+    // byEntityId
+    let res = trpc_query(
+        addr,
+        "patch.byEntityId",
+        Some(json!({ "id": "app-a", "type": "application" })),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.trpc_data().as_array().expect("arr").len(), 1);
+
+    // toggleEnabled
+    let res = trpc_mutation(
+        addr,
+        "patch.toggleEnabled",
+        json!({ "patchId": patch_id, "enabled": false }),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.trpc_data()["enabled"], Value::Bool(false));
+
+    // update (reject traversal too, normalize trailing newline)
+    assert_eq!(
+        trpc_mutation(
+            addr,
+            "patch.update",
+            json!({ "patchId": patch_id, "filePath": "../escape.ts" }),
+            owner_a_cookie,
+        )
+        .await
+        .trpc_error_code(),
+        "BAD_REQUEST"
+    );
+    let res = trpc_mutation(
+        addr,
+        "patch.update",
+        json!({ "patchId": patch_id, "content": "export const v2 = true;" }),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.trpc_data()["content"], "export const v2 = true;\n");
+
+    // saveFileAsPatch (create new + update existing)
+    let res = trpc_mutation(
+        addr,
+        "patch.saveFileAsPatch",
+        json!({
+            "id": "app-a",
+            "type": "application",
+            "filePath": "src/new.ts",
+            "content": "export const created = 1;",
+            "patchType": "create",
+        }),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200, "saveFileAsPatch create failed: {}", res.text());
+    let saved_id = res.trpc_data()["patchId"].as_str().expect("saved patchId").to_owned();
+
+    let res = trpc_mutation(
+        addr,
+        "patch.saveFileAsPatch",
+        json!({
+            "id": "app-a",
+            "type": "application",
+            "filePath": "src/new.ts",
+            "content": "export const created = 2;",
+            "patchType": "update",
+        }),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.trpc_data()["patchId"], saved_id);
+    assert_eq!(res.trpc_data()["type"], "update");
+
+    // markFileForDeletion
+    let res = trpc_mutation(
+        addr,
+        "patch.markFileForDeletion",
+        json!({
+            "id": "app-a",
+            "type": "application",
+            "filePath": "src/obsolete.ts",
+        }),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200, "markFileForDeletion failed: {}", res.text());
+    assert_eq!(res.trpc_data()["type"], "delete");
+    let del_mark_id = res.trpc_data()["patchId"].as_str().expect("del_mark_id").to_owned();
+
+    // readRepoFile on delete patch returns fallback message when absent from repo
+    let res = trpc_query(
+        addr,
+        "patch.readRepoFile",
+        Some(json!({
+            "id": "app-a",
+            "type": "application",
+            "filePath": "src/obsolete.ts",
+        })),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(
+        res.trpc_data().as_str(),
+        Some("(File not found in repo - will be removed if it exists)")
+    );
+
+    // delete
+    for id in [&patch_id, &saved_id, &del_mark_id] {
+        let res = trpc_mutation(
+            addr,
+            "patch.delete",
+            json!({ "patchId": id }),
+            owner_a_cookie,
+        )
+        .await;
+        assert_eq!(res.status, 200, "patch.delete failed: {}", res.text());
+    }
+    let count: i64 = sqlx::query_scalar(
+        r#"SELECT count(*) FROM "patch" WHERE "applicationId" = 'app-a'"#,
+    )
+    .fetch_one(pool)
+    .await
+    .expect("count patches");
+    assert_eq!(count, 0);
+
+    // cleanPatchRepos removes local repos inside base_dir/patch-repos
+    let res = trpc_mutation(
+        addr,
+        "patch.cleanPatchRepos",
+        json!({}),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.trpc_data(), Value::Bool(true));
+    assert!(!repo_dir.exists(), "cleanPatchRepos should remove repo dir");
 }
 
 async fn test_deployment_and_rollback(
