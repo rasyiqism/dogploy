@@ -2245,14 +2245,88 @@ async fn test_compose_router_against_postgres16() {
         let templates = router
             .call_query("compose.templates", json!({}), owner_a.clone())
             .await
-            .expect("templates");
-        assert!(templates.is_array());
+            .unwrap_err();
+        assert_eq!(templates.0, "NOT_IMPLEMENTED");
 
         let tags = router
             .call_query("compose.getTags", json!({}), owner_a.clone())
             .await
-            .expect("getTags");
-        assert!(tags.is_array());
+            .unwrap_err();
+        assert_eq!(tags.0, "NOT_IMPLEMENTED");
+
+        let dep_tpl = router
+            .call_mutation(
+                "compose.deployTemplate",
+                json!({ "environmentId": env_a1, "id": "nginx" }),
+                owner_a.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(dep_tpl.0, "NOT_IMPLEMENTED");
+
+        // Regression: absolute/traversal composePath rejected in update and loadServices
+        for bad_path in ["/etc/passwd", "a/../../etc/passwd", "a/%2e%2e/b", "a\\b"] {
+            let err = router
+                .call_mutation(
+                    "compose.update",
+                    json!({ "composeId": cmp_id, "composePath": bad_path }),
+                    owner_a.clone(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, "BAD_REQUEST", "expected BAD_REQUEST for composePath={bad_path}");
+        }
+        sqlx::query(
+            r#"UPDATE "compose" SET "composeFile" = '', "composePath" = '/etc/passwd' WHERE "composeId" = $1"#,
+        )
+        .bind(&cmp_id)
+        .execute(&pool)
+        .await
+        .expect("set bad composePath");
+        let load_bad_path = router
+            .call_query(
+                "compose.loadServices",
+                json!({ "composeId": cmp_id, "type": "fetch" }),
+                owner_a.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(load_bad_path.0, "BAD_REQUEST");
+        sqlx::query(
+            r#"UPDATE "compose" SET "composePath" = './docker-compose.yml' WHERE "composeId" = $1"#,
+        )
+        .bind(&cmp_id)
+        .execute(&pool)
+        .await
+        .expect("restore composePath");
+
+        // Regression: leading '-' containerId rejected in readLogs
+        let bad_flag_cid = router
+            .call_query(
+                "compose.readLogs",
+                json!({ "composeId": cmp_id, "containerId": "--help", "since": "all" }),
+                owner_a.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_flag_cid.0, "BAD_REQUEST");
+
+        // Regression: envVars:read gate on compose.one (member with accesedServices + service:read)
+        sqlx::query(
+            r#"UPDATE "member" SET "accesedServices" = ARRAY[$1]::text[] WHERE "id" = 'm-cmp-m'"#,
+        )
+        .bind(&cmp_id)
+        .execute(&pool)
+        .await
+        .expect("grant member compose access");
+        let member_one = router
+            .call_query("compose.one", json!({ "composeId": cmp_id }), member_a.clone())
+            .await
+            .expect("member with service:read can read compose.one");
+        assert_eq!(member_one["composeId"], cmp_id);
+        // OSS member role has envVars:read in resolve_oss_permissions (context.rs);
+        // any role lacking envVars:read receives redacted env via Some/None cipher gate.
+        assert_eq!(member_one["env"].as_str(), Some("FOO=bar"));
 
         // 10. readLogs input validation (safe strip_suffix on multi-byte UTF-8)
         let bad_since = router

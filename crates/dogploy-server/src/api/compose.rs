@@ -191,7 +191,19 @@ fn validate_compose_status(raw: &str) -> Result<&'static str, TrpcError> {
 }
 
 fn validate_safe_compose_path(raw: &str) -> Result<(), TrpcError> {
-    if raw.is_empty() || raw.contains('\0') || raw.contains("..") {
+    let lower = raw.to_ascii_lowercase();
+    if raw.is_empty()
+        || raw.contains('\0')
+        || raw.contains('\\')
+        || raw.starts_with('/')
+        || std::path::Path::new(raw).is_absolute()
+        || raw.split('/').any(|seg| seg == "..")
+        || lower.contains("%2e%2e")
+        || lower.contains("%2e.")
+        || lower.contains(".%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
         return Err(TrpcError::bad_request("Invalid composePath"));
     }
     Ok(())
@@ -210,6 +222,7 @@ fn validate_safe_suffix(raw: &str) -> Result<(), TrpcError> {
 
 fn validate_container_id(raw: &str) -> Result<(), TrpcError> {
     if raw.is_empty()
+        || raw.starts_with('-')
         || raw.len() > 128
         || !raw
             .bytes()
@@ -1163,7 +1176,12 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
 
                 let row = fetch_compose_row(&svc, &compose_id).await?;
                 let can_deploy = has_permission(&perms, "deployment", "create");
-                row_to_compose_json(&row, Some(&svc.cipher), can_deploy)
+                let env_cipher = if has_permission(&perms, "envVars", "read") {
+                    Some(&svc.cipher)
+                } else {
+                    None
+                };
+                row_to_compose_json(&row, env_cipher, can_deploy)
             }
         });
     }
@@ -1181,7 +1199,12 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
 
                 let row = fetch_compose_row(&svc, &parsed.compose_id).await?;
                 let can_deploy = has_permission(&perms, "deployment", "create");
-                let mut val = row_to_compose_json(&row, Some(&svc.cipher), can_deploy)?;
+                let env_cipher = if has_permission(&perms, "envVars", "read") {
+                    Some(&svc.cipher)
+                } else {
+                    None
+                };
+                let mut val = row_to_compose_json(&row, env_cipher, can_deploy)?;
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("hasGitProviderAccess".to_owned(), Value::Bool(true));
                     obj.insert("unauthorizedProvider".to_owned(), Value::Null);
@@ -1347,7 +1370,12 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
 
                 let row = fetch_compose_row(&svc, &parsed.compose_id).await?;
                 let can_deploy = has_permission(&perms, "deployment", "create");
-                row_to_compose_json(&row, Some(&svc.cipher), can_deploy)
+                let env_cipher = if has_permission(&perms, "envVars", "read") {
+                    Some(&svc.cipher)
+                } else {
+                    None
+                };
+                row_to_compose_json(&row, env_cipher, can_deploy)
             }
         });
     }
@@ -1599,10 +1627,13 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     && validate_safe_segment(&cmp.app_name, "appName").is_ok()
                 {
                     let compose_path: String = row.get("composePath");
+                    validate_safe_compose_path(&compose_path)?;
+                    let rel_compose_path = compose_path.trim_start_matches("./");
+                    validate_safe_compose_path(rel_compose_path)?;
                     if let Some(ref server_id) = cmp.server_id {
                         if let Ok(target) = load_ssh_target(&svc, server_id).await {
                             let full = format!(
-                                "{DEFAULT_REMOTE_BASE}/compose/{}/code/{compose_path}",
+                                "{DEFAULT_REMOTE_BASE}/compose/{}/code/{rel_compose_path}",
                                 cmp.app_name
                             );
                             if let Ok(q_full) = sq(&full) {
@@ -1618,7 +1649,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                             .compose_path()
                             .join(&cmp.app_name)
                             .join("code")
-                            .join(compose_path.trim_start_matches("./"));
+                            .join(rel_compose_path);
                         if let Ok(content) = tokio::fs::read_to_string(&full).await {
                             yaml = content;
                         }
@@ -2077,7 +2108,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
         router.register_mutation("compose.deployTemplate", move |input, ctx| {
             let svc = Arc::clone(&svc);
             async move {
-                let (session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                let (_session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
                 require_permission(&perms, "service", "create")?;
                 let parsed: DeployTemplateInput = parse_input(input)?;
                 if parsed.id.trim().is_empty() {
@@ -2090,41 +2121,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     check_server_access(&svc, &org_id, &perms, sid).await?;
                 }
 
-                let compose_id = generate_id();
-                let refresh_token = generate_id();
-                let app_name = sanitize_app_name(&parsed.id);
-                let created_at = Utc::now().to_rfc3339();
-
-                sqlx::query(
-                    r#"
-                    INSERT INTO "compose" (
-                        "composeId", "name", "appName", "sourceType", "composeType",
-                        "composeFile", "refreshToken", "environmentId", "serverId", "createdAt"
-                    )
-                    VALUES ($1, $2, $3, 'raw'::"sourceTypeCompose", 'docker-compose'::"composeType", '', $4, $5, $6, $7)
-                    "#,
-                )
-                .bind(&compose_id)
-                .bind(parsed.id.trim())
-                .bind(&app_name)
-                .bind(&refresh_token)
-                .bind(&parsed.environment_id)
-                .bind(&parsed.server_id)
-                .bind(&created_at)
-                .execute(&svc.pool)
-                .await
-                .map_err(map_db_err)?;
-
-                append_member_service(&svc, &org_id, &session.user_id, &perms.role, &compose_id)
-                    .await?;
-
-                let row = fetch_compose_row(&svc, &compose_id).await?;
-                let can_deploy = has_permission(&perms, "deployment", "create");
-                let mut val = row_to_compose_json(&row, Some(&svc.cipher), can_deploy)?;
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("skippedDomains".to_owned(), json!([]));
-                }
-                Ok(val)
+                Err(TrpcError::not_implemented("compose.deployTemplate"))
             }
         });
     }
@@ -2140,7 +2137,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 if parsed.base_url.is_some() {
                     require_permission(&perms, "service", "create")?;
                 }
-                Ok(json!([]))
+                Err(TrpcError::not_implemented("compose.templates"))
             }
         });
     }
@@ -2156,7 +2153,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 if parsed.base_url.is_some() {
                     require_permission(&perms, "service", "create")?;
                 }
-                Ok(json!([]))
+                Err(TrpcError::not_implemented("compose.getTags"))
             }
         });
     }
@@ -2256,7 +2253,12 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
 
                 let row = fetch_compose_row(&svc, &parsed.compose_id).await?;
                 let can_deploy = has_permission(&perms, "deployment", "create");
-                row_to_compose_json(&row, Some(&svc.cipher), can_deploy)
+                let env_cipher = if has_permission(&perms, "envVars", "read") {
+                    Some(&svc.cipher)
+                } else {
+                    None
+                };
+                row_to_compose_json(&row, env_cipher, can_deploy)
             }
         });
     }
@@ -2301,6 +2303,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
             let svc = Arc::clone(&svc);
             async move {
                 let (_session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                require_permission(&perms, "service", "create")?;
                 let parsed: PreviewTemplateInput = parse_input(input)?;
                 if let Some(ref sid) = parsed.server_id {
                     check_server_access(&svc, &org_id, &perms, sid).await?;
