@@ -848,7 +848,7 @@ async fn settings_batch2_exclusions_rbac_persistence_confinement_and_ssh() {
     let q_resp = trpc_mutation(&addr, "settings.cleanAllDeploymentQueue", None, &owner_cookie).await;
     assert_eq!(q_resp.status, 200, "{}", q_resp.text());
 
-    // toggleDashboard (disable requires no port 8080 check)
+    // toggleDashboard returns honest 501 NOT_IMPLEMENTED after authz/checks
     let dash_resp = trpc_mutation(
         &addr,
         "settings.toggleDashboard",
@@ -856,7 +856,30 @@ async fn settings_batch2_exclusions_rbac_persistence_confinement_and_ssh() {
         &owner_cookie,
     )
     .await;
-    assert_eq!(dash_resp.status, 200, "{}", dash_resp.text());
+    assert_eq!(dash_resp.status, 501, "{}", dash_resp.text());
+    assert_eq!(dash_resp.trpc_error_code(), "NOT_IMPLEMENTED");
+
+    // updateTraefikPorts returns honest 501 NOT_IMPLEMENTED after validation
+    let ports_resp = trpc_mutation(
+        &addr,
+        "settings.updateTraefikPorts",
+        Some(json!({ "additionalPorts": [] })),
+        &owner_cookie,
+    )
+    .await;
+    assert_eq!(ports_resp.status, 501, "{}", ports_resp.text());
+    assert_eq!(ports_resp.trpc_error_code(), "NOT_IMPLEMENTED");
+
+    // fixCertificateConflicts returns honest 501 NOT_IMPLEMENTED after validation
+    let cert_resp = trpc_mutation(
+        &addr,
+        "settings.fixCertificateConflicts",
+        Some(json!({ "hosts": ["app.example.com"] })),
+        &owner_cookie,
+    )
+    .await;
+    assert_eq!(cert_resp.status, 501, "{}", cert_resp.text());
+    assert_eq!(cert_resp.trpc_error_code(), "NOT_IMPLEMENTED");
 
     // togglePanelPort refuses disabling when not accessed via panel host
     let pp_bad = trpc_mutation_with_host(

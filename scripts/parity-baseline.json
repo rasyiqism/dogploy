@@ -18,7 +18,7 @@
   "summary": {
     "total_oss_routers": 58,
     "total_oss_procedures": 669,
-    "total_implemented_procedures": 220,
+    "total_implemented_procedures": 225,
     "proprietary_leaks": 0,
     "by_kind": {
       "mutation": 401,
@@ -866,7 +866,7 @@
     "docker": {
       "file": "docker.ts",
       "procedure_count": 18,
-      "implemented_count": 13,
+      "implemented_count": 18,
       "procedures": {
         "deleteContainerFile": {
           "kind": "mutation",
@@ -916,7 +916,7 @@
         "killContainer": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "listContainerFiles": {
           "kind": "query",
@@ -931,22 +931,22 @@
         "removeContainer": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "restartContainer": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "startContainer": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "stopContainer": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "uploadFileToContainer": {
           "kind": "mutation",

@@ -1816,7 +1816,9 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 }
                 let _target =
                     authorize_optional_server(&svc, &perms, input.server_id.as_deref()).await?;
-                Ok(json!([]))
+                Err(TrpcError::not_implemented(
+                    "settings.fixCertificateConflicts",
+                ))
             }
         });
     }
@@ -1828,7 +1830,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
             let svc = Arc::clone(&svc);
             async move {
                 let _ = require_admin_org_ctx(&svc, &ctx).await?;
-                let _ = run_local_docker(&["service", "update", "--force", "dokploy"], None).await;
+                run_local_docker(&["service", "update", "--force", "dokploy"], None).await?;
                 Ok(json!(true))
             }
         });
@@ -1851,7 +1853,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 if let Some(ssh) = target.as_ref() {
                     let _ = run_remote_cmd(&svc, ssh, "docker restart dokploy-traefik").await?;
                 } else {
-                    let _ = run_local_docker(&["restart", "dokploy-traefik"], None).await;
+                    run_local_docker(&["restart", "dokploy-traefik"], None).await?;
                 }
                 Ok(json!(true))
             }
@@ -1913,8 +1915,9 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                         "command -v nvidia-ctk >/dev/null 2>&1 && nvidia-ctk runtime configure --runtime=docker || true",
                     )
                     .await?;
+                    return Ok(json!({ "success": true }));
                 }
-                Ok(json!({ "success": true }))
+                Err(TrpcError::not_implemented("settings.setupGPU"))
             }
         });
     }
@@ -1961,7 +1964,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                         }
                     }
                 }
-                Ok(json!(true))
+                Err(TrpcError::not_implemented("settings.toggleDashboard"))
             }
         });
     }
@@ -2004,11 +2007,11 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 } else {
                     "--publish-rm"
                 };
-                let _ = run_local_docker(
+                run_local_docker(
                     &["service", "update", flag, "published=3000,target=3000", "dokploy"],
                     None,
                 )
-                .await;
+                .await?;
                 Ok(json!(true))
             }
         });
@@ -2317,7 +2320,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 }
                 let _target =
                     authorize_optional_server(&svc, &perms, input.server_id.as_deref()).await?;
-                Ok(json!(true))
+                Err(TrpcError::not_implemented("settings.updateTraefikPorts"))
             }
         });
     }

@@ -1,7 +1,8 @@
 //! Port of upstream `docker` tRPC router (18 procedures).
 
+use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration as StdDuration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -11,13 +12,16 @@ use dogploy_trpc::{TrpcError, TrpcRouter};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::Row;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::api::context::{parse_input, require_permission, AppServices};
 use crate::api::docker_resources::{
-    authorize_docker, internal_err, quote_arg, run_local_docker, run_local_docker_bytes,
-    run_remote_cmd, run_remote_cmd_with_stdin, sanitize_error_message, CONTAINER_FILE_SIZE_LIMIT,
+    authorize_docker, internal_err, quote_arg, run_local_docker, run_remote_cmd,
+    run_remote_cmd_with_stdin, sanitize_error_message, CONTAINER_FILE_SIZE_LIMIT,
 };
+
+const LOCAL_READ_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 
 const MAX_UPLOAD_SIZE_BYTES: usize = 10 * 1024 * 1024;
 const STACK_TASK_DIVIDER: &str = "__DOKPLOY_DIVIDER__";
@@ -1042,25 +1046,81 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
         });
     }
 
-    // 9–13. Lifecycle mutations
-    for (proc_name, subcmd) in [
-        ("docker.startContainer", &["container", "start"][..]),
-        ("docker.stopContainer", &["container", "stop"][..]),
-        ("docker.restartContainer", &["container", "restart"][..]),
-        ("docker.killContainer", &["container", "kill"][..]),
-        ("docker.removeContainer", &["rm", "-f"][..]),
-    ] {
+    // 9. docker.startContainer
+    {
         let svc = Arc::clone(&services);
-        let subcmd: Vec<&'static str> = subcmd.to_vec();
-        router.register_mutation(proc_name, move |input, ctx| {
+        router.register_mutation("docker.startContainer", move |input, ctx| {
             let svc = Arc::clone(&svc);
-            let subcmd = subcmd.clone();
             async move {
                 let parsed: ContainerIdInput = parse_input(input)?;
                 validate_identifier(&parsed.container_id, "container id")?;
                 let (_session, _perms, target) =
                     authorize_docker(&svc, &ctx, parsed.server_id.as_deref()).await?;
-                run_lifecycle_cmd(&svc, target.as_ref(), &parsed.container_id, &subcmd).await?;
+                run_lifecycle_cmd(&svc, target.as_ref(), &parsed.container_id, &["container", "start"]).await?;
+                Ok(Value::Null)
+            }
+        });
+    }
+
+    // 10. docker.stopContainer
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("docker.stopContainer", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let parsed: ContainerIdInput = parse_input(input)?;
+                validate_identifier(&parsed.container_id, "container id")?;
+                let (_session, _perms, target) =
+                    authorize_docker(&svc, &ctx, parsed.server_id.as_deref()).await?;
+                run_lifecycle_cmd(&svc, target.as_ref(), &parsed.container_id, &["container", "stop"]).await?;
+                Ok(Value::Null)
+            }
+        });
+    }
+
+    // 11. docker.restartContainer
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("docker.restartContainer", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let parsed: ContainerIdInput = parse_input(input)?;
+                validate_identifier(&parsed.container_id, "container id")?;
+                let (_session, _perms, target) =
+                    authorize_docker(&svc, &ctx, parsed.server_id.as_deref()).await?;
+                run_lifecycle_cmd(&svc, target.as_ref(), &parsed.container_id, &["container", "restart"]).await?;
+                Ok(Value::Null)
+            }
+        });
+    }
+
+    // 12. docker.killContainer
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("docker.killContainer", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let parsed: ContainerIdInput = parse_input(input)?;
+                validate_identifier(&parsed.container_id, "container id")?;
+                let (_session, _perms, target) =
+                    authorize_docker(&svc, &ctx, parsed.server_id.as_deref()).await?;
+                run_lifecycle_cmd(&svc, target.as_ref(), &parsed.container_id, &["container", "kill"]).await?;
+                Ok(Value::Null)
+            }
+        });
+    }
+
+    // 13. docker.removeContainer
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("docker.removeContainer", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let parsed: ContainerIdInput = parse_input(input)?;
+                validate_identifier(&parsed.container_id, "container id")?;
+                let (_session, _perms, target) =
+                    authorize_docker(&svc, &ctx, parsed.server_id.as_deref()).await?;
+                run_lifecycle_cmd(&svc, target.as_ref(), &parsed.container_id, &["rm", "-f"]).await?;
                 Ok(Value::Null)
             }
         });
@@ -1147,16 +1207,60 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                         })?
                     }
                     None => {
-                        let (bytes, _) = run_local_docker_bytes(
-                            &["exec", &parsed.container_id, "cat", &parsed.path],
-                            None,
-                        )
-                        .await?;
-                        if bytes.len() > CONTAINER_FILE_SIZE_LIMIT + 1 {
-                            bytes[..CONTAINER_FILE_SIZE_LIMIT + 1].to_vec()
-                        } else {
-                            bytes
+                        let limit = (CONTAINER_FILE_SIZE_LIMIT + 1) as u64;
+                        let mut child = Command::new("docker")
+                            .args(["exec", &parsed.container_id, "cat", &parsed.path])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped())
+                            .kill_on_drop(true)
+                            .spawn()
+                            .map_err(|err| {
+                                internal_err(format!("Failed to execute docker: {err}"))
+                            })?;
+                        let stdout_pipe = child
+                            .stdout
+                            .take()
+                            .ok_or_else(|| internal_err("Failed to capture docker stdout"))?;
+                        let stderr_pipe = child.stderr.take();
+                        let read_res = tokio::time::timeout(LOCAL_READ_TIMEOUT, async {
+                            let mut buf = Vec::new();
+                            stdout_pipe
+                                .take(limit)
+                                .read_to_end(&mut buf)
+                                .await
+                                .map_err(|err| {
+                                    internal_err(format!("Failed to read docker stdout: {err}"))
+                                })?;
+                            let status = if buf.len() as u64 >= limit {
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                                None
+                            } else {
+                                Some(child.wait().await.map_err(|err| {
+                                    internal_err(format!("Failed waiting for docker: {err}"))
+                                })?)
+                            };
+                            let mut stderr_buf = Vec::new();
+                            if let Some(se) = stderr_pipe {
+                                let _ = se.take(8192).read_to_end(&mut stderr_buf).await;
+                            }
+                            Ok::<_, TrpcError>((buf, status, stderr_buf))
+                        })
+                        .await
+                        .map_err(|_| internal_err("Docker command timed out"))??;
+                        let (bytes, status, stderr_buf) = read_res;
+                        if let Some(st) = status {
+                            if !st.success() {
+                                let code = st.code().unwrap_or(-1);
+                                let stderr = String::from_utf8_lossy(&stderr_buf);
+                                return Err(internal_err(sanitize_error_message(&format!(
+                                    "Docker command failed (exit {code}): {}",
+                                    stderr.trim()
+                                ))));
+                            }
                         }
+                        bytes
                     }
                 };
 
