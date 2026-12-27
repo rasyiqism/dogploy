@@ -7,5 +7,5 @@ pub mod superjson;
 
 pub use error::{TrpcError, TrpcErrorCode};
 pub use protocol::ProcedureKind;
-pub use router::{TrpcContext, TrpcRouter};
+pub use router::{TrpcContext, TrpcOutput, TrpcRouter};
 pub use superjson::{SuperJsonValue, SuperValue};

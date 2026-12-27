@@ -15,7 +15,7 @@ use crate::cookie::{
     build_clear_session_cookie, build_set_session_cookie, extract_cookie_value, validate_secret,
     verify_signed_cookie, SESSION_COOKIE_NAME,
 };
-use crate::password::{is_strong_password, STRONG_PASSWORD_MESSAGE};
+use crate::password::{is_strong_password, MAX_PASSWORD_BYTES, STRONG_PASSWORD_MESSAGE};
 use crate::store::{
     delete_session_by_token, find_session_by_token, list_user_organizations,
     set_active_organization, sign_in_with_email, sign_up_first_owner, ResolvedSessionRecord,
@@ -100,6 +100,11 @@ fn map_auth_error(err: AuthError) -> Response {
         AuthError::Forbidden => {
             error_response(StatusCode::FORBIDDEN, "FORBIDDEN", "You do not have access to this organization")
         }
+        AuthError::PasswordTooLong => error_response(
+            StatusCode::BAD_REQUEST,
+            "PASSWORD_TOO_LONG",
+            "Password must be at most 72 bytes",
+        ),
         AuthError::PasswordHash | AuthError::Db(_) => {
             tracing::error!(error = %err, "auth operation failed");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Authentication request failed")
@@ -107,10 +112,23 @@ fn map_auth_error(err: AuthError) -> Response {
     }
 }
 
-fn normalize_email(raw: &str) -> Option<String> {
+pub fn normalize_email(raw: &str) -> Option<String> {
     let email = raw.trim().to_ascii_lowercase();
+    if email.contains(char::is_whitespace) {
+        return None;
+    }
     let (local, domain) = email.split_once('@')?;
-    if local.is_empty() || domain.is_empty() || !domain.contains('.') || email.contains(char::is_whitespace) {
+    if domain.contains('@')
+        || local.is_empty()
+        || domain.is_empty()
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+        || !domain.contains('.')
+    {
         return None;
     }
     Some(email)
@@ -155,11 +173,11 @@ async fn resolve_cookie_session(
     state: &AuthState,
     headers: &HeaderMap,
 ) -> Result<Option<ResolvedSessionRecord>, AuthError> {
-    validate_secret(&state.secret)?;
+    validate_secret(state.secret())?;
     let Some(raw_cookie) = extract_cookie_value(headers, SESSION_COOKIE_NAME) else {
         return Ok(None);
     };
-    let Some(token) = verify_signed_cookie(raw_cookie, &state.secret) else {
+    let Some(token) = verify_signed_cookie(raw_cookie, state.secret()) else {
         return Ok(None);
     };
     find_session_by_token(&state.pool, &token).await
@@ -186,7 +204,7 @@ async fn sign_in_email(
     headers: HeaderMap,
     Json(body): Json<SignInEmailRequest>,
 ) -> Response {
-    if let Err(err) = validate_secret(&state.secret) {
+    if let Err(err) = validate_secret(state.secret()) {
         return map_auth_error(err);
     }
     let Some(email) = normalize_email(&body.email) else {
@@ -202,7 +220,7 @@ async fn sign_in_email(
 
     match sign_in_with_email(&state.pool, &email, body.password, ip.as_deref(), ua.as_deref()).await {
         Ok(created) => {
-            let cookie = build_set_session_cookie(&created.token, &state.secret, state.secure_cookies);
+            let cookie = build_set_session_cookie(&created.token, state.secret(), state.secure_cookies);
             let res = (
                 StatusCode::OK,
                 Json(json!({
@@ -224,7 +242,7 @@ async fn sign_up_email(
     headers: HeaderMap,
     Json(body): Json<SignUpEmailRequest>,
 ) -> Response {
-    if let Err(err) = validate_secret(&state.secret) {
+    if let Err(err) = validate_secret(state.secret()) {
         return map_auth_error(err);
     }
     let Some(email) = normalize_email(&body.email) else {
@@ -233,6 +251,13 @@ async fn sign_up_email(
     let name = body.name.trim();
     if name.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "INVALID_NAME", "First name is required");
+    }
+    if body.password.len() > MAX_PASSWORD_BYTES {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "PASSWORD_TOO_LONG",
+            "Password must be at most 72 bytes",
+        );
     }
     if !is_strong_password(&body.password) {
         return error_response(
@@ -259,7 +284,7 @@ async fn sign_up_email(
     .await
     {
         Ok(created) => {
-            let cookie = build_set_session_cookie(&created.token, &state.secret, state.secure_cookies);
+            let cookie = build_set_session_cookie(&created.token, state.secret(), state.secure_cookies);
             let res = (
                 StatusCode::OK,
                 Json(json!({
@@ -275,11 +300,11 @@ async fn sign_up_email(
 }
 
 async fn sign_out(State(state): State<Arc<AuthState>>, headers: HeaderMap) -> Response {
-    if let Err(err) = validate_secret(&state.secret) {
+    if let Err(err) = validate_secret(state.secret()) {
         return map_auth_error(err);
     }
     if let Some(raw_cookie) = extract_cookie_value(&headers, SESSION_COOKIE_NAME) {
-        if let Some(token) = verify_signed_cookie(raw_cookie, &state.secret) {
+        if let Some(token) = verify_signed_cookie(raw_cookie, state.secret()) {
             if let Err(err) = delete_session_by_token(&state.pool, &token).await {
                 return map_auth_error(err);
             }

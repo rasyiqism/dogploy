@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use serde_json::{json, Map, Value};
 
 use crate::error::{TrpcError, TrpcErrorCode};
-use crate::superjson::SuperJsonValue;
+use crate::router::TrpcOutput;
+use crate::superjson::{SuperJsonValue, SuperValue};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcedureKind {
@@ -215,9 +216,20 @@ pub fn encode_single_result(result: &Result<Value, TrpcError>) -> Value {
     }
 }
 
+pub fn encode_single_result_output(result: &Result<TrpcOutput, TrpcError>) -> Value {
+    match result {
+        Ok(data) => json!({
+            "result": {
+                "data": data.to_envelope()
+            }
+        }),
+        Err(err) => err.to_wire_json(),
+    }
+}
+
 /// Computes the aggregate HTTP status code for a batch response per tRPC v11 `getHTTPStatusCode`.
 /// Returns the shared status if every item matches, or `207 Multi-Status` when mixed.
-pub fn batch_http_status(results: &[Result<Value, TrpcError>]) -> StatusCode {
+pub fn batch_http_status<T>(results: &[Result<T, TrpcError>]) -> StatusCode {
     let mut first: Option<u16> = None;
     for res in results {
         let code = match res {
@@ -254,12 +266,39 @@ pub fn encode_batch_stream_head(count: usize) -> String {
 /// Uses `PROMISE_STATUS_FULFILLED` (0) for both outcomes because `resolveResponse.ts`
 /// wraps procedure errors as `{ error: shape }` inside the resolved batch response entry.
 pub fn encode_batch_stream_chunk(idx: usize, result: &Result<Value, TrpcError>) -> String {
-    let payload = match result {
-        Ok(data) => json!({ "result": { "data": data } }),
-        Err(err) => json!({ "error": err.to_error_shape() }),
+    let output_result = result.as_ref().map(|v| TrpcOutput::Json(v.clone())).map_err(Clone::clone);
+    encode_batch_stream_chunk_output(idx, &output_result)
+}
+
+/// Same as [`encode_batch_stream_chunk`], preserving [`SuperValue`] type metadata in `meta.values`.
+pub fn encode_batch_stream_chunk_output(
+    idx: usize,
+    result: &Result<TrpcOutput, TrpcError>,
+) -> String {
+    let wrapped = match result {
+        Ok(TrpcOutput::Super(data)) => {
+            let mut result_obj = BTreeMap::new();
+            result_obj.insert("data".to_string(), data.clone());
+            let mut payload_obj = BTreeMap::new();
+            payload_obj.insert("result".to_string(), SuperValue::Object(result_obj));
+            SuperValue::Array(vec![
+                SuperValue::Number(idx.into()),
+                SuperValue::Number(0.into()),
+                SuperValue::Array(vec![SuperValue::Array(vec![SuperValue::Object(payload_obj)])]),
+            ])
+            .to_envelope()
+        }
+        Ok(TrpcOutput::Json(data)) => {
+            let payload = json!({ "result": { "data": data } });
+            let chunk = json!([idx, 0, [[payload]]]);
+            SuperJsonValue::serialize(&chunk, None)
+        }
+        Err(err) => {
+            let payload = json!({ "error": err.to_error_shape() });
+            let chunk = json!([idx, 0, [[payload]]]);
+            SuperJsonValue::serialize(&chunk, None)
+        }
     };
-    let chunk = json!([idx, 0, [[payload]]]);
-    let wrapped = SuperJsonValue::serialize(&chunk, None);
     let mut line = serde_json::to_string(&wrapped).unwrap_or_else(|_| {
         format!(
             r#"{{"json":[{idx},0,[[{{"error":{{"message":"serialization error","code":-32603,"data":{{"code":"INTERNAL_SERVER_ERROR","httpStatus":500}}}}}}]]]}}"#

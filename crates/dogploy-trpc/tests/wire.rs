@@ -657,3 +657,132 @@ fn test_superjson_rejects_exponential_referential_equality_bomb() {
         })
     ));
 }
+
+#[tokio::test]
+async fn test_trpc_super_output_preserves_date_metadata() {
+    use std::collections::BTreeMap;
+    use dogploy_trpc::TrpcOutput;
+
+    let mut router = TrpcRouter::new();
+    router.register_query_typed("project.timestamp", |_input, _ctx| async move {
+        let mut obj = BTreeMap::new();
+        obj.insert(
+            "createdAt".to_string(),
+            SuperValue::Date("2026-12-27T05:30:00.123Z".to_string()),
+        );
+        obj.insert(
+            "bigId".to_string(),
+            SuperValue::BigInt("9007199254740993".to_string()),
+        );
+        obj.insert(
+            "tags".to_string(),
+            SuperValue::Set(vec![SuperValue::String("rust".to_string())]),
+        );
+        obj.insert(
+            "kv".to_string(),
+            SuperValue::Map(vec![(
+                SuperValue::String("when".to_string()),
+                SuperValue::Date("2026-01-02T03:04:05.000Z".to_string()),
+            )]),
+        );
+        obj.insert("missing".to_string(), SuperValue::Undefined);
+        Ok(TrpcOutput::Super(SuperValue::Object(obj)))
+    });
+    router.register_mutation_typed("project.touch", |_input, _ctx| async move {
+        Ok(TrpcOutput::Super(SuperValue::Date(
+            "2026-12-27T06:00:00.000Z".to_string(),
+        )))
+    });
+
+    // Single typed query
+    let (status, _headers, body) = router
+        .handle_http(Method::GET, "project.timestamp", "", b"", empty_ctx())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        parse_json(&body),
+        json!({
+            "result": {
+                "data": {
+                    "json": {
+                        "bigId": "9007199254740993",
+                        "createdAt": "2026-12-27T05:30:00.123Z",
+                        "kv": [["when", "2026-01-02T03:04:05.000Z"]],
+                        "missing": null,
+                        "tags": ["rust"]
+                    },
+                    "meta": {
+                        "values": {
+                            "bigId": ["bigint"],
+                            "createdAt": ["Date"],
+                            "kv": ["map", { "0.1": ["Date"] }],
+                            "missing": ["undefined"],
+                            "tags": ["set"]
+                        }
+                    }
+                }
+            }
+        })
+    );
+
+    // Single typed mutation with root Date
+    let (status, _headers, body) = router
+        .handle_http(
+            Method::POST,
+            "project.touch",
+            "",
+            b"{}",
+            ctx_with_header("content-type", "application/json"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        parse_json(&body),
+        json!({
+            "result": {
+                "data": {
+                    "json": "2026-12-27T06:00:00.000Z",
+                    "meta": { "values": ["Date"] }
+                }
+            }
+        })
+    );
+
+    // Batch stream preserves SuperValue metadata under chunk path
+    let (status, _headers, body) = router
+        .handle_http(
+            Method::GET,
+            "project.timestamp",
+            "batch=1",
+            b"",
+            ctx_with_header("trpc-accept", "application/jsonl"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8(body).expect("utf8 NDJSON");
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSON line"))
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+        lines[1]["meta"]["values"]["2.0.0.result.data.createdAt"],
+        json!(["Date"])
+    );
+    assert_eq!(
+        lines[1]["meta"]["values"]["2.0.0.result.data.bigId"],
+        json!(["bigint"])
+    );
+    assert_eq!(
+        lines[1]["meta"]["values"]["2.0.0.result.data.tags"],
+        json!(["set"])
+    );
+    assert_eq!(
+        lines[1]["meta"]["values"]["2.0.0.result.data.kv"],
+        json!(["map", { "0.1": ["Date"] }])
+    );
+    assert_eq!(
+        lines[1]["meta"]["values"]["2.0.0.result.data.missing"],
+        json!(["undefined"])
+    );
+}

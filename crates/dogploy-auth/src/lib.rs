@@ -1,8 +1,8 @@
 //! Authentication and session compatibility layer for `better-auth` 1.6.23.
 
 mod cookie;
-mod password;
-mod routes;
+pub mod password;
+pub mod routes;
 mod store;
 
 use std::fmt;
@@ -13,7 +13,7 @@ use dogploy_db::PgPool;
 use thiserror::Error;
 
 pub use cookie::{sign_session_token, verify_signed_cookie, SESSION_COOKIE_NAME};
-pub use password::{hash_password, verify_password};
+pub use password::{hash_password, verify_password, MAX_PASSWORD_BYTES};
 pub use routes::auth_router;
 
 use cookie::{extract_cookie_value, validate_secret};
@@ -23,6 +23,8 @@ use store::{find_session_by_api_key, find_session_by_token};
 pub enum AuthError {
     #[error("auth secret must not be empty or equal to the legacy hardcoded default")]
     InsecureSecret,
+    #[error("password must be at most {MAX_PASSWORD_BYTES} bytes")]
+    PasswordTooLong,
     #[error("password hashing failed")]
     PasswordHash,
     #[error("invalid email or password")]
@@ -60,7 +62,7 @@ pub struct AuthSession {
 #[derive(Clone)]
 pub struct AuthState {
     pub pool: PgPool,
-    pub secret: String,
+    secret: String,
     pub secure_cookies: bool,
     pub trust_proxy: bool,
 }
@@ -100,6 +102,15 @@ impl AuthState {
         self.trust_proxy = trust_proxy;
         self
     }
+
+    pub(crate) fn secret(&self) -> &str {
+        &self.secret
+    }
+
+    /// Signs a raw session token using this state's configured auth secret.
+    pub fn sign_token(&self, token: &str) -> String {
+        sign_session_token(token, &self.secret)
+    }
 }
 
 /// Resolves the authenticated session from either an `x-api-key` header or a
@@ -108,7 +119,7 @@ pub async fn resolve_session(
     state: &AuthState,
     headers: &HeaderMap,
 ) -> Result<Option<AuthSession>, AuthError> {
-    validate_secret(&state.secret)?;
+    validate_secret(state.secret())?;
 
     if let Some(raw_header) = headers.get("x-api-key") {
         let Ok(api_key) = raw_header.to_str() else {
@@ -120,11 +131,31 @@ pub async fn resolve_session(
     let Some(raw_cookie) = extract_cookie_value(headers, SESSION_COOKIE_NAME) else {
         return Ok(None);
     };
-    let Some(token) = verify_signed_cookie(raw_cookie, &state.secret) else {
+    let Some(token) = verify_signed_cookie(raw_cookie, state.secret()) else {
         return Ok(None);
     };
 
     Ok(find_session_by_token(&state.pool, &token)
         .await?
         .map(|record| record.auth_session))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dogploy_crypto::HARDCODED_LEGACY_SECRET;
+
+    #[tokio::test]
+    async fn resolve_session_rejects_mutated_legacy_secret() {
+        let pool = PgPool::connect_lazy("postgres://dogploy:pass@127.0.0.1:5432/dogploy")
+            .expect("lazy pool");
+        let bad_state = AuthState {
+            pool,
+            secret: HARDCODED_LEGACY_SECRET.to_owned(),
+            secure_cookies: false,
+            trust_proxy: false,
+        };
+        let err = resolve_session(&bad_state, &HeaderMap::new()).await;
+        assert!(matches!(err, Err(AuthError::InsecureSecret)));
+    }
 }

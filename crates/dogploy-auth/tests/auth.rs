@@ -361,7 +361,7 @@ async fn test_resolve_session_expired_row_returns_none() {
     let mut expired_headers = HeaderMap::new();
     let exp_cookie = format!(
         "{SESSION_COOKIE_NAME}={}",
-        percent_encode_cookie(&sign_session_token(expired_token, TEST_SECRET))
+        percent_encode_cookie(&state.sign_token(expired_token))
     );
     expired_headers.insert(header::COOKIE, HeaderValue::from_str(&exp_cookie).unwrap());
     assert!(
@@ -375,7 +375,7 @@ async fn test_resolve_session_expired_row_returns_none() {
     let mut valid_headers = HeaderMap::new();
     let ok_cookie = format!(
         "other=1; {SESSION_COOKIE_NAME}={}",
-        percent_encode_cookie(&sign_session_token(valid_token, TEST_SECRET))
+        percent_encode_cookie(&state.sign_token(valid_token))
     );
     valid_headers.insert(header::COOKIE, HeaderValue::from_str(&ok_cookie).unwrap());
     let resolved = resolve_session(&state, &valid_headers)
@@ -403,18 +403,6 @@ async fn test_resolve_session_expired_row_returns_none() {
             .is_none(),
         "non-utf8 x-api-key must fail closed and not fall through to cookie auth"
     );
-
-    // Mutated legacy secret must fail closed
-    let bad_state = AuthState {
-        pool: pool.clone(),
-        secret: HARDCODED_LEGACY_SECRET.to_string(),
-        secure_cookies: false,
-        trust_proxy: false,
-    };
-    assert!(matches!(
-        resolve_session(&bad_state, &valid_headers).await,
-        Err(AuthError::InsecureSecret)
-    ));
 
     // x-api-key lookup (SHA-256 base64url no-pad, matching @better-auth/api-key)
     let raw_api_key = "dok_live_test_key_value_123456";
@@ -1016,4 +1004,46 @@ async fn test_set_active_org_null_persists_in_get_session() {
     let after = send_request(&app, "GET", "/api/auth/get-session", Some(&cookie), None).await;
     assert_eq!(after.status, 200);
     assert_eq!(after.json()["session"]["activeOrganizationId"], Value::Null);
+}
+
+#[test]
+fn test_normalize_email_rejects_malformed_addresses() {
+    for bad in [
+        "a@b@c.com",
+        "a@.com",
+        "a@b.",
+        "a@b..c.com",
+        ".a@b.com",
+        "a.@b.com",
+        "a..b@c.com",
+        "a b@c.com",
+        "a@b c.com",
+        "@b.com",
+        "a@",
+        "a@localhost",
+        "",
+        "   ",
+    ] {
+        assert_eq!(
+            dogploy_auth::routes::normalize_email(bad),
+            None,
+            "expected email {bad:?} to be rejected"
+        );
+    }
+
+    assert_eq!(
+        dogploy_auth::routes::normalize_email("  Owner+Tag@Sub.Example.COM  "),
+        Some("owner+tag@sub.example.com".to_owned())
+    );
+}
+
+#[test]
+fn test_hash_password_rejects_over_72_bytes() {
+    assert_eq!(dogploy_auth::password::MAX_PASSWORD_BYTES, 72);
+    assert!(hash_password(&"a".repeat(73)).is_err());
+    assert!(hash_password(&format!("Aa1!{}", "é".repeat(35))).is_err());
+    let max_ok = format!("Aa1!{}", "a".repeat(68));
+    assert_eq!(max_ok.len(), 72);
+    let hash = hash_password(&max_ok).expect("72-byte password should hash");
+    assert!(verify_password(&max_ok, &hash));
 }

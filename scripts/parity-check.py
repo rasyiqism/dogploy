@@ -26,7 +26,7 @@ PROPRIETARY_ROUTERS: Set[str] = {
 EXCLUDED_BILLING_ROUTERS: Set[str] = {"stripe"}
 
 REGISTER_RE = re.compile(
-    r'\bregister_(?:query|mutation|subscription|procedure)\s*\(\s*"([^"]+)"'
+    r'\bregister_(?:query|mutation|procedure|subscription)(?:_typed|_super)?\s*\(\s*"([^"]+)"'
 )
 IMPORT_RE = re.compile(
     r'import\s*\{([^}]+)\}\s*from\s*["\'](\./routers/[^"\']+)["\']'

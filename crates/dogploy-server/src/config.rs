@@ -168,7 +168,7 @@ fn parse_u32_env(
         .map_err(|_| ServerError::Config(format!("invalid integer value for {key}")))
 }
 
-fn parse_public_url(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<String>, ServerError> {
+pub fn parse_public_url(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<String>, ServerError> {
     let Some(raw) = non_empty(lookup, "PUBLIC_URL") else {
         return Ok(None);
     };
@@ -186,6 +186,11 @@ fn parse_public_url(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<S
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..authority_end];
+    if authority.contains('@') {
+        return Err(ServerError::Config(
+            "PUBLIC_URL must not contain userinfo (@)".to_owned(),
+        ));
+    }
     let parsed = authority.parse::<axum::http::uri::Authority>().ok();
     let valid_host = parsed.as_ref().is_some_and(|a| {
         let host = a.host();

@@ -570,3 +570,26 @@ async fn test_bind_listener_handles_bare_and_bracketed_ipv6() {
     let v4 = bind_listener("127.0.0.1", 0).await.expect("bind IPv4 loopback");
     assert!(v4.local_addr().expect("v4 local addr").is_ipv4());
 }
+
+#[test]
+fn test_parse_public_url_rejects_userinfo_with_port() {
+    let lookup = |val: &'static str| move |key: &str| (key == "PUBLIC_URL").then(|| val.to_owned());
+
+    for bad in [
+        "http://user@example.com:3000",
+        "http://user:pass@example.com:3000",
+        "https://@example.com:443",
+        "http://user@[::1]:3000",
+    ] {
+        assert!(
+            dogploy_server::config::parse_public_url(&lookup(bad)).is_err(),
+            "expected PUBLIC_URL {bad:?} to be rejected"
+        );
+    }
+
+    assert_eq!(
+        dogploy_server::config::parse_public_url(&lookup("https://panel.example.com:8443/"))
+            .unwrap(),
+        Some("https://panel.example.com:8443".to_owned())
+    );
+}

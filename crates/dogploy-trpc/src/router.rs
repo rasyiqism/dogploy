@@ -9,12 +9,46 @@ use tokio::task::JoinSet;
 
 use crate::error::{TrpcError, TrpcErrorCode};
 use crate::protocol::{
-    batch_http_status, encode_batch_stream_chunk, encode_batch_stream_head, encode_single_result,
-    json_headers, parse_request, serialize_response_bytes, ProcedureKind,
+    batch_http_status, encode_batch_stream_chunk_output, encode_batch_stream_head,
+    encode_single_result_output, json_headers, parse_request, serialize_response_bytes,
+    ProcedureKind,
 };
+use crate::superjson::{SuperJsonValue, SuperValue};
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
-type HandlerFn = Arc<dyn Fn(Value, TrpcContext) -> BoxFuture<Result<Value, TrpcError>> + Send + Sync>;
+type HandlerFn =
+    Arc<dyn Fn(Value, TrpcContext) -> BoxFuture<Result<TrpcOutput, TrpcError>> + Send + Sync>;
+
+/// Output returned by a tRPC procedure handler.
+///
+/// Use [`TrpcOutput::Super`] when the response must preserve SuperJSON v2
+/// type metadata (`Date`, `bigint`, `Map`, `Set`, `undefined`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TrpcOutput {
+    Json(Value),
+    Super(SuperValue),
+}
+
+impl TrpcOutput {
+    pub fn to_envelope(&self) -> Value {
+        match self {
+            Self::Json(value) => SuperJsonValue::serialize(value, None),
+            Self::Super(value) => value.to_envelope(),
+        }
+    }
+}
+
+impl From<Value> for TrpcOutput {
+    fn from(value: Value) -> Self {
+        Self::Json(value)
+    }
+}
+
+impl From<SuperValue> for TrpcOutput {
+    fn from(value: SuperValue) -> Self {
+        Self::Super(value)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct TrpcContext {
@@ -44,7 +78,10 @@ impl TrpcRouter {
         F: Fn(Value, TrpcContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Value, TrpcError>> + Send + 'static,
     {
-        self.register(path, ProcedureKind::Query, handler);
+        self.register(path, ProcedureKind::Query, move |input, ctx| {
+            let fut = handler(input, ctx);
+            async move { fut.await.map(TrpcOutput::Json) }
+        });
     }
 
     pub fn register_mutation<F, Fut>(&mut self, path: &'static str, handler: F)
@@ -52,13 +89,32 @@ impl TrpcRouter {
         F: Fn(Value, TrpcContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Value, TrpcError>> + Send + 'static,
     {
+        self.register(path, ProcedureKind::Mutation, move |input, ctx| {
+            let fut = handler(input, ctx);
+            async move { fut.await.map(TrpcOutput::Json) }
+        });
+    }
+
+    pub fn register_query_typed<F, Fut>(&mut self, path: &'static str, handler: F)
+    where
+        F: Fn(Value, TrpcContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<TrpcOutput, TrpcError>> + Send + 'static,
+    {
+        self.register(path, ProcedureKind::Query, handler);
+    }
+
+    pub fn register_mutation_typed<F, Fut>(&mut self, path: &'static str, handler: F)
+    where
+        F: Fn(Value, TrpcContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<TrpcOutput, TrpcError>> + Send + 'static,
+    {
         self.register(path, ProcedureKind::Mutation, handler);
     }
 
     fn register<F, Fut>(&mut self, path: &'static str, kind: ProcedureKind, handler: F)
     where
         F: Fn(Value, TrpcContext) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Value, TrpcError>> + Send + 'static,
+        Fut: Future<Output = Result<TrpcOutput, TrpcError>> + Send + 'static,
     {
         let wrapped: HandlerFn = Arc::new(move |input, ctx| Box::pin(handler(input, ctx)));
         self.procedures
@@ -125,7 +181,7 @@ impl TrpcRouter {
                 Ok(_) => StatusCode::OK,
                 Err(err) => err.code.axum_status(),
             };
-            let wire = encode_single_result(&result);
+            let wire = encode_single_result_output(&result);
             return (status, headers, serialize_response_bytes(&wire));
         }
 
@@ -161,12 +217,12 @@ impl TrpcRouter {
                         );
                     }
                 };
-                out.extend_from_slice(encode_batch_stream_chunk(idx, &res).as_bytes());
+                out.extend_from_slice(encode_batch_stream_chunk_output(idx, &res).as_bytes());
             }
             return (StatusCode::OK, headers, out);
         }
 
-        let mut results: Vec<Option<Result<Value, TrpcError>>> = vec![None; count];
+        let mut results: Vec<Option<Result<TrpcOutput, TrpcError>>> = vec![None; count];
         while let Some(joined) = join_set.join_next().await {
             match joined {
                 Ok((idx, _path, res)) => {
@@ -180,7 +236,7 @@ impl TrpcRouter {
             }
         }
 
-        let ordered: Vec<Result<Value, TrpcError>> = results
+        let ordered: Vec<Result<TrpcOutput, TrpcError>> = results
             .into_iter()
             .map(|entry| {
                 entry.unwrap_or_else(|| {
@@ -193,7 +249,7 @@ impl TrpcRouter {
             .collect();
 
         let status = batch_http_status(&ordered);
-        let wire_items: Vec<Value> = ordered.iter().map(encode_single_result).collect();
+        let wire_items: Vec<Value> = ordered.iter().map(encode_single_result_output).collect();
         (status, headers, serialize_response_bytes(&Value::Array(wire_items)))
     }
 }
@@ -204,7 +260,7 @@ async fn invoke_one(
     input: Value,
     ctx: TrpcContext,
     proc: Option<RegisteredProcedure>,
-) -> Result<Value, TrpcError> {
+) -> Result<TrpcOutput, TrpcError> {
     let Some(proc) = proc else {
         return Err(TrpcError::not_implemented(&path));
     };
