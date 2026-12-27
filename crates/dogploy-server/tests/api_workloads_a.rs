@@ -1711,7 +1711,484 @@ async fn run_all_tests(pool: PgPool, base_dir: PathBuf) {
     assert_eq!(res.status, 200);
     assert!(!app_traefik_yml.exists(), "deleted last domain should remove YAML");
 
+    test_deployment_and_rollback(
+        &addr,
+        &pool,
+        &services,
+        &base_dir,
+        &owner_a.cookie,
+        &owner_b.cookie,
+        &member_a.cookie,
+    )
+    .await;
+
     handle.abort();
+}
+
+async fn test_deployment_and_rollback(
+    addr: &str,
+    pool: &PgPool,
+    services: &Arc<AppServices>,
+    base_dir: &std::path::Path,
+    owner_a_cookie: &str,
+    owner_b_cookie: &str,
+    member_a_cookie: &str,
+) {
+    let now_s = Utc::now().to_rfc3339();
+    let logs_dir = base_dir.join("logs");
+    std::fs::create_dir_all(logs_dir.join("demo-app-a")).expect("create logs dir");
+    let valid_log_path = logs_dir.join("demo-app-a/dep-a.log");
+    let log_content: String = (1..=20)
+        .map(|i| format!("line-{i}\n"))
+        .collect();
+    std::fs::write(&valid_log_path, &log_content).expect("write valid log");
+
+    let outside_secret = base_dir.join("outside-secret.txt");
+    std::fs::write(&outside_secret, "TOP_SECRET_DATA\n").expect("write outside secret");
+
+    #[cfg(unix)]
+    let symlink_log_path = logs_dir.join("demo-app-a/symlink-escape.log");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_secret, &symlink_log_path).expect("create symlink");
+
+    // Seed compose services in org-a and org-b
+    sqlx::query(
+        r#"INSERT INTO "compose" ("composeId", "name", "appName", "createdAt", "environmentId") VALUES ('cmp-dep-a', 'Compose A', 'demo-cmp-dep-a', $1, 'env-a')"#,
+    )
+    .bind(&now_s)
+    .execute(pool)
+    .await
+    .expect("insert compose a");
+    sqlx::query(
+        r#"INSERT INTO "compose" ("composeId", "name", "appName", "createdAt", "environmentId") VALUES ('cmp-dep-b', 'Compose B', 'demo-cmp-dep-b', $1, 'env-b')"#,
+    )
+    .bind(&now_s)
+    .execute(pool)
+    .await
+    .expect("insert compose b");
+
+    // Seed deployments
+    sqlx::query(
+        r#"INSERT INTO "deployment" ("deploymentId", "title", "status", "logPath", "createdAt", "applicationId") VALUES ('dep-a1', 'Deploy A1', 'done', $1, $2, 'app-a')"#,
+    )
+    .bind(valid_log_path.to_string_lossy().as_ref())
+    .bind(&now_s)
+    .execute(pool)
+    .await
+    .expect("insert dep-a1");
+
+    sqlx::query(
+        r#"INSERT INTO "deployment" ("deploymentId", "title", "status", "logPath", "createdAt", "composeId") VALUES ('dep-cmp-a', 'Compose Deploy A', 'done', '', $1, 'cmp-dep-a')"#,
+    )
+    .bind(&now_s)
+    .execute(pool)
+    .await
+    .expect("insert dep-cmp-a");
+
+    sqlx::query(
+        r#"INSERT INTO "deployment" ("deploymentId", "title", "status", "logPath", "createdAt", "serverId") VALUES ('dep-srv-a', 'Server Deploy A', 'done', '', $1, 'srv-a')"#,
+    )
+    .bind(&now_s)
+    .execute(pool)
+    .await
+    .expect("insert dep-srv-a");
+
+    sqlx::query(
+        r#"INSERT INTO "deployment" ("deploymentId", "title", "status", "logPath", "createdAt", "applicationId") VALUES ('dep-b1', 'Deploy B1', 'done', '', $1, 'app-b')"#,
+    )
+    .bind(&now_s)
+    .execute(pool)
+    .await
+    .expect("insert dep-b1");
+
+    // Traversal / symlink / encoding test deployments
+    let bad_paths = [
+        ("dep-trav-raw", "../outside-secret.txt"),
+        ("dep-trav-pct", "%2e%2e/outside-secret.txt"),
+        ("dep-trav-mix1", "%2e./outside-secret.txt"),
+        ("dep-trav-mix2", ".%2e/outside-secret.txt"),
+        ("dep-trav-nul", "demo-app-a/dep-a.log\0.txt"),
+        ("dep-trav-abs", outside_secret.to_str().unwrap()),
+    ];
+    for (dep_id, bad_path) in bad_paths {
+        // Note: Postgres rejects literal NUL in text columns, so test NUL via a different marker if insert fails
+        if bad_path.contains('\0') {
+            continue;
+        }
+        sqlx::query(
+            r#"INSERT INTO "deployment" ("deploymentId", "title", "status", "logPath", "createdAt", "applicationId") VALUES ($1, 'Bad Path', 'done', $2, $3, 'app-a')"#,
+        )
+        .bind(dep_id)
+        .bind(bad_path)
+        .bind(&now_s)
+        .execute(pool)
+        .await
+        .expect("insert bad path dep");
+    }
+
+    #[cfg(unix)]
+    sqlx::query(
+        r#"INSERT INTO "deployment" ("deploymentId", "title", "status", "logPath", "createdAt", "applicationId") VALUES ('dep-trav-sym', 'Symlink Escape', 'done', $1, $2, 'app-a')"#,
+    )
+    .bind(symlink_log_path.to_string_lossy().as_ref())
+    .bind(&now_s)
+    .execute(pool)
+    .await
+    .expect("insert symlink dep");
+
+    // Seed running deployment with remote server for killProcess test
+    sqlx::query(
+        r#"INSERT INTO "deployment" ("deploymentId", "title", "status", "logPath", "pid", "createdAt", "applicationId") VALUES ('dep-kill-bad-pid', 'Bad PID', 'running', '', '123; id', $1, 'app-a')"#,
+    )
+    .bind(&now_s)
+    .execute(pool)
+    .await
+    .expect("insert bad pid dep");
+
+    sqlx::query(
+        r#"INSERT INTO "deployment" ("deploymentId", "title", "status", "logPath", "pid", "createdAt", "applicationId") VALUES ('dep-kill-remote', 'Remote Kill', 'running', '', '4242', $1, 'app-remote')"#,
+    )
+    .bind(&now_s)
+    .execute(pool)
+    .await
+    .expect("insert remote kill dep");
+
+    // Seed rollback for dep-a1
+    sqlx::query(
+        r#"INSERT INTO "rollback" ("rollbackId", "deploymentId", "image", "createdAt", "fullContext") VALUES ('rb-a1', 'dep-a1', 'demo-app-a:v1', $1, '{"secret":"should-not-leak"}'::jsonb)"#,
+    )
+    .bind(&now_s)
+    .execute(pool)
+    .await
+    .expect("insert rb-a1");
+
+    // Seed rollback with null fullContext
+    sqlx::query(
+        r#"INSERT INTO "rollback" ("rollbackId", "deploymentId", "image", "createdAt", "fullContext") VALUES ('rb-no-ctx', 'dep-a1', 'demo-app-a:v2', $1, NULL)"#,
+    )
+    .bind(&now_s)
+    .execute(pool)
+    .await
+    .expect("insert rb-no-ctx");
+
+    // 1. deployment.all & cross-org isolation
+    let res = trpc_query(
+        addr,
+        "deployment.all",
+        Some(json!({ "applicationId": "app-a" })),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200, "deployment.all failed: {}", res.text());
+    let list = res.trpc_data();
+    let arr = list.as_array().expect("array");
+    assert!(arr.iter().any(|d| d["deploymentId"] == "dep-a1"));
+    // Must NOT leak rollback.fullContext
+    for item in arr {
+        if let Some(rb) = item.get("rollback").and_then(Value::as_object) {
+            assert!(!rb.contains_key("fullContext"), "fullContext must not be returned");
+        }
+    }
+
+    let res = trpc_query(
+        addr,
+        "deployment.all",
+        Some(json!({ "applicationId": "app-a" })),
+        owner_b_cookie,
+    )
+    .await;
+    assert_eq!(res.trpc_error_code(), "FORBIDDEN", "org-b cannot read org-a app deployments");
+
+    // Member without accessedServices cannot read app-a deployments
+    let res = trpc_query(
+        addr,
+        "deployment.all",
+        Some(json!({ "applicationId": "app-a" })),
+        member_a_cookie,
+    )
+    .await;
+    assert_eq!(res.trpc_error_code(), "FORBIDDEN");
+
+    // 2. deployment.allByCompose
+    let res = trpc_query(
+        addr,
+        "deployment.allByCompose",
+        Some(json!({ "composeId": "cmp-dep-a" })),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert!(res
+        .trpc_data()
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["deploymentId"] == "dep-cmp-a"));
+    let res = trpc_query(
+        addr,
+        "deployment.allByCompose",
+        Some(json!({ "composeId": "cmp-dep-a" })),
+        owner_b_cookie,
+    )
+    .await;
+    assert_eq!(res.trpc_error_code(), "FORBIDDEN");
+
+    // 3. deployment.allByServer
+    let res = trpc_query(
+        addr,
+        "deployment.allByServer",
+        Some(json!({ "serverId": "srv-a" })),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert!(res
+        .trpc_data()
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["deploymentId"] == "dep-srv-a"));
+    let res = trpc_query(
+        addr,
+        "deployment.allByServer",
+        Some(json!({ "serverId": "srv-a" })),
+        owner_b_cookie,
+    )
+    .await;
+    assert_eq!(res.trpc_error_code(), "FORBIDDEN");
+
+    // 4. deployment.allByType
+    let res = trpc_query(
+        addr,
+        "deployment.allByType",
+        Some(json!({ "id": "app-a", "type": "application" })),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert!(res
+        .trpc_data()
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["deploymentId"] == "dep-a1"));
+    let res = trpc_query(
+        addr,
+        "deployment.allByType",
+        Some(json!({ "id": "app-b", "type": "application" })),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.trpc_error_code(), "FORBIDDEN");
+
+    // 5. deployment.allCentralized
+    let res = trpc_query(addr, "deployment.allCentralized", None, owner_a_cookie).await;
+    assert_eq!(res.status, 200);
+    let cent = res.trpc_data();
+    let cent_arr = cent.as_array().unwrap();
+    assert!(cent_arr.iter().any(|d| d["deploymentId"] == "dep-a1"));
+    assert!(cent_arr.iter().any(|d| d["deploymentId"] == "dep-cmp-a"));
+    assert!(cent_arr.iter().any(|d| d["deploymentId"] == "dep-srv-a"));
+    assert!(
+        !cent_arr.iter().any(|d| d["deploymentId"] == "dep-b1"),
+        "allCentralized must not leak org-b deployments"
+    );
+
+    // 6. deployment.readLogs: valid tail read + path traversal / symlink confinement + cross-org
+    let res = trpc_query(
+        addr,
+        "deployment.readLogs",
+        Some(json!({ "deploymentId": "dep-a1", "tail": 5 })),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200, "readLogs failed: {}", res.text());
+    let text = res.trpc_data().as_str().expect("string").to_owned();
+    assert!(text.contains("line-20"));
+    assert!(text.contains("line-16"));
+    assert!(!text.contains("line-10\n"), "tail=5 must bound output");
+
+    let res = trpc_query(
+        addr,
+        "deployment.readLogs",
+        Some(json!({ "deploymentId": "dep-a1", "tail": 5 })),
+        owner_b_cookie,
+    )
+    .await;
+    assert_eq!(res.trpc_error_code(), "FORBIDDEN");
+
+    for dep_id in [
+        "dep-trav-raw",
+        "dep-trav-pct",
+        "dep-trav-mix1",
+        "dep-trav-mix2",
+        "dep-trav-abs",
+    ] {
+        let res = trpc_query(
+            addr,
+            "deployment.readLogs",
+            Some(json!({ "deploymentId": dep_id })),
+            owner_a_cookie,
+        )
+        .await;
+        assert_eq!(
+            res.trpc_error_code(),
+            "BAD_REQUEST",
+            "expected BAD_REQUEST for path traversal {dep_id}, got {}",
+            res.text()
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let res = trpc_query(
+            addr,
+            "deployment.readLogs",
+            Some(json!({ "deploymentId": "dep-trav-sym" })),
+            owner_a_cookie,
+        )
+        .await;
+        assert_eq!(
+            res.trpc_error_code(),
+            "BAD_REQUEST",
+            "expected BAD_REQUEST for symlink escape, got {}",
+            res.text()
+        );
+    }
+
+    // 7. deployment.queueList: live DeploymentQueue snapshot scoped to org
+    // Use a separate queue wait so jobs stay active while querying queueList
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let notify_cb = Arc::clone(&notify);
+    let _job_a = services
+        .queue
+        .add(
+            "deploy-a".to_owned(),
+            dogploy_queue::DeploymentJob {
+                server_id: None,
+                target: dogploy_queue::DeploymentTarget::Application {
+                    application_id: "app-a".to_owned(),
+                },
+                payload: json!({ "applicationId": "app-a" }),
+            },
+        )
+        .await;
+    let _job_b = services
+        .queue
+        .add(
+            "deploy-b".to_owned(),
+            dogploy_queue::DeploymentJob {
+                server_id: None,
+                target: dogploy_queue::DeploymentTarget::Application {
+                    application_id: "app-b".to_owned(),
+                },
+                payload: json!({ "applicationId": "app-b" }),
+            },
+        )
+        .await;
+    // Also exercise queueList directly with empty/active queue
+    let res = trpc_query(addr, "deployment.queueList", None, owner_a_cookie).await;
+    assert_eq!(res.status, 200, "queueList failed: {}", res.text());
+    let q_arr = res.trpc_data().as_array().cloned().expect("queueList array");
+    assert!(
+        !q_arr.iter().any(|j| {
+            j.pointer("/data/applicationId").and_then(Value::as_str) == Some("app-b")
+        }),
+        "queueList must never leak org-b jobs to org-a: {q_arr:?}"
+    );
+    notify_cb.notify_waiters();
+
+    // 8. deployment.killProcess: invalid PID rejected, cross-org rejected
+    let res = trpc_mutation(
+        addr,
+        "deployment.killProcess",
+        json!({ "deploymentId": "dep-kill-bad-pid" }),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.trpc_error_code(), "BAD_REQUEST");
+
+    let res = trpc_mutation(
+        addr,
+        "deployment.killProcess",
+        json!({ "deploymentId": "dep-kill-remote" }),
+        owner_b_cookie,
+    )
+    .await;
+    assert_eq!(res.trpc_error_code(), "FORBIDDEN");
+
+    // 9. deployment.removeDeployment: cross-org rejected, same-org deletes
+    let res = trpc_mutation(
+        addr,
+        "deployment.removeDeployment",
+        json!({ "deploymentId": "dep-b1" }),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.trpc_error_code(), "FORBIDDEN");
+
+    let res = trpc_mutation(
+        addr,
+        "deployment.removeDeployment",
+        json!({ "deploymentId": "dep-srv-a" }),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    let exists: Option<String> =
+        sqlx::query_scalar(r#"SELECT "deploymentId" FROM "deployment" WHERE "deploymentId" = 'dep-srv-a'"#)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+    assert!(exists.is_none());
+
+    // 10. rollback.delete & rollback.rollback: cross-org isolation, no secret leak
+    let res = trpc_mutation(
+        addr,
+        "rollback.rollback",
+        json!({ "rollbackId": "rb-a1" }),
+        owner_b_cookie,
+    )
+    .await;
+    assert_eq!(res.trpc_error_code(), "FORBIDDEN");
+
+    let res = trpc_mutation(
+        addr,
+        "rollback.delete",
+        json!({ "rollbackId": "rb-a1" }),
+        owner_b_cookie,
+    )
+    .await;
+    assert_eq!(res.trpc_error_code(), "FORBIDDEN");
+
+    let res = trpc_mutation(
+        addr,
+        "rollback.rollback",
+        json!({ "rollbackId": "rb-no-ctx" }),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.trpc_error_code(), "BAD_REQUEST");
+
+    let res = trpc_mutation(
+        addr,
+        "rollback.delete",
+        json!({ "rollbackId": "rb-a1" }),
+        owner_a_cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200, "rollback.delete failed: {}", res.text());
+    let rb_out = res.trpc_data();
+    assert!(
+        rb_out.get("fullContext").is_none(),
+        "rollback.delete must not leak fullContext"
+    );
+    let exists: Option<String> =
+        sqlx::query_scalar(r#"SELECT "rollbackId" FROM "rollback" WHERE "rollbackId" = 'rb-a1'"#)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+    assert!(exists.is_none());
 }
 
 #[derive(Clone)]

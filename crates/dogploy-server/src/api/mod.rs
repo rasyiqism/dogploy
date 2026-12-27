@@ -3,6 +3,7 @@
 pub mod certificates;
 pub mod connect;
 pub mod context;
+pub mod deployment;
 pub mod docker;
 pub mod docker_resources;
 pub mod domain;
@@ -15,6 +16,7 @@ pub mod port;
 pub mod project;
 pub mod redirects;
 pub mod registry;
+pub mod rollback;
 pub mod security;
 pub mod sensitive_action;
 pub mod server;
@@ -52,6 +54,8 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     port::register(&mut router, Arc::clone(&services));
     mounts::register(&mut router, Arc::clone(&services));
     domain::register(&mut router, Arc::clone(&services));
+    deployment::register(&mut router, Arc::clone(&services));
+    rollback::register(&mut router, Arc::clone(&services));
     settings::register(&mut router, Arc::clone(&services));
     overview::register(&mut router, services);
     router
