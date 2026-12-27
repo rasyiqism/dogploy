@@ -170,6 +170,32 @@ impl AuthState {
         let tag = received_mac.finalize().into_bytes();
         cmp.verify_slice(&tag).is_ok()
     }
+
+    /// Computes a domain-separated HMAC-SHA256 signature (`base64url` no-pad) for OAuth/setup `state` tokens.
+    pub fn oauth_state_signature(&self, payload: &str) -> String {
+        type HmacSha256 = Hmac<Sha256>;
+        let mut mac =
+            HmacSha256::new_from_slice(self.secret.as_bytes()).expect("HMAC accepts any key size");
+        mac.update(b"oauth-state:");
+        mac.update(payload.as_bytes());
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    }
+
+    /// Verifies an OAuth/setup `state` token signature in constant time.
+    pub fn verify_oauth_state_signature(&self, payload: &str, signature: &str) -> bool {
+        let Ok(received) = URL_SAFE_NO_PAD.decode(signature) else {
+            return false;
+        };
+        if received.len() != 32 {
+            return false;
+        }
+        type HmacSha256 = Hmac<Sha256>;
+        let mut mac =
+            HmacSha256::new_from_slice(self.secret.as_bytes()).expect("HMAC accepts any key size");
+        mac.update(b"oauth-state:");
+        mac.update(payload.as_bytes());
+        mac.verify_slice(&received).is_ok()
+    }
 }
 
 /// Resolves the authenticated session from either an `x-api-key` header or a

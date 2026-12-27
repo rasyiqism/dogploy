@@ -10,8 +10,9 @@ pub mod ws;
 
 use std::sync::Arc;
 
+use axum::extract::DefaultBodyLimit;
 use axum::middleware;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use dogploy_auth::AuthError;
 use dogploy_crypto::CryptoError;
@@ -48,6 +49,36 @@ pub fn build_app(state: AppState) -> Router {
         .route(
             "/api/connect/{token}",
             get(api::connect::get_connect_script).post(api::connect::post_connect_register),
+        )
+        .route(
+            "/api/deploy/github",
+            post(api::webhooks::post_deploy_github)
+                .layer(DefaultBodyLimit::max(api::webhooks::MAX_WEBHOOK_BODY_BYTES)),
+        )
+        .route(
+            "/api/providers/github/setup",
+            get(api::webhooks::get_github_setup),
+        )
+        .route(
+            "/api/providers/github/webhook",
+            post(api::webhooks::post_github_webhook)
+                .layer(DefaultBodyLimit::max(api::webhooks::MAX_WEBHOOK_BODY_BYTES)),
+        )
+        .route(
+            "/api/providers/gitlab/authorize",
+            get(api::webhooks::get_gitlab_authorize),
+        )
+        .route(
+            "/api/providers/gitlab/callback",
+            get(api::webhooks::get_gitlab_callback),
+        )
+        .route(
+            "/api/providers/gitea/authorize",
+            get(api::webhooks::get_gitea_authorize),
+        )
+        .route(
+            "/api/providers/gitea/callback",
+            get(api::webhooks::get_gitea_callback),
         )
         .route(
             "/api/trpc/{*path}",

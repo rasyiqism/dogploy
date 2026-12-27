@@ -35,6 +35,7 @@ pub mod settings;
 pub mod ssh_key;
 pub mod tag;
 pub mod user;
+pub mod webhooks;
 
 use std::sync::Arc;
 
