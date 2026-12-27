@@ -117,7 +117,7 @@ struct ApiKeyCapabilities {
     can_access_to_docker: bool,
     #[serde(default)]
     can_access_to_traefik_files: bool,
-    #[serde(default)]
+    #[serde(rename = "canAccessToSSHKeys", default)]
     can_access_to_ssh_keys: bool,
     #[serde(default)]
     can_access_to_git_providers: bool,

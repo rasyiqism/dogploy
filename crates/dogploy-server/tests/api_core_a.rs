@@ -1023,6 +1023,72 @@ async fn run_all_tests(pool: PgPool) {
     .await;
     assert_eq!(key_bad_cap_type.status, 400, "{}", key_bad_cap_type.text());
 
+    // Valid custom API key payload using all 10 exact upstream keys (including canAccessToSSHKeys).
+    let key_custom_ok = trpc_mutation(
+        &addr,
+        "user.createApiKey",
+        json!({
+            "name": "custom-exact-keys",
+            "metadata": { "organizationId": "org-a" },
+            "access": {
+                "type": "custom",
+                "capabilities": {
+                    "canCreateProjects": true,
+                    "canDeleteProjects": false,
+                    "canCreateEnvironments": true,
+                    "canDeleteEnvironments": false,
+                    "canCreateServices": true,
+                    "canDeleteServices": false,
+                    "canAccessToDocker": true,
+                    "canAccessToTraefikFiles": false,
+                    "canAccessToSSHKeys": true,
+                    "canAccessToGitProviders": true
+                },
+                "resources": null
+            }
+        }),
+        Some(auth_a),
+    )
+    .await;
+    assert_eq!(key_custom_ok.status, 200, "{}", key_custom_ok.text());
+    let custom_key_id = key_custom_ok.trpc_data()["id"]
+        .as_str()
+        .expect("custom key id")
+        .to_owned();
+    let stored_access: Value =
+        sqlx::query_scalar(r#"SELECT "access" FROM "apikey" WHERE "id" = $1"#)
+            .bind(&custom_key_id)
+            .fetch_one(&pool)
+            .await
+            .expect("query stored access jsonb");
+    assert_eq!(
+        stored_access,
+        json!({
+            "type": "custom",
+            "capabilities": {
+                "canCreateProjects": true,
+                "canDeleteProjects": false,
+                "canCreateEnvironments": true,
+                "canDeleteEnvironments": false,
+                "canCreateServices": true,
+                "canDeleteServices": false,
+                "canAccessToDocker": true,
+                "canAccessToTraefikFiles": false,
+                "canAccessToSSHKeys": true,
+                "canAccessToGitProviders": true
+            },
+            "resources": null
+        })
+    );
+    // Clean up custom key so signInCompliance apiKeysCount stays 1 for the key created next.
+    let _ = trpc_mutation(
+        &addr,
+        "user.deleteApiKey",
+        json!({ "apiKeyId": custom_key_id }),
+        Some(auth_a),
+    )
+    .await;
+
     let key_res = trpc_mutation(
         &addr,
         "user.createApiKey",
