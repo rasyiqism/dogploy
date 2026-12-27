@@ -1000,6 +1000,7 @@ async fn duplicate_single_service(
 
             duplicate_mounts(tx, "compose", old_id, &new_id, &old_app_name, &new_app_name).await?;
             duplicate_domains(tx, "compose", old_id, &new_id).await?;
+            duplicate_backups(tx, "composeId", old_id, &new_id).await?;
         }
         "libsql" => {
             sqlx::query(&format!(
@@ -1041,6 +1042,7 @@ async fn duplicate_single_service(
             .map_err(map_db_err)?;
 
             duplicate_mounts(tx, "libsql", old_id, &new_id, &old_app_name, &new_app_name).await?;
+            duplicate_backups(tx, "libsqlId", old_id, &new_id).await?;
         }
         "mariadb" => {
             sqlx::query(&format!(
@@ -2459,13 +2461,18 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     Vec::new()
                 };
 
+                if !selected.is_empty() {
+                    require_permission(&perms, "service", "create")?;
+                    require_permission(&perms, "service", "read")?;
+                }
+
                 for s in &selected {
                     let (table, pk) = service_table_and_pk(&s.service_type).ok_or_else(|| {
                         TrpcError::bad_request(format!("Invalid service type: {}", s.service_type))
                     })?;
-                    let svc_org: Option<String> = sqlx::query_scalar(&format!(
+                    let svc_row = sqlx::query(&format!(
                         r#"
-                        SELECT p."organizationId"
+                        SELECT p."organizationId" AS org_id, s."environmentId" AS env_id
                         FROM "{table}" s
                         INNER JOIN "environment" e ON e."environmentId" = s."environmentId"
                         INNER JOIN "project" p ON p."projectId" = e."projectId"
@@ -2476,18 +2483,22 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     .bind(&s.id)
                     .fetch_optional(&svc.pool)
                     .await
-                    .map_err(map_db_err)?;
+                    .map_err(map_db_err)?
+                    .ok_or_else(|| TrpcError::new(TrpcErrorCode::NotFound, "Service not found"))?;
 
-                    let Some(svc_org) = svc_org else {
-                        return Err(TrpcError::new(TrpcErrorCode::NotFound, "Service not found"));
-                    };
+                    let svc_org: String = svc_row.get("org_id");
                     if svc_org != org_id {
                         return Err(TrpcError::new(
                             TrpcErrorCode::Forbidden,
                             "You are not authorized to access this service",
                         ));
                     }
-                    require_permission(&perms, "service", "read")?;
+                    let svc_env_id: String = svc_row.get("env_id");
+                    if svc_env_id != parsed.source_environment_id {
+                        return Err(TrpcError::bad_request(
+                            "Selected service does not belong to the source environment",
+                        ));
+                    }
                     if !is_service_allowed(&perms, &s.id) {
                         return Err(TrpcError::new(
                             TrpcErrorCode::Forbidden,

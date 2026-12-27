@@ -17,7 +17,7 @@ use dogploy_auth::{can_access_environment, can_access_project, is_admin_or_owner
 use dogploy_trpc::{TrpcError, TrpcErrorCode, TrpcRouter};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::{Postgres, QueryBuilder, Row};
+use sqlx::{Postgres, QueryBuilder, Row, Transaction};
 
 use crate::api::context::{
     deserialize_double_option, has_permission, is_api_key_request, map_db_err, parse_input,
@@ -120,7 +120,10 @@ async fn load_first_domains(
     Ok(map)
 }
 
-async fn environment_has_services(services: &AppServices, env_id: &str) -> Result<bool, TrpcError> {
+async fn environment_has_services(
+    tx: &mut Transaction<'_, Postgres>,
+    env_id: &str,
+) -> Result<bool, TrpcError> {
     let has_any: bool = sqlx::query_scalar(
         r#"
         SELECT
@@ -135,7 +138,7 @@ async fn environment_has_services(services: &AppServices, env_id: &str) -> Resul
         "#,
     )
     .bind(env_id)
-    .fetch_one(&services.pool)
+    .fetch_one(&mut **tx)
     .await
     .map_err(map_db_err)?;
     Ok(has_any)
@@ -470,25 +473,6 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 }
 
                 let project_id: String = env_row.get("projectId");
-                let is_default: bool = env_row.get("isDefault");
-                if is_default {
-                    return Err(TrpcError::bad_request(
-                        "You cannot delete the default environment",
-                    ));
-                }
-
-                let env_count: i64 = sqlx::query_scalar(
-                    r#"SELECT count(*) FROM "environment" WHERE "projectId" = $1"#,
-                )
-                .bind(&project_id)
-                .fetch_one(&svc.pool)
-                .await
-                .map_err(map_db_err)?;
-                if env_count <= 1 {
-                    return Err(TrpcError::bad_request(
-                        "You cannot delete the last environment in a project",
-                    ));
-                }
 
                 require_permission(&perms, "environment", "delete")?;
                 if !can_access_project(&perms, &project_id) {
@@ -504,7 +488,62 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     ));
                 }
 
-                if environment_has_services(&svc, &parsed.environment_id).await? {
+                // Lock parent project (serializes sibling env count checks) and target
+                // environment (blocks concurrent FK FOR KEY SHARE service inserts) in one tx.
+                let mut tx = svc.pool.begin().await.map_err(map_db_err)?;
+
+                let locked_project: Option<String> = sqlx::query_scalar(
+                    r#"
+                    SELECT "projectId"
+                    FROM "project"
+                    WHERE "projectId" = $1 AND "organizationId" = $2
+                    FOR UPDATE
+                    "#,
+                )
+                .bind(&project_id)
+                .bind(&org_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_db_err)?;
+                if locked_project.is_none() {
+                    return Err(TrpcError::new(TrpcErrorCode::NotFound, "Environment not found"));
+                }
+
+                let is_default: bool = sqlx::query_scalar(
+                    r#"
+                    SELECT "isDefault"
+                    FROM "environment"
+                    WHERE "environmentId" = $1 AND "projectId" = $2
+                    FOR UPDATE
+                    "#,
+                )
+                .bind(&parsed.environment_id)
+                .bind(&project_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_db_err)?
+                .ok_or_else(|| TrpcError::new(TrpcErrorCode::NotFound, "Environment not found"))?;
+
+                if is_default {
+                    return Err(TrpcError::bad_request(
+                        "You cannot delete the default environment",
+                    ));
+                }
+
+                let env_count: i64 = sqlx::query_scalar(
+                    r#"SELECT count(*) FROM "environment" WHERE "projectId" = $1"#,
+                )
+                .bind(&project_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_db_err)?;
+                if env_count <= 1 {
+                    return Err(TrpcError::bad_request(
+                        "You cannot delete the last environment in a project",
+                    ));
+                }
+
+                if environment_has_services(&mut tx, &parsed.environment_id).await? {
                     return Err(TrpcError::bad_request(
                         "Cannot delete environment: it has active services. Delete all services first.",
                     ));
@@ -513,15 +552,18 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 let deleted = sqlx::query(
                     r#"
                     DELETE FROM "environment"
-                    WHERE "environmentId" = $1 AND "isDefault" = false
+                    WHERE "environmentId" = $1 AND "projectId" = $2 AND "isDefault" = false
                     RETURNING "environmentId", "name", "description", "createdAt", "env", "projectId", "assignedTo", "isDefault"
                     "#,
                 )
                 .bind(&parsed.environment_id)
-                .fetch_optional(&svc.pool)
+                .bind(&project_id)
+                .fetch_optional(&mut *tx)
                 .await
                 .map_err(map_db_err)?
                 .ok_or_else(|| TrpcError::new(TrpcErrorCode::NotFound, "Environment not found"))?;
+
+                tx.commit().await.map_err(map_db_err)?;
 
                 Ok(environment_row_to_json(&deleted, &svc.cipher))
             }

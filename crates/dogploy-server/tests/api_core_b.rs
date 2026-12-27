@@ -1526,6 +1526,240 @@ async fn project_environment_tag_and_ssh_key_end_to_end() {
     assert_eq!(res.status, 200, "{}", res.text());
     assert_eq!(res.trpc_data()["projectId"], dup_proj_id);
 
+    // Disable sensitive verification for Round 1 authorization ordering and duplication tests.
+    sqlx::query(
+        r#"UPDATE "organization" SET "require_sensitive_action_verification" = false WHERE "id" = 'org_a'"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("disable sensitive verification");
+
+    // Round 1 Fix #1: Same-org member lacking environment:delete (and/or project/env access)
+    // calling environment.remove on the default environment MUST get FORBIDDEN, NOT BAD_REQUEST.
+    let unpriv_member = seed_user(
+        &pool,
+        "user_a_no_env_del",
+        "no-env-del@example.com",
+        "org_a",
+        "member",
+        0,
+    )
+    .await;
+    let res = trpc_mutation(
+        &addr,
+        "environment.remove",
+        json!({ "environmentId": prod_env_a_id }),
+        &unpriv_member.cookie,
+    )
+    .await;
+    assert_eq!(res.trpc_error_code(), "FORBIDDEN");
+
+    // Even with canDeleteEnvironments = true, missing project/env access MUST return FORBIDDEN.
+    sqlx::query(
+        r#"UPDATE "member" SET "canDeleteEnvironments" = true WHERE "user_id" = 'user_a_no_env_del' AND "organization_id" = 'org_a'"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("grant env delete without resource access");
+    let res = trpc_mutation(
+        &addr,
+        "environment.remove",
+        json!({ "environmentId": prod_env_a_id }),
+        &unpriv_member.cookie,
+    )
+    .await;
+    assert_eq!(res.trpc_error_code(), "FORBIDDEN");
+
+    // Round 1 Fix #2a: project.duplicate rejects a service belonging to a DIFFERENT environment
+    // in the same org (staging_id vs prod_env_a_id).
+    seed_application(
+        &pool,
+        "app_other_env",
+        "staging-only-app",
+        "staging-only-app-111222",
+        &staging_id,
+        "idle",
+        "user_a_owner",
+        None,
+    )
+    .await;
+    let res = trpc_mutation(
+        &addr,
+        "project.duplicate",
+        json!({
+            "sourceEnvironmentId": prod_env_a_id,
+            "name": "Cross-Env Reject",
+            "includeServices": true,
+            "selectedServices": [{ "id": "app_other_env", "type": "application" }],
+            "duplicateInSameProject": false
+        }),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.trpc_error_code(), "BAD_REQUEST");
+
+    // Round 1 Fix #2b: project.duplicate requires service:create when duplicating selected services.
+    let no_svc_create_member = seed_user(
+        &pool,
+        "user_a_no_svc_create",
+        "no-svc-create@example.com",
+        "org_a",
+        "member",
+        0,
+    )
+    .await;
+    sqlx::query(
+        r#"
+        UPDATE "member"
+        SET "canCreateProjects" = true,
+            "canCreateServices" = false,
+            "accesedProjects" = ARRAY[$1],
+            "accessedEnvironments" = ARRAY[$2],
+            "accesedServices" = ARRAY['app_a1']
+        WHERE "user_id" = 'user_a_no_svc_create' AND "organization_id" = 'org_a'
+        "#,
+    )
+    .bind(&proj_a_id)
+    .bind(&prod_env_a_id)
+    .execute(&pool)
+    .await
+    .expect("grant project create without service create");
+    let res = trpc_mutation(
+        &addr,
+        "project.duplicate",
+        json!({
+            "sourceEnvironmentId": prod_env_a_id,
+            "name": "Denied Service Duplicate",
+            "includeServices": true,
+            "selectedServices": [{ "id": "app_a1", "type": "application" }],
+            "duplicateInSameProject": false
+        }),
+        &no_svc_create_member.cookie,
+    )
+    .await;
+    assert_eq!(res.trpc_error_code(), "FORBIDDEN");
+
+    // Round 1 Fix #2c: project.duplicate clones backups for compose and libsql.
+    sqlx::query(
+        r#"
+        INSERT INTO "destination" (
+            "destinationId", "name", "accessKey", "secretAccessKey",
+            "bucket", "region", "endpoint", "organizationId"
+        )
+        VALUES ('dst_a1', 's3-main', 'ak', 'sk', 'backups', 'us-east-1', 'https://s3.example.com', 'org_a')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed destination");
+    sqlx::query(
+        r#"
+        INSERT INTO "compose" ("composeId", "name", "appName", "environmentId", "assignedTo", "createdAt")
+        VALUES ('cmp_a1', 'stack-app', 'stack-app-abc123', $1, 'user_a_owner', $2)
+        "#,
+    )
+    .bind(&prod_env_a_id)
+    .bind(Utc::now().to_rfc3339())
+    .execute(&pool)
+    .await
+    .expect("seed compose");
+    sqlx::query(
+        r#"
+        INSERT INTO "libsql" (
+            "libsqlId", "name", "appName", "databaseUser", "databasePassword",
+            "dockerImage", "createdAt", "environmentId", "assignedTo"
+        )
+        VALUES ('lsq_a1', 'edge-db', 'edge-db-def456', 'admin', 'pw', 'ghcr.io/tursodatabase/libsql-server:latest', $1, $2, 'user_a_owner')
+        "#,
+    )
+    .bind(Utc::now().to_rfc3339())
+    .bind(&prod_env_a_id)
+    .execute(&pool)
+    .await
+    .expect("seed libsql");
+    sqlx::query(
+        r#"
+        INSERT INTO "backup" (
+            "backupId", "appName", "schedule", "enabled", "database", "prefix",
+            "destinationId", "backupType", "databaseType", "composeId"
+        )
+        VALUES ('bkp_cmp_a1', 'backup-cmp-abc123', '0 0 * * *', true, 'stack', 'cmp/', 'dst_a1', 'compose'::"backupType", 'postgres'::"databaseType", 'cmp_a1')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed compose backup");
+    sqlx::query(
+        r#"
+        INSERT INTO "backup" (
+            "backupId", "appName", "schedule", "enabled", "database", "prefix",
+            "destinationId", "backupType", "databaseType", "libsqlId"
+        )
+        VALUES ('bkp_lsq_a1', 'backup-lsq-def456', '0 1 * * *', true, 'edge', 'lsq/', 'dst_a1', 'database'::"backupType", 'libsql'::"databaseType", 'lsq_a1')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed libsql backup");
+
+    let res = trpc_mutation(
+        &addr,
+        "project.duplicate",
+        json!({
+            "sourceEnvironmentId": prod_env_a_id,
+            "name": "Backup Clone",
+            "includeServices": true,
+            "selectedServices": [
+                { "id": "cmp_a1", "type": "compose" },
+                { "id": "lsq_a1", "type": "libsql" }
+            ],
+            "duplicateInSameProject": false
+        }),
+        &owner_a.cookie,
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.text());
+    let backup_clone_env_id = res.trpc_data()["environmentId"]
+        .as_str()
+        .expect("backup clone env id")
+        .to_owned();
+    let cloned_cmp_id: String =
+        sqlx::query_scalar(r#"SELECT "composeId" FROM "compose" WHERE "environmentId" = $1"#)
+            .bind(&backup_clone_env_id)
+            .fetch_one(&pool)
+            .await
+            .expect("cloned compose");
+    let cloned_lsq_id: String =
+        sqlx::query_scalar(r#"SELECT "libsqlId" FROM "libsql" WHERE "environmentId" = $1"#)
+            .bind(&backup_clone_env_id)
+            .fetch_one(&pool)
+            .await
+            .expect("cloned libsql");
+
+    let cmp_bkp = sqlx::query(
+        r#"SELECT "backupId", "appName" FROM "backup" WHERE "composeId" = $1"#,
+    )
+    .bind(&cloned_cmp_id)
+    .fetch_one(&pool)
+    .await
+    .expect("cloned compose backup");
+    assert_ne!(cmp_bkp.get::<String, _>("backupId"), "bkp_cmp_a1");
+    assert_ne!(cmp_bkp.get::<String, _>("appName"), "backup-cmp-abc123");
+
+    let lsq_bkp = sqlx::query(
+        r#"SELECT "backupId", "appName" FROM "backup" WHERE "libsqlId" = $1"#,
+    )
+    .bind(&cloned_lsq_id)
+    .fetch_one(&pool)
+    .await
+    .expect("cloned libsql backup");
+    assert_ne!(lsq_bkp.get::<String, _>("backupId"), "bkp_lsq_a1");
+    assert_ne!(lsq_bkp.get::<String, _>("appName"), "backup-lsq-def456");
+
+    sqlx::query(r#"DELETE FROM "application" WHERE "applicationId" = 'app_other_env'"#)
+        .execute(&pool)
+        .await
+        .expect("cleanup staging app");
     let res = trpc_mutation(
         &addr,
         "environment.remove",
