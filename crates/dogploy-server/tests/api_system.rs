@@ -228,6 +228,21 @@ async fn trpc_query(
     send_raw(addr, "GET", &target, &headers, "").await
 }
 
+async fn trpc_mutate(
+    addr: &str,
+    path: &str,
+    input: Option<Value>,
+    cookie: Option<&str>,
+) -> RawResponse {
+    let target = format!("/api/trpc/{path}");
+    let body = json!({ "json": input.unwrap_or_else(|| json!({})) }).to_string();
+    let mut headers: Vec<(&str, &str)> = vec![("Content-Type", "application/json")];
+    if let Some(c) = cookie {
+        headers.push(("Cookie", c));
+    }
+    send_raw(addr, "POST", &target, &headers, &body).await
+}
+
 fn cookie_header(token: &str) -> String {
     let signed = sign_session_token(token, TEST_SECRET);
     let encoded = urlencoding::encode(&signed);
@@ -771,6 +786,331 @@ async fn overview_router_org_isolation_and_member_allowlist() {
 
     let o2_sch = trpc_query(&addr, "overview.backupSchedules", None, Some(&c_owner2)).await;
     assert_eq!(o2_sch.trpc_data().as_array().unwrap().len(), 2);
+
+    server_handle.abort();
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}
+
+#[tokio::test]
+async fn user_remaining_18_procedures_and_security() {
+    let admin_url = match std::env::var("TEST_DATABASE_URL") {
+        Ok(v) if !v.is_empty() => v,
+        _ => {
+            eprintln!("skipping user_remaining_18_procedures_and_security: TEST_DATABASE_URL not set");
+            return;
+        }
+    };
+
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let (addr, _services, server_handle) = spawn_test_server(pool.clone()).await;
+
+    // Seed Org 1 (owner1, member1) and Org 2 (owner2, member2)
+    seed_user(&pool, "u_owner1", "owner1@example.com").await;
+    seed_user(&pool, "u_member1", "member1@example.com").await;
+    seed_user(&pool, "u_owner2", "owner2@example.com").await;
+    seed_user(&pool, "u_member2", "member2@example.com").await;
+
+    seed_org(&pool, "org_1", "Org One", "org-one", "u_owner1").await;
+    seed_org(&pool, "org_2", "Org Two", "org-two", "u_owner2").await;
+
+    let c_owner1 = seed_member_session(&pool, "u_owner1", "org_1", "owner", &[]).await;
+    let c_member1 = seed_member_session(&pool, "u_member1", "org_1", "member", &[]).await;
+    let _c_owner2 = seed_member_session(&pool, "u_owner2", "org_2", "owner", &[]).await;
+    let _c_member2 = seed_member_session(&pool, "u_member2", "org_2", "member", &[]).await;
+
+    // Mark owner1's session as sensitive-verified (seed_user already created credential account with TEST_PASS)
+    let owner1_pw = TEST_PASS;
+    sqlx::query(r#"UPDATE "session" SET "sensitive_verified_at" = now() WHERE "user_id" = 'u_owner1'"#)
+        .execute(&pool)
+        .await
+        .expect("mark owner1 sensitive verified");
+
+    // 1. user.session (public)
+    let unauth_sess = trpc_query(&addr, "user.session", None, None).await;
+    assert_eq!(unauth_sess.status, 200);
+    assert!(unauth_sess.trpc_data().is_null());
+
+    let auth_sess = trpc_query(&addr, "user.session", None, Some(&c_owner1)).await;
+    assert_eq!(auth_sess.status, 200);
+    assert_eq!(auth_sess.trpc_data()["user"]["id"], "u_owner1");
+    assert_eq!(auth_sess.trpc_data()["session"]["activeOrganizationId"], "org_1");
+
+    // 2. signInRequirementStatus & signInRequirementOrgs
+    sqlx::query(r#"UPDATE "organization" SET "sign_in_requirement" = 'two_factor' WHERE "id" = 'org_1'"#)
+        .execute(&pool)
+        .await
+        .expect("set sign_in_requirement");
+    let sir_status = trpc_query(&addr, "user.signInRequirementStatus", None, Some(&c_owner1)).await;
+    assert_eq!(sir_status.status, 200);
+    assert_eq!(sir_status.trpc_data()["userId"], "u_owner1");
+    assert_eq!(sir_status.trpc_data()["hasPassword"], true);
+    assert_eq!(sir_status.trpc_data()["hasPasskey"], false);
+    assert_eq!(sir_status.trpc_data()["organization"]["id"], "org_1");
+
+    let sir_orgs = trpc_query(&addr, "user.signInRequirementOrgs", None, Some(&c_owner1)).await;
+    assert_eq!(sir_orgs.status, 200);
+    assert_eq!(sir_orgs.trpc_data()["twoFactor"].as_array().unwrap().len(), 1);
+    assert_eq!(sir_orgs.trpc_data()["twoFactor"][0]["id"], "org_1");
+
+    // 3. listImpersonatableUsers & deleteAccountByEmail (always FORBIDDEN in self-hosted OSS)
+    let imp = trpc_query(&addr, "user.listImpersonatableUsers", Some(json!({ "search": "" })), Some(&c_owner1)).await;
+    assert_eq!(imp.trpc_error_code(), "FORBIDDEN");
+
+    let del_by_email = trpc_mutate(&addr, "user.deleteAccountByEmail", Some(json!({ "email": "member1@example.com" })), Some(&c_owner1)).await;
+    assert_eq!(del_by_email.trpc_error_code(), "FORBIDDEN");
+
+    // 4. listSessions & cross-org revokeSession denied
+    let sessions = trpc_query(&addr, "user.listSessions", None, Some(&c_owner1)).await;
+    assert_eq!(sessions.status, 200);
+    let sess_arr = sessions.trpc_data().as_array().unwrap().clone();
+    assert_eq!(sess_arr.len(), 2); // owner1 + member1 in org_1 only (no org_2!)
+    assert!(!sessions.text().contains("token\":"));
+
+    // Grab member2's session id (in org_2)
+    let member2_sess_id: String = sqlx::query_scalar(
+        r#"SELECT "id" FROM "session" WHERE "user_id" = 'u_member2' LIMIT 1"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("member2 sess");
+    let revoke_cross = trpc_mutate(&addr, "user.revokeSession", Some(json!({ "sessionId": member2_sess_id })), Some(&c_owner1)).await;
+    assert_eq!(revoke_cross.trpc_error_code(), "NOT_FOUND");
+    let still_exists: bool = sqlx::query_scalar(r#"SELECT EXISTS(SELECT 1 FROM "session" WHERE "id" = $1)"#)
+        .bind(&member2_sess_id)
+        .fetch_one(&pool)
+        .await
+        .expect("check session still exists");
+    assert!(still_exists, "cross-org session must not be deleted");
+
+    // Member cannot revoke owner1's session
+    let owner1_sess_id: String = sqlx::query_scalar(
+        r#"SELECT "id" FROM "session" WHERE "user_id" = 'u_owner1' LIMIT 1"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("owner1 sess");
+    let revoke_owner = trpc_mutate(&addr, "user.revokeSession", Some(json!({ "sessionId": owner1_sess_id })), Some(&c_member1)).await;
+    assert_eq!(revoke_owner.trpc_error_code(), "FORBIDDEN");
+
+    // Cannot revoke own current session
+    let revoke_self = trpc_mutate(&addr, "user.revokeSession", Some(json!({ "sessionId": owner1_sess_id })), Some(&c_owner1)).await;
+    assert_eq!(revoke_self.trpc_error_code(), "BAD_REQUEST");
+
+    // 5. cross-org assignPermissions denied
+    let assign_cross = trpc_mutate(
+        &addr,
+        "user.assignPermissions",
+        Some(json!({ "id": "u_member2", "canCreateProjects": true })),
+        Some(&c_owner1),
+    )
+    .await;
+    assert_eq!(assign_cross.trpc_error_code(), "NOT_FOUND");
+    let m2_can_create: bool = sqlx::query_scalar(
+        r#"SELECT "canCreateProjects" FROM "member" WHERE "user_id" = 'u_member2' AND "organization_id" = 'org_2'"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("check member2 perms");
+    assert!(!m2_can_create, "cross-org member perms must not be modified");
+
+    // Same-org assignPermissions works
+    let assign_ok = trpc_mutate(
+        &addr,
+        "user.assignPermissions",
+        Some(json!({ "id": "u_member1", "canCreateProjects": true, "accessedProjects": ["proj_a"] })),
+        Some(&c_owner1),
+    )
+    .await;
+    assert_eq!(assign_ok.status, 200);
+    let (m1_can_create, m1_projects): (bool, Vec<String>) = sqlx::query_as(
+        r#"SELECT "canCreateProjects", "accesedProjects" FROM "member" WHERE "user_id" = 'u_member1' AND "organization_id" = 'org_1'"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("check member1 perms");
+    assert!(m1_can_create);
+    assert_eq!(m1_projects, vec!["proj_a"]);
+
+    // 6. cross-org remove denied
+    let remove_cross = trpc_mutate(&addr, "user.remove", Some(json!({ "userId": "u_member2" })), Some(&c_owner1)).await;
+    assert_eq!(remove_cross.trpc_error_code(), "NOT_FOUND");
+    let m2_exists: bool = sqlx::query_scalar(r#"SELECT EXISTS(SELECT 1 FROM "user" WHERE "id" = 'u_member2')"#)
+        .fetch_one(&pool)
+        .await
+        .expect("check u_member2 exists");
+    assert!(m2_exists, "cross-org user must not be deleted");
+
+    // 7. getInvitations, getUserByToken, sendInvitation
+    sqlx::query(
+        r#"INSERT INTO "invitation" ("id", "organization_id", "email", "role", "status", "expires_at", "inviter_id", "created_at")
+           VALUES ('inv_1', 'org_1', 'owner1@example.com', 'member', 'pending', now() + interval '1 day', 'u_owner1', now()),
+                  ('inv_other', 'org_2', 'newbie@example.com', 'member', 'pending', now() + interval '1 day', 'u_owner2', now())"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed invitations");
+
+    let invs = trpc_query(&addr, "user.getInvitations", None, Some(&c_owner1)).await;
+    assert_eq!(invs.status, 200);
+    assert_eq!(invs.trpc_data().as_array().unwrap().len(), 1);
+    assert_eq!(invs.trpc_data()[0]["id"], "inv_1");
+    assert_eq!(invs.trpc_data()[0]["organization"]["id"], "org_1");
+
+    let by_tok = trpc_query(&addr, "user.getUserByToken", Some(json!({ "token": "inv_1" })), None).await;
+    assert_eq!(by_tok.status, 200);
+    assert_eq!(by_tok.trpc_data()["email"], "owner1@example.com");
+    assert_eq!(by_tok.trpc_data()["isExpired"], false);
+    assert_eq!(by_tok.trpc_data()["userAlreadyExists"], true);
+
+    // Seed email + notification in org_1
+    sqlx::query(
+        r#"INSERT INTO "email" ("emailId", "smtpServer", "smtpPort", "username", "password", "fromAddress", "toAddress")
+           VALUES ('em_1', 'smtp.example.com', 587, 'u', 'p', 'noreply@example.com', ARRAY['a@b.com'])"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed email");
+    sqlx::query(
+        r#"INSERT INTO "notification" ("notificationId", "name", "appDeploy", "appBuildError", "databaseBackup", "volumeBackup", "dokployRestart", "dokployBackup", "dockerCleanup", "serverThreshold", "notificationType", "createdAt", "emailId", "organizationId")
+           VALUES ('notif_1', 'SMTP', false, false, false, false, false, false, false, false, 'email', '2026-01-01T00:00:00.000Z', 'em_1', 'org_1')"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed notif");
+
+    // Cross-org sendInvitation denied
+    let send_cross = trpc_mutate(
+        &addr,
+        "user.sendInvitation",
+        Some(json!({ "invitationId": "inv_other", "notificationId": "notif_1" })),
+        Some(&c_owner1),
+    )
+    .await;
+    assert_eq!(send_cross.trpc_error_code(), "NOT_FOUND");
+
+    let send_ok = trpc_mutate(
+        &addr,
+        "user.sendInvitation",
+        Some(json!({ "invitationId": "inv_1", "notificationId": "notif_1" })),
+        Some(&c_owner1),
+    )
+    .await;
+    assert_eq!(send_ok.status, 200);
+    assert!(send_ok.trpc_data().as_str().unwrap().contains("/invitation?token=inv_1"));
+
+    // 8. generateToken
+    let tok = trpc_mutate(&addr, "user.generateToken", None, Some(&c_owner1)).await;
+    assert_eq!(tok.status, 200);
+    assert!(tok.trpc_data().as_str().unwrap().len() >= 16);
+
+    // 9. getBookmarkedTemplates & toggleTemplateBookmark
+    let bm0 = trpc_query(&addr, "user.getBookmarkedTemplates", None, Some(&c_owner1)).await;
+    assert_eq!(bm0.status, 200);
+    assert_eq!(bm0.trpc_data(), json!([]));
+
+    let t1 = trpc_mutate(&addr, "user.toggleTemplateBookmark", Some(json!({ "templateId": "tpl-next" })), Some(&c_owner1)).await;
+    assert_eq!(t1.status, 200);
+    assert_eq!(t1.trpc_data()["isBookmarked"], true);
+
+    let bm1 = trpc_query(&addr, "user.getBookmarkedTemplates", None, Some(&c_owner1)).await;
+    assert_eq!(bm1.trpc_data(), json!(["tpl-next"]));
+
+    let t2 = trpc_mutate(&addr, "user.toggleTemplateBookmark", Some(json!({ "templateId": "tpl-next" })), Some(&c_owner1)).await;
+    assert_eq!(t2.trpc_data()["isBookmarked"], false);
+
+    // 10. createUserWithCredentials: enforces MAX_PASSWORD_BYTES=72 & normalize_email
+    let too_long_pw = format!("Aa1!{}", "x".repeat(72));
+    let long_res = trpc_mutate(
+        &addr,
+        "user.createUserWithCredentials",
+        Some(json!({ "email": "NewUser@Example.COM", "password": too_long_pw, "role": "member" })),
+        Some(&c_owner1),
+    )
+    .await;
+    assert_eq!(long_res.trpc_error_code(), "BAD_REQUEST");
+
+    let owner_role_res = trpc_mutate(
+        &addr,
+        "user.createUserWithCredentials",
+        Some(json!({ "email": "NewUser@Example.COM", "password": "Str0ng!Password", "role": "owner" })),
+        Some(&c_owner1),
+    )
+    .await;
+    assert_eq!(owner_role_res.trpc_error_code(), "FORBIDDEN");
+
+    let create_ok = trpc_mutate(
+        &addr,
+        "user.createUserWithCredentials",
+        Some(json!({ "email": "  NewUser@Example.COM  ", "password": "Str0ng!Password", "role": "member" })),
+        Some(&c_owner1),
+    )
+    .await;
+    assert_eq!(create_ok.status, 200);
+    assert_eq!(create_ok.trpc_data()["email"], "newuser@example.com");
+    assert_eq!(create_ok.trpc_data()["role"], "member");
+
+    // 11. requestAccountDeletionCode & deleteAccount (hashed, expiring, constant-time verify)
+    let bad_pw_del = trpc_mutate(
+        &addr,
+        "user.requestAccountDeletionCode",
+        Some(json!({ "password": "WrongPassword!1" })),
+        Some(&c_owner1),
+    )
+    .await;
+    assert_eq!(bad_pw_del.trpc_error_code(), "BAD_REQUEST");
+
+    let req_code = trpc_mutate(
+        &addr,
+        "user.requestAccountDeletionCode",
+        Some(json!({ "password": owner1_pw })),
+        Some(&c_owner1),
+    )
+    .await;
+    assert_eq!(req_code.status, 200);
+    assert_eq!(req_code.trpc_data()["expiresInMinutes"], 15);
+
+    // Wrong code fails closed
+    let bad_code = trpc_mutate(&addr, "user.deleteAccount", Some(json!({ "code": "000000" })), Some(&c_owner1)).await;
+    assert_eq!(bad_code.trpc_error_code(), "BAD_REQUEST");
+
+    // Expired code fails closed (inject expired hash directly)
+    let valid_code = "123456";
+    let valid_hash = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(valid_code.as_bytes()))
+    };
+    sqlx::query(
+        r#"UPDATE "verification" SET "value" = $1, "expires_at" = now() - interval '1 minute' WHERE "identifier" = 'account-deletion:u_owner1'"#,
+    )
+    .bind(&valid_hash)
+    .execute(&pool)
+    .await
+    .expect("expire deletion code");
+    let expired_del = trpc_mutate(&addr, "user.deleteAccount", Some(json!({ "code": valid_code })), Some(&c_owner1)).await;
+    assert_eq!(expired_del.trpc_error_code(), "BAD_REQUEST");
+
+    // Valid non-expired code deletes account
+    sqlx::query(
+        r#"INSERT INTO "verification" ("id", "identifier", "value", "expires_at", "created_at", "updated_at")
+           VALUES ('ver_del1', 'account-deletion:u_owner1', $1, now() + interval '10 minutes', now(), now())"#,
+    )
+    .bind(&valid_hash)
+    .execute(&pool)
+    .await
+    .expect("re-insert valid deletion code");
+    let ok_del = trpc_mutate(&addr, "user.deleteAccount", Some(json!({ "code": valid_code })), Some(&c_owner1)).await;
+    assert_eq!(ok_del.status, 200);
+    let owner1_exists: bool = sqlx::query_scalar(r#"SELECT EXISTS(SELECT 1 FROM "user" WHERE "id" = 'u_owner1')"#)
+        .fetch_one(&pool)
+        .await
+        .expect("check u_owner1 deleted");
+    assert!(!owner1_exists);
+
+    // 12. Ensure explicitly unported procedures still return 501 NOT_IMPLEMENTED
+    for unported in ["user.getBackups", "user.getMonitoringStatus", "user.getServerMetrics", "user.listPasskeys"] {
+        let res = trpc_query(&addr, unported, None, Some(&c_member1)).await;
+        assert_eq!(res.status, 501, "{unported} must remain 501");
+    }
 
     server_handle.abort();
     teardown_temp_db(&admin_url, &db_name, pool).await;

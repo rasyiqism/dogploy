@@ -1,19 +1,23 @@
-//! Port of the 10 core procedures from upstream `user` tRPC router.
+//! Port of the 28 self-hosted procedures from upstream `user` tRPC router.
 //!
-//! Unported `user.*` procedures are intentionally NOT registered so they return
-//! `501 NOT_IMPLEMENTED` via the tRPC dispatcher.
+//! Unported `user.*` procedures (`getBackups`, `getMonitoringStatus`,
+//! `getServerMetrics`, `listPasskeys`) are intentionally NOT registered so they
+//! return `501 NOT_IMPLEMENTED` via the tRPC dispatcher.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
+use chrono::{Duration, NaiveDateTime, Utc};
 use dogploy_auth::{
     hash_api_key, hash_password, is_admin_or_owner, load_member_permissions, verify_password,
-    MemberPermissions,
+    MemberPermissions, MAX_PASSWORD_BYTES,
 };
 use dogploy_trpc::{SuperValue, TrpcError, TrpcErrorCode, TrpcOutput, TrpcRouter};
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 
 use crate::api::context::{
@@ -27,11 +31,178 @@ use crate::api::context::{
 
 const API_KEY_NAME_MAX_LENGTH: usize = 32;
 const MAX_API_KEY_EXPIRES_IN_SECS: i64 = 60 * 60 * 24 * 365 * 10;
+const ACCOUNT_DELETION_CODE_TTL_MINUTES: i64 = 15;
+const ACCOUNT_DELETION_IDENTIFIER_PREFIX: &str = "account-deletion:";
+
+fn normalize_email(raw: &str) -> String {
+    raw.trim().to_lowercase()
+}
+
+fn hash_deletion_code(code: &str) -> String {
+    hex::encode(Sha256::digest(code.trim().as_bytes()))
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn generate_deletion_code() -> String {
+    let mut bytes = [0u8; 4];
+    OsRng.fill_bytes(&mut bytes);
+    let num = u32::from_be_bytes(bytes) % 1_000_000;
+    format!("{num:06}")
+}
+
+async fn transfer_git_providers_to_org_owners(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: &str,
+) -> Result<(), TrpcError> {
+    let org_ids: Vec<String> = sqlx::query_scalar(
+        r#"SELECT DISTINCT "organizationId" FROM "git_provider" WHERE "userId" = $1"#,
+    )
+    .bind(user_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_db_err)?;
+
+    for org_id in org_ids {
+        let owner_id: Option<String> = sqlx::query_scalar(
+            r#"SELECT "owner_id" FROM "organization" WHERE "id" = $1 LIMIT 1"#,
+        )
+        .bind(&org_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_db_err)?;
+
+        if let Some(owner_id) = owner_id {
+            if owner_id != user_id {
+                sqlx::query(
+                    r#"
+                    UPDATE "git_provider"
+                    SET "userId" = $1
+                    WHERE "userId" = $2 AND "organizationId" = $3
+                    "#,
+                )
+                .bind(&owner_id)
+                .bind(user_id)
+                .bind(&org_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(map_db_err)?;
+            }
+        }
+    }
+
+    Ok(())
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UserIdInput {
     user_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionIdInput {
+    session_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TokenInput {
+    token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListImpersonatableUsersInput {
+    #[serde(default)]
+    search: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteAccountByEmailInput {
+    #[allow(dead_code)]
+    email: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestAccountDeletionCodeInput {
+    #[serde(default)]
+    password: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteAccountInput {
+    code: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssignPermissionsInput {
+    id: String,
+    #[serde(default)]
+    accessed_projects: Option<Vec<String>>,
+    #[serde(default)]
+    accessed_environments: Option<Vec<String>>,
+    #[serde(default)]
+    accessed_services: Option<Vec<String>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    accessed_git_providers: Option<Vec<String>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    accessed_servers: Option<Vec<String>>,
+    #[serde(default)]
+    can_create_projects: Option<bool>,
+    #[serde(default)]
+    can_create_services: Option<bool>,
+    #[serde(default)]
+    can_delete_projects: Option<bool>,
+    #[serde(default)]
+    can_delete_services: Option<bool>,
+    #[serde(default)]
+    can_access_to_docker: Option<bool>,
+    #[serde(default)]
+    can_access_to_traefik_files: Option<bool>,
+    #[serde(default)]
+    can_access_to_api: Option<bool>,
+    #[serde(rename = "canAccessToSSHKeys", default)]
+    can_access_to_ssh_keys: Option<bool>,
+    #[serde(default)]
+    can_access_to_git_providers: Option<bool>,
+    #[serde(default)]
+    can_delete_environments: Option<bool>,
+    #[serde(default)]
+    can_create_environments: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateUserWithCredentialsInput {
+    email: String,
+    password: String,
+    role: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SendInvitationInput {
+    invitation_id: String,
+    notification_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToggleTemplateBookmarkInput {
+    template_id: String,
 }
 
 #[derive(Deserialize)]
@@ -1196,6 +1367,1187 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 .map_err(map_db_err)?;
 
                 Ok(Value::Bool(true))
+            }
+        });
+    }
+
+    // 11. user.session (public)
+    {
+        router.register_query("user.session", move |_input, ctx| async move {
+            let Ok(session) = require_session(&ctx) else {
+                return Ok(Value::Null);
+            };
+            let Some(active_org_id) = session.active_organization_id else {
+                return Ok(Value::Null);
+            };
+            Ok(json!({
+                "user": { "id": session.user_id },
+                "session": { "activeOrganizationId": active_org_id },
+            }))
+        });
+    }
+
+    // 12. user.signInRequirementStatus
+    {
+        let svc = Arc::clone(&services);
+        router.register_query("user.signInRequirementStatus", move |_input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let session = require_session(&ctx)?;
+                let org_id = session.active_organization_id.clone();
+
+                let org = if let Some(ref oid) = org_id {
+                    sqlx::query(
+                        r#"SELECT "id", "name", "sign_in_requirement" FROM "organization" WHERE "id" = $1 LIMIT 1"#,
+                    )
+                    .bind(oid)
+                    .fetch_optional(&svc.pool)
+                    .await
+                    .map_err(map_db_err)?
+                } else {
+                    None
+                };
+
+                let enforce_sso: bool = sqlx::query_scalar(
+                    r#"SELECT COALESCE("enforceSSO", false) FROM "webServerSettings" ORDER BY "created_at" ASC NULLS LAST LIMIT 1"#,
+                )
+                .fetch_optional(&svc.pool)
+                .await
+                .map_err(map_db_err)?
+                .unwrap_or(false);
+
+                let account_providers: Vec<String> = sqlx::query_scalar(
+                    r#"SELECT "provider_id" FROM "account" WHERE "user_id" = $1"#,
+                )
+                .bind(&session.user_id)
+                .fetch_all(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let org_sso_providers: Vec<String> = if let Some(ref oid) = org_id {
+                    sqlx::query_scalar(
+                        r#"SELECT "provider_id" FROM "sso_provider" WHERE "organization_id" = $1"#,
+                    )
+                    .bind(oid)
+                    .fetch_all(&svc.pool)
+                    .await
+                    .map_err(map_db_err)?
+                } else {
+                    Vec::new()
+                };
+
+                let linked: HashSet<&str> = account_providers.iter().map(String::as_str).collect();
+                let sso_provider_id = org_sso_providers
+                    .iter()
+                    .find(|p| linked.contains(p.as_str()))
+                    .or_else(|| org_sso_providers.first())
+                    .cloned();
+
+                let two_factor_enabled: bool = sqlx::query_scalar(
+                    r#"SELECT COALESCE("two_factor_enabled", false) FROM "user" WHERE "id" = $1"#,
+                )
+                .bind(&session.user_id)
+                .fetch_optional(&svc.pool)
+                .await
+                .map_err(map_db_err)?
+                .unwrap_or(false);
+
+                let has_password: bool = sqlx::query_scalar(
+                    r#"
+                    SELECT EXISTS (
+                        SELECT 1 FROM "account"
+                        WHERE "user_id" = $1
+                          AND "provider_id" = 'credential'
+                          AND "password" IS NOT NULL
+                          AND "password" <> ''
+                    )
+                    "#,
+                )
+                .bind(&session.user_id)
+                .fetch_one(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let has_passkey: bool = sqlx::query_scalar(
+                    r#"SELECT EXISTS (SELECT 1 FROM "passkey" WHERE "user_id" = $1)"#,
+                )
+                .bind(&session.user_id)
+                .fetch_one(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let org_json = org.map(|r| {
+                    json!({
+                        "id": r.get::<String, _>("id"),
+                        "name": r.get::<String, _>("name"),
+                    })
+                });
+
+                Ok(json!({
+                    "block": Value::Null,
+                    "organization": org_json,
+                    "userId": session.user_id,
+                    "twoFactorEnabled": two_factor_enabled,
+                    "hasPassword": has_password,
+                    "hasPasskey": has_passkey,
+                    "canChangeSignInFactors": !is_api_key_request(&ctx),
+                    "enforceSSO": enforce_sso,
+                    "ssoProviderId": sso_provider_id,
+                }))
+            }
+        });
+    }
+
+    // 13. user.signInRequirementOrgs
+    {
+        let svc = Arc::clone(&services);
+        router.register_query("user.signInRequirementOrgs", move |_input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let session = require_session(&ctx)?;
+                let rows = sqlx::query(
+                    r#"
+                    SELECT o."id", o."name", o."sign_in_requirement"
+                    FROM "organization" o
+                    INNER JOIN "member" m ON m."organization_id" = o."id"
+                    WHERE m."user_id" = $1
+                      AND o."sign_in_requirement" IN ('two_factor', 'passkey')
+                    ORDER BY o."name" ASC
+                    "#,
+                )
+                .bind(&session.user_id)
+                .fetch_all(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let mut two_factor = Vec::new();
+                let mut passkey = Vec::new();
+                for r in rows {
+                    let req: String = r.get("sign_in_requirement");
+                    let item = json!({
+                        "id": r.get::<String, _>("id"),
+                        "name": r.get::<String, _>("name"),
+                    });
+                    if req == "two_factor" {
+                        two_factor.push(item);
+                    } else if req == "passkey" {
+                        passkey.push(item);
+                    }
+                }
+
+                Ok(json!({
+                    "twoFactor": two_factor,
+                    "passkey": passkey,
+                }))
+            }
+        });
+    }
+
+    // 14. user.listImpersonatableUsers (always FORBIDDEN in self-hosted OSS mode)
+    {
+        router.register_query("user.listImpersonatableUsers", move |input, ctx| async move {
+            let _session = require_session(&ctx)?;
+            let parsed: ListImpersonatableUsersInput = if input.is_null() {
+                ListImpersonatableUsersInput {
+                    search: String::new(),
+                }
+            } else {
+                parse_input(input)?
+            };
+            if parsed.search.chars().count() > 255 {
+                return Err(TrpcError::bad_request("Search must be at most 255 characters"));
+            }
+            Err(TrpcError::new(
+                TrpcErrorCode::Forbidden,
+                "Only the root account can list users to impersonate",
+            ))
+        });
+    }
+
+    // 15. user.listSessions
+    {
+        let svc = Arc::clone(&services);
+        router.register_query_typed("user.listSessions", move |_input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                let is_owner = perms.role == "owner";
+
+                let rows = if is_owner {
+                    sqlx::query(
+                        r#"
+                        SELECT
+                            s."id",
+                            s."user_id",
+                            u."email",
+                            u."firstName",
+                            u."lastName",
+                            s."ip_address",
+                            s."user_agent",
+                            s."created_at",
+                            s."expires_at"
+                        FROM "session" s
+                        INNER JOIN "user" u ON u."id" = s."user_id"
+                        INNER JOIN "member" m
+                            ON m."user_id" = s."user_id" AND m."organization_id" = $1
+                        ORDER BY s."created_at" DESC
+                        "#,
+                    )
+                    .bind(&org_id)
+                    .fetch_all(&svc.pool)
+                    .await
+                    .map_err(map_db_err)?
+                } else {
+                    sqlx::query(
+                        r#"
+                        SELECT
+                            s."id",
+                            s."user_id",
+                            u."email",
+                            u."firstName",
+                            u."lastName",
+                            s."ip_address",
+                            s."user_agent",
+                            s."created_at",
+                            s."expires_at"
+                        FROM "session" s
+                        INNER JOIN "user" u ON u."id" = s."user_id"
+                        INNER JOIN "member" m
+                            ON m."user_id" = s."user_id" AND m."organization_id" = $1
+                        WHERE s."user_id" = $2
+                        ORDER BY s."created_at" DESC
+                        "#,
+                    )
+                    .bind(&org_id)
+                    .bind(&session.user_id)
+                    .fetch_all(&svc.pool)
+                    .await
+                    .map_err(map_db_err)?
+                };
+
+                let out: Vec<SuperValue> = rows
+                    .into_iter()
+                    .map(|r| {
+                        let id: String = r.get("id");
+                        let is_current = id == session.session_id;
+                        super_obj(vec![
+                            ("id", SuperValue::String(id)),
+                            ("userId", SuperValue::String(r.get("user_id"))),
+                            ("email", SuperValue::String(r.get("email"))),
+                            ("firstName", SuperValue::String(r.get("firstName"))),
+                            ("lastName", SuperValue::String(r.get("lastName"))),
+                            ("ipAddress", super_opt_str(r.get("ip_address"))),
+                            ("userAgent", super_opt_str(r.get("user_agent"))),
+                            ("createdAt", super_date(r.get("created_at"))),
+                            ("expiresAt", super_date(r.get("expires_at"))),
+                            ("isCurrent", SuperValue::Bool(is_current)),
+                        ])
+                    })
+                    .collect();
+
+                Ok(TrpcOutput::Super(SuperValue::Array(out)))
+            }
+        });
+    }
+
+    // 16. user.revokeSession
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("user.revokeSession", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                let parsed: SessionIdInput = parse_input(input)?;
+                let is_owner = perms.role == "owner";
+
+                let target = sqlx::query(
+                    r#"
+                    SELECT s."id", s."user_id"
+                    FROM "session" s
+                    INNER JOIN "member" m
+                        ON m."user_id" = s."user_id" AND m."organization_id" = $1
+                    WHERE s."id" = $2
+                    LIMIT 1
+                    "#,
+                )
+                .bind(&org_id)
+                .bind(&parsed.session_id)
+                .fetch_optional(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let Some(target) = target else {
+                    return Err(TrpcError::new(TrpcErrorCode::NotFound, "Session not found"));
+                };
+
+                let target_id: String = target.get("id");
+                let target_user_id: String = target.get("user_id");
+
+                if target_id == session.session_id {
+                    return Err(TrpcError::bad_request(
+                        "Cannot revoke your own session. Use logout instead.",
+                    ));
+                }
+                if !is_owner && target_user_id != session.user_id {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::Forbidden,
+                        "You can only revoke your own sessions",
+                    ));
+                }
+
+                sqlx::query(
+                    r#"DELETE FROM "session" WHERE "id" = $1 AND "user_id" = $2"#,
+                )
+                .bind(&target_id)
+                .bind(&target_user_id)
+                .execute(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                Ok(Value::Bool(true))
+            }
+        });
+    }
+
+    // 17. user.getUserByToken (public)
+    {
+        let svc = Arc::clone(&services);
+        router.register_query("user.getUserByToken", move |input, _ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let parsed: TokenInput = parse_input(input)?;
+                if parsed.token.trim().is_empty() {
+                    return Err(TrpcError::bad_request("Token is required"));
+                }
+
+                let row = sqlx::query(
+                    r#"
+                    SELECT "id", "email", "status", "expires_at", "role", "inviter_id"
+                    FROM "invitation"
+                    WHERE "id" = $1
+                    LIMIT 1
+                    "#,
+                )
+                .bind(&parsed.token)
+                .fetch_optional(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let Some(row) = row else {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::NotFound,
+                        "Invitation not found",
+                    ));
+                };
+
+                let email: String = row.get("email");
+                let expires_at: NaiveDateTime = row.get("expires_at");
+                let user_exists: bool = sqlx::query_scalar(
+                    r#"SELECT EXISTS (SELECT 1 FROM "user" WHERE lower("email") = lower($1))"#,
+                )
+                .bind(&email)
+                .fetch_one(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                Ok(json!({
+                    "id": row.get::<String, _>("id"),
+                    "email": email,
+                    "status": row.get::<String, _>("status"),
+                    "role": row.get::<Option<String>, _>("role"),
+                    "inviterId": row.get::<String, _>("inviter_id"),
+                    "isExpired": expires_at < Utc::now().naive_utc(),
+                    "userAlreadyExists": user_exists,
+                }))
+            }
+        });
+    }
+
+    // 18. user.remove
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("user.remove", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                require_sensitive_verification(&svc, &session.session_id, is_api_key_request(&ctx))
+                    .await?;
+                let parsed: UserIdInput = parse_input(input)?;
+
+                if !is_admin_or_owner(&perms) {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::Forbidden,
+                        "Only owners or admins can delete users",
+                    ));
+                }
+
+                let target_role: Option<String> = sqlx::query_scalar(
+                    r#"
+                    SELECT "role" FROM "member"
+                    WHERE "user_id" = $1 AND "organization_id" = $2
+                    LIMIT 1
+                    "#,
+                )
+                .bind(&parsed.user_id)
+                .bind(&org_id)
+                .fetch_optional(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let Some(target_role) = target_role else {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::NotFound,
+                        "Target user is not a member of this organization",
+                    ));
+                };
+
+                if target_role == "owner" {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::Forbidden,
+                        "You cannot delete the organization owner",
+                    ));
+                }
+
+                let instance_owner_id = resolve_instance_owner_id(&svc.pool).await?;
+                if instance_owner_id.as_deref() == Some(parsed.user_id.as_str()) {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::Forbidden,
+                        "You cannot delete the instance owner",
+                    ));
+                }
+
+                if target_role == "admin" && parsed.user_id == session.user_id {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::Forbidden,
+                        "Admins cannot delete themselves. Ask the owner or another admin.",
+                    ));
+                }
+
+                if perms.role == "admin" && target_role == "admin" {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::Forbidden,
+                        "Only the organization owner can delete admins. Admins can only delete members.",
+                    ));
+                }
+
+                let mut tx = svc.pool.begin().await.map_err(map_db_err)?;
+                transfer_git_providers_to_org_owners(&mut tx, &parsed.user_id).await?;
+                sqlx::query(r#"DELETE FROM "user" WHERE "id" = $1"#)
+                    .bind(&parsed.user_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                tx.commit().await.map_err(map_db_err)?;
+
+                Ok(Value::Bool(true))
+            }
+        });
+    }
+
+    // 19. user.requestAccountDeletionCode
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("user.requestAccountDeletionCode", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let session = require_session(&ctx)?;
+                if is_api_key_request(&ctx) {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::Forbidden,
+                        "Account deletion cannot be performed with an API key",
+                    ));
+                }
+                let parsed: RequestAccountDeletionCodeInput = if input.is_null() {
+                    RequestAccountDeletionCodeInput { password: None }
+                } else {
+                    parse_input(input)?
+                };
+
+                let owns_org: bool = sqlx::query_scalar(
+                    r#"SELECT EXISTS (SELECT 1 FROM "organization" WHERE "owner_id" = $1)"#,
+                )
+                .bind(&session.user_id)
+                .fetch_one(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+                if !owns_org {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::Forbidden,
+                        "Only organization owners can delete their account",
+                    ));
+                }
+
+                let stored_hash: Option<Option<String>> = sqlx::query_scalar(
+                    r#"
+                    SELECT "password" FROM "account"
+                    WHERE "user_id" = $1 AND "provider_id" = 'credential'
+                    LIMIT 1
+                    "#,
+                )
+                .bind(&session.user_id)
+                .fetch_optional(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                if let Some(Some(hash)) = stored_hash {
+                    if !svc.consume_verification_attempt(&session.user_id) {
+                        return Err(TrpcError::new(
+                            TrpcErrorCode::TooManyRequests,
+                            "Too many failed attempts. Try again in a few minutes.",
+                        ));
+                    }
+                    let pw = parsed.password.unwrap_or_default();
+                    let ok = tokio::task::spawn_blocking(move || verify_password(&pw, &hash))
+                        .await
+                        .map_err(|_| {
+                            TrpcError::new(
+                                TrpcErrorCode::InternalServerError,
+                                "Password verification failed",
+                            )
+                        })?;
+                    if !ok {
+                        return Err(TrpcError::bad_request("The password is incorrect"));
+                    }
+                    svc.reset_verification_attempts(&session.user_id);
+                }
+
+                let identifier = format!("{ACCOUNT_DELETION_IDENTIFIER_PREFIX}{}", session.user_id);
+                let code = generate_deletion_code();
+                let code_hash = hash_deletion_code(&code);
+                let now = Utc::now().naive_utc();
+                let expires_at = now + Duration::minutes(ACCOUNT_DELETION_CODE_TTL_MINUTES);
+                let ver_id = generate_id();
+
+                let mut tx = svc.pool.begin().await.map_err(map_db_err)?;
+                sqlx::query(r#"DELETE FROM "verification" WHERE "identifier" = $1"#)
+                    .bind(&identifier)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                sqlx::query(
+                    r#"
+                    INSERT INTO "verification" ("id", "identifier", "value", "expires_at", "created_at", "updated_at")
+                    VALUES ($1, $2, $3, $4, $5, $5)
+                    "#,
+                )
+                .bind(&ver_id)
+                .bind(&identifier)
+                .bind(&code_hash)
+                .bind(expires_at)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_db_err)?;
+                tx.commit().await.map_err(map_db_err)?;
+
+                Ok(json!({ "expiresInMinutes": ACCOUNT_DELETION_CODE_TTL_MINUTES }))
+            }
+        });
+    }
+
+    // 20. user.deleteAccount
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("user.deleteAccount", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let session = require_session(&ctx)?;
+                if is_api_key_request(&ctx) {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::Forbidden,
+                        "Account deletion cannot be performed with an API key",
+                    ));
+                }
+                let parsed: DeleteAccountInput = parse_input(input)?;
+                let trimmed_code = parsed.code.trim();
+                if trimmed_code.is_empty() {
+                    return Err(TrpcError::bad_request("Verification code is required"));
+                }
+
+                let owns_org: bool = sqlx::query_scalar(
+                    r#"SELECT EXISTS (SELECT 1 FROM "organization" WHERE "owner_id" = $1)"#,
+                )
+                .bind(&session.user_id)
+                .fetch_one(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+                if !owns_org {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::Forbidden,
+                        "Only organization owners can delete their account",
+                    ));
+                }
+
+                if !svc.consume_verification_attempt(&session.user_id) {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::TooManyRequests,
+                        "Too many failed attempts. Try again in a few minutes.",
+                    ));
+                }
+
+                let identifier = format!("{ACCOUNT_DELETION_IDENTIFIER_PREFIX}{}", session.user_id);
+                let now = Utc::now().naive_utc();
+                let row = sqlx::query(
+                    r#"
+                    SELECT "id", "value", "expires_at"
+                    FROM "verification"
+                    WHERE "identifier" = $1
+                    ORDER BY "created_at" DESC NULLS LAST
+                    LIMIT 1
+                    "#,
+                )
+                .bind(&identifier)
+                .fetch_optional(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let Some(row) = row else {
+                    return Err(TrpcError::bad_request(
+                        "Invalid or expired account deletion code",
+                    ));
+                };
+
+                let ver_id: String = row.get("id");
+                let stored_hash: String = row.get("value");
+                let expires_at: NaiveDateTime = row.get("expires_at");
+
+                if expires_at <= now {
+                    sqlx::query(r#"DELETE FROM "verification" WHERE "id" = $1"#)
+                        .bind(&ver_id)
+                        .execute(&svc.pool)
+                        .await
+                        .map_err(map_db_err)?;
+                    return Err(TrpcError::bad_request(
+                        "Invalid or expired account deletion code",
+                    ));
+                }
+
+                let candidate_hash = hash_deletion_code(trimmed_code);
+                if !ct_eq(stored_hash.as_bytes(), candidate_hash.as_bytes()) {
+                    return Err(TrpcError::bad_request(
+                        "Invalid or expired account deletion code",
+                    ));
+                }
+
+                let mut tx = svc.pool.begin().await.map_err(map_db_err)?;
+                let consumed: Option<String> = sqlx::query_scalar(
+                    r#"DELETE FROM "verification" WHERE "id" = $1 AND "identifier" = $2 RETURNING "id""#,
+                )
+                .bind(&ver_id)
+                .bind(&identifier)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_db_err)?;
+                if consumed.is_none() {
+                    return Err(TrpcError::bad_request(
+                        "Invalid or expired account deletion code",
+                    ));
+                }
+
+                transfer_git_providers_to_org_owners(&mut tx, &session.user_id).await?;
+                sqlx::query(r#"DELETE FROM "user" WHERE "id" = $1"#)
+                    .bind(&session.user_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                tx.commit().await.map_err(map_db_err)?;
+                svc.reset_verification_attempts(&session.user_id);
+
+                Ok(Value::Bool(true))
+            }
+        });
+    }
+
+    // 21. user.deleteAccountByEmail (always FORBIDDEN in self-hosted OSS mode)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("user.deleteAccountByEmail", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let session = require_session(&ctx)?;
+                require_sensitive_verification(&svc, &session.session_id, is_api_key_request(&ctx))
+                    .await?;
+                let _parsed: DeleteAccountByEmailInput = parse_input(input)?;
+                Err(TrpcError::new(
+                    TrpcErrorCode::Forbidden,
+                    "Only the root account can delete accounts by email",
+                ))
+            }
+        });
+    }
+
+    // 22. user.assignPermissions
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("user.assignPermissions", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                require_permission(&perms, "member", "update")?;
+                require_sensitive_verification(&svc, &session.session_id, is_api_key_request(&ctx))
+                    .await?;
+                let parsed: AssignPermissionsInput = parse_input(input)?;
+
+                let target_exists: bool = sqlx::query_scalar(
+                    r#"
+                    SELECT EXISTS (
+                        SELECT 1 FROM "member"
+                        WHERE "user_id" = $1 AND "organization_id" = $2
+                    )
+                    "#,
+                )
+                .bind(&parsed.id)
+                .bind(&org_id)
+                .fetch_one(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                if !target_exists {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::NotFound,
+                        "User not found in this organization",
+                    ));
+                }
+
+                // Note: accessedGitProviders and accessedServers are enterprise-only and
+                // intentionally not mutated in self-hosted OSS mode.
+                sqlx::query(
+                    r#"
+                    UPDATE "member"
+                    SET
+                        "accesedProjects" = COALESCE($1, "accesedProjects"),
+                        "accessedEnvironments" = COALESCE($2, "accessedEnvironments"),
+                        "accesedServices" = COALESCE($3, "accesedServices"),
+                        "canCreateProjects" = COALESCE($4, "canCreateProjects"),
+                        "canCreateServices" = COALESCE($5, "canCreateServices"),
+                        "canDeleteProjects" = COALESCE($6, "canDeleteProjects"),
+                        "canDeleteServices" = COALESCE($7, "canDeleteServices"),
+                        "canAccessToDocker" = COALESCE($8, "canAccessToDocker"),
+                        "canAccessToTraefikFiles" = COALESCE($9, "canAccessToTraefikFiles"),
+                        "canAccessToAPI" = COALESCE($10, "canAccessToAPI"),
+                        "canAccessToSSHKeys" = COALESCE($11, "canAccessToSSHKeys"),
+                        "canAccessToGitProviders" = COALESCE($12, "canAccessToGitProviders"),
+                        "canDeleteEnvironments" = COALESCE($13, "canDeleteEnvironments"),
+                        "canCreateEnvironments" = COALESCE($14, "canCreateEnvironments")
+                    WHERE "user_id" = $15 AND "organization_id" = $16
+                    "#,
+                )
+                .bind(parsed.accessed_projects)
+                .bind(parsed.accessed_environments)
+                .bind(parsed.accessed_services)
+                .bind(parsed.can_create_projects)
+                .bind(parsed.can_create_services)
+                .bind(parsed.can_delete_projects)
+                .bind(parsed.can_delete_services)
+                .bind(parsed.can_access_to_docker)
+                .bind(parsed.can_access_to_traefik_files)
+                .bind(parsed.can_access_to_api)
+                .bind(parsed.can_access_to_ssh_keys)
+                .bind(parsed.can_access_to_git_providers)
+                .bind(parsed.can_delete_environments)
+                .bind(parsed.can_create_environments)
+                .bind(&parsed.id)
+                .bind(&org_id)
+                .execute(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                Ok(Value::Bool(true))
+            }
+        });
+    }
+
+    // 23. user.getInvitations
+    {
+        let svc = Arc::clone(&services);
+        router.register_query_typed("user.getInvitations", move |_input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let session = require_session(&ctx)?;
+                let now = Utc::now().naive_utc();
+                let rows = sqlx::query(
+                    r#"
+                    SELECT
+                        i."id",
+                        i."organization_id",
+                        i."email",
+                        i."role",
+                        i."status",
+                        i."expires_at",
+                        i."inviter_id",
+                        i."team_id",
+                        i."created_at",
+                        o."id" AS o_id,
+                        o."name" AS o_name,
+                        o."slug" AS o_slug,
+                        o."logo" AS o_logo
+                    FROM "invitation" i
+                    INNER JOIN "organization" o ON o."id" = i."organization_id"
+                    WHERE lower(i."email") = lower($1)
+                      AND i."expires_at" > $2
+                      AND i."status" = 'pending'
+                    ORDER BY i."created_at" DESC
+                    "#,
+                )
+                .bind(&session.email)
+                .bind(now)
+                .fetch_all(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let out: Vec<SuperValue> = rows
+                    .into_iter()
+                    .map(|r| {
+                        super_obj(vec![
+                            ("id", SuperValue::String(r.get("id"))),
+                            ("organizationId", SuperValue::String(r.get("organization_id"))),
+                            ("email", SuperValue::String(r.get("email"))),
+                            ("role", super_opt_str(r.get("role"))),
+                            ("status", SuperValue::String(r.get("status"))),
+                            ("expiresAt", super_date(r.get("expires_at"))),
+                            ("inviterId", SuperValue::String(r.get("inviter_id"))),
+                            ("teamId", super_opt_str(r.get("team_id"))),
+                            ("createdAt", super_date(r.get("created_at"))),
+                            (
+                                "organization",
+                                super_obj(vec![
+                                    ("id", SuperValue::String(r.get("o_id"))),
+                                    ("name", SuperValue::String(r.get("o_name"))),
+                                    ("slug", super_opt_str(r.get("o_slug"))),
+                                    ("logo", super_opt_str(r.get("o_logo"))),
+                                ]),
+                            ),
+                        ])
+                    })
+                    .collect();
+
+                Ok(TrpcOutput::Super(SuperValue::Array(out)))
+            }
+        });
+    }
+
+    // 24. user.generateToken
+    {
+        router.register_mutation("user.generateToken", move |_input, ctx| async move {
+            let _session = require_session(&ctx)?;
+            Ok(Value::String(generate_random_secret(24)))
+        });
+    }
+
+    // 25. user.createUserWithCredentials
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("user.createUserWithCredentials", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                require_permission(&perms, "member", "create")?;
+                require_sensitive_verification(&svc, &session.session_id, is_api_key_request(&ctx))
+                    .await?;
+                let parsed: CreateUserWithCredentialsInput = parse_input(input)?;
+
+                let email = normalize_email(&parsed.email);
+                if !is_valid_email(&email) {
+                    return Err(TrpcError::bad_request("Please enter a valid email address"));
+                }
+
+                let role = parsed.role.trim().to_owned();
+                if role.is_empty() {
+                    return Err(TrpcError::bad_request("Role is required"));
+                }
+                if role == "owner" {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::Forbidden,
+                        "Cannot create a user with the owner role",
+                    ));
+                }
+
+                if parsed.password.len() > MAX_PASSWORD_BYTES {
+                    return Err(TrpcError::bad_request(format!(
+                        "Password must be at most {MAX_PASSWORD_BYTES} bytes"
+                    )));
+                }
+                if !is_strong_password(&parsed.password) {
+                    return Err(TrpcError::bad_request(
+                        "Password must be at least 8 characters and include an uppercase letter, a lowercase letter, a number and a special character",
+                    ));
+                }
+
+                let pw = parsed.password;
+                let pw_hash = tokio::task::spawn_blocking(move || hash_password(&pw))
+                    .await
+                    .map_err(|_| {
+                        TrpcError::new(
+                            TrpcErrorCode::InternalServerError,
+                            "Password hashing failed",
+                        )
+                    })?
+                    .map_err(map_auth_err)?;
+
+                let now = Utc::now().naive_utc();
+                let created_at_str = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let user_id = generate_id();
+                let account_id = generate_id();
+                let member_id = generate_id();
+
+                let mut tx = svc.pool.begin().await.map_err(map_db_err)?;
+
+                let exists: bool = sqlx::query_scalar(
+                    r#"SELECT EXISTS (SELECT 1 FROM "user" WHERE lower("email") = $1)"#,
+                )
+                .bind(&email)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_db_err)?;
+                if exists {
+                    return Err(TrpcError::bad_request(
+                        "This email already has an account. Use the invitation link flow for existing users.",
+                    ));
+                }
+
+                sqlx::query(
+                    r#"
+                    INSERT INTO "user" (
+                        "id", "firstName", "lastName", "email", "email_verified",
+                        "role", "createdAt", "created_at", "updated_at"
+                    )
+                    VALUES ($1, '', '', $2, true, 'user', $3, $4, $4)
+                    "#,
+                )
+                .bind(&user_id)
+                .bind(&email)
+                .bind(&created_at_str)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_db_err)?;
+
+                sqlx::query(
+                    r#"
+                    INSERT INTO "account" (
+                        "id", "account_id", "provider_id", "user_id", "password",
+                        "created_at", "updated_at"
+                    )
+                    VALUES ($1, $2, 'credential', $2, $3, $4, $4)
+                    "#,
+                )
+                .bind(&account_id)
+                .bind(&user_id)
+                .bind(&pw_hash)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_db_err)?;
+
+                sqlx::query(
+                    r#"
+                    INSERT INTO "member" (
+                        "id", "organization_id", "user_id", "role", "created_at", "is_default"
+                    )
+                    VALUES ($1, $2, $3, $4, $5, true)
+                    "#,
+                )
+                .bind(&member_id)
+                .bind(&org_id)
+                .bind(&user_id)
+                .bind(&role)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_db_err)?;
+
+                sqlx::query(
+                    r#"
+                    UPDATE "invitation"
+                    SET "status" = 'canceled'
+                    WHERE "organization_id" = $1
+                      AND lower("email") = $2
+                      AND "status" = 'pending'
+                    "#,
+                )
+                .bind(&org_id)
+                .bind(&email)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_db_err)?;
+
+                tx.commit().await.map_err(map_db_err)?;
+
+                Ok(json!({
+                    "userId": user_id,
+                    "email": email,
+                    "role": role,
+                }))
+            }
+        });
+    }
+
+    // 26. user.sendInvitation
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("user.sendInvitation", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                require_permission(&perms, "member", "create")?;
+                require_sensitive_verification(&svc, &session.session_id, is_api_key_request(&ctx))
+                    .await?;
+                let parsed: SendInvitationInput = parse_input(input)?;
+                if parsed.invitation_id.trim().is_empty() || parsed.notification_id.trim().is_empty()
+                {
+                    return Err(TrpcError::bad_request(
+                        "invitationId and notificationId are required",
+                    ));
+                }
+
+                // Cross-org guard: notification must belong to the active org and have an email/resend provider.
+                let notif = sqlx::query(
+                    r#"
+                    SELECT "emailId", "resendId"
+                    FROM "notification"
+                    WHERE "notificationId" = $1 AND "organizationId" = $2
+                    LIMIT 1
+                    "#,
+                )
+                .bind(&parsed.notification_id)
+                .bind(&org_id)
+                .fetch_optional(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let Some(notif) = notif else {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::NotFound,
+                        "Notification not found",
+                    ));
+                };
+
+                let email_id: Option<String> = notif.get("emailId");
+                let resend_id: Option<String> = notif.get("resendId");
+                if email_id.is_none() && resend_id.is_none() {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::NotFound,
+                        "Email provider not found",
+                    ));
+                }
+
+                // Cross-org guard: invitation must belong to the active org.
+                let inv_exists: bool = sqlx::query_scalar(
+                    r#"
+                    SELECT EXISTS (
+                        SELECT 1 FROM "invitation"
+                        WHERE "id" = $1 AND "organization_id" = $2
+                    )
+                    "#,
+                )
+                .bind(&parsed.invitation_id)
+                .bind(&org_id)
+                .fetch_one(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                if !inv_exists {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::NotFound,
+                        "Invitation not found",
+                    ));
+                }
+
+                let settings = sqlx::query(
+                    r#"
+                    SELECT "host", "https", "serverIp"
+                    FROM "webServerSettings"
+                    ORDER BY "created_at" ASC NULLS LAST
+                    LIMIT 1
+                    "#,
+                )
+                .fetch_optional(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let base_url = match settings {
+                    Some(r) => {
+                        let host: Option<String> = r.get("host");
+                        let https: bool = r.get("https");
+                        let server_ip: Option<String> = r.get("serverIp");
+                        if let Some(h) = host.filter(|s| !s.is_empty()) {
+                            let scheme = if https { "https" } else { "http" };
+                            format!("{scheme}://{h}")
+                        } else if let Some(ip) = server_ip.filter(|s| !s.is_empty()) {
+                            format!("http://{ip}:3000")
+                        } else {
+                            "http://localhost:3000".to_owned()
+                        }
+                    }
+                    None => "http://localhost:3000".to_owned(),
+                };
+
+                let invite_link = format!("{base_url}/invitation?token={}", parsed.invitation_id);
+                Ok(Value::String(invite_link))
+            }
+        });
+    }
+
+    // 27. user.getBookmarkedTemplates
+    {
+        let svc = Arc::clone(&services);
+        router.register_query("user.getBookmarkedTemplates", move |_input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let session = require_session(&ctx)?;
+                let templates: Option<Option<Vec<String>>> = sqlx::query_scalar(
+                    r#"SELECT "bookmarkedTemplates" FROM "user" WHERE "id" = $1"#,
+                )
+                .bind(&session.user_id)
+                .fetch_optional(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                Ok(json!(templates.flatten().unwrap_or_default()))
+            }
+        });
+    }
+
+    // 28. user.toggleTemplateBookmark
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("user.toggleTemplateBookmark", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let session = require_session(&ctx)?;
+                let parsed: ToggleTemplateBookmarkInput = parse_input(input)?;
+                if parsed.template_id.trim().is_empty() {
+                    return Err(TrpcError::bad_request("templateId is required"));
+                }
+
+                let mut tx = svc.pool.begin().await.map_err(map_db_err)?;
+                let current: Option<Option<Vec<String>>> = sqlx::query_scalar(
+                    r#"SELECT "bookmarkedTemplates" FROM "user" WHERE "id" = $1 FOR UPDATE"#,
+                )
+                .bind(&session.user_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_db_err)?;
+
+                let mut list = current.flatten().unwrap_or_default();
+                let is_bookmarked = list.iter().any(|id| id == &parsed.template_id);
+                if is_bookmarked {
+                    list.retain(|id| id != &parsed.template_id);
+                } else {
+                    list.push(parsed.template_id);
+                }
+
+                sqlx::query(
+                    r#"UPDATE "user" SET "bookmarkedTemplates" = $1 WHERE "id" = $2"#,
+                )
+                .bind(&list)
+                .bind(&session.user_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_db_err)?;
+                tx.commit().await.map_err(map_db_err)?;
+
+                Ok(json!({ "isBookmarked": !is_bookmarked }))
             }
         });
     }
