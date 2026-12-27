@@ -185,14 +185,14 @@ fn validate_registry_url(raw: &str) -> Result<String, TrpcError> {
     Ok(raw.to_owned())
 }
 
-fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+pub(super) fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
     // Block unspecified / "this network" (0.0.0.0/8), link-local/IMDS (169.254.0.0/16),
     // and Alibaba Cloud metadata (100.100.100.200/32, which sits inside 100.64.0.0/10).
     octets[0] == 0 || ip.is_link_local() || ip == Ipv4Addr::new(100, 100, 100, 200)
 }
 
-fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+pub(super) fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     // Allow IPv6 loopback (::1) explicitly because deprecated `to_ipv4()` maps ::1 to 0.0.0.1.
     if ip.is_loopback() {
         return false;
@@ -226,16 +226,23 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
 }
 
-fn is_blocked_ip(ip: IpAddr) -> bool {
+pub(super) fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_ipv4(v4),
         IpAddr::V6(v6) => is_blocked_ipv6(v6),
     }
 }
 
+pub(super) fn is_blocked_metadata_hostname(host: &str) -> bool {
+    matches!(
+        host,
+        "metadata.google.internal" | "metadata.goog" | "instance-data"
+    )
+}
+
 /// Rejects alternate numeric IPv4 representations (single integer decimal, hex,
 /// octal, or shortened dotted-numeric forms) that bypass canonical `Ipv4Addr` checks.
-fn is_non_canonical_numeric_ipv4(host: &str) -> bool {
+pub(super) fn is_non_canonical_numeric_ipv4(host: &str) -> bool {
     let labels: Vec<&str> = host.split('.').collect();
     if labels.is_empty() || labels.len() > 4 {
         return false;
@@ -266,10 +273,7 @@ fn check_ssrf_registry_host_static(registry_url: &str) -> Result<(String, u16), 
     };
     let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
 
-    if matches!(
-        host.as_str(),
-        "metadata.google.internal" | "metadata.goog" | "instance-data"
-    ) {
+    if is_blocked_metadata_hostname(&host) {
         return Err(TrpcError::bad_request("Registry URL target is blocked"));
     }
 

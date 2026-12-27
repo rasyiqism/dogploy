@@ -10,6 +10,7 @@ pub mod docker;
 pub mod docker_resources;
 pub mod domain;
 pub mod environment;
+pub mod git_http;
 pub mod mounts;
 pub mod network;
 pub mod org;

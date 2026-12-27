@@ -22,14 +22,18 @@ dogploy-traefik = { path = "../dogploy-traefik" }
 dogploy-trpc = { path = "../dogploy-trpc" }
 futures-util.workspace = true
 hex.workspace = true
+hmac.workspace = true
+lettre.workspace = true
 mime_guess.workspace = true
 rand.workspace = true
+reqwest.workspace = true
 rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
