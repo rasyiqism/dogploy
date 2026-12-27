@@ -1076,3 +1076,674 @@ async fn test_api_workloads_b_against_postgres16() {
     let _ = std::fs::remove_dir_all(&base_dir);
     res.expect("api_workloads_b test body panicked");
 }
+
+#[tokio::test]
+async fn test_application_router_against_postgres16() {
+    let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping test_application_router_against_postgres16: TEST_DATABASE_URL not set");
+        return;
+    };
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let base_dir =
+        std::env::temp_dir().join(format!("dogploy-app-router-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&base_dir).expect("create temp base dir");
+
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let res = tokio::spawn(run_application_router_tests(pool.clone(), base_dir.clone())).await;
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+    let _ = std::fs::remove_dir_all(&base_dir);
+    res.expect("application router test body panicked");
+}
+
+async fn run_application_router_tests(pool: PgPool, base_dir: PathBuf) {
+    use dogploy_auth::AuthState;
+    use dogploy_crypto::ENCRYPTION_PREFIX;
+    use dogploy_server::api::{build_trpc_router, AppServices};
+    use dogploy_trpc::TrpcContext;
+
+    let secrets = resolve_secrets(
+        |key| match key {
+            "BETTER_AUTH_SECRET" => Some(TEST_SECRET.to_owned()),
+            _ => None,
+        },
+        false,
+    )
+    .expect("secrets");
+    let cipher = FieldCipher::new(&secrets, None).expect("cipher");
+    let paths = BasePaths::new(base_dir.clone());
+    let ssh = SshPool::new(SshPoolConfig::default());
+    let auth = Arc::new(AuthState::new(pool.clone(), TEST_SECRET, false).expect("auth"));
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let processed_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+    let started_c = Arc::clone(&started);
+    let release_c = Arc::clone(&release);
+    let processed_c = Arc::clone(&processed_ids);
+    let queue = DeploymentQueue::new(
+        Arc::new(|_| 2),
+        Arc::new(move |job| {
+            let started = Arc::clone(&started_c);
+            let release = Arc::clone(&release_c);
+            let processed = Arc::clone(&processed_c);
+            Box::pin(async move {
+                if let Some(dep_id) = job.data.payload.get("deploymentId").and_then(|v| v.as_str()) {
+                    processed.lock().unwrap().push(dep_id.to_owned());
+                }
+                started.notify_waiters();
+                release.notified().await;
+                Ok(())
+            })
+        }),
+    );
+
+    let services = Arc::new(AppServices::new(
+        pool.clone(),
+        cipher,
+        ssh,
+        None,
+        queue.clone(),
+        auth,
+        paths.clone(),
+        false,
+    ));
+    struct TestRouter(dogploy_trpc::TrpcRouter);
+    impl TestRouter {
+        async fn call_query(
+            &self,
+            path: &str,
+            input: serde_json::Value,
+            ctx: TrpcContext,
+        ) -> Result<serde_json::Value, (String, String)> {
+            let encoded = serde_json::to_string(&json!({ "json": input })).unwrap();
+            let query = format!("input={}", url_encode(&encoded));
+            let (_st, _hdr, body) = self
+                .0
+                .handle_http(axum::http::Method::GET, path, &query, &[], ctx)
+                .await;
+            parse_trpc_body(&body)
+        }
+
+        async fn call_mutation(
+            &self,
+            path: &str,
+            input: serde_json::Value,
+            ctx: TrpcContext,
+        ) -> Result<serde_json::Value, (String, String)> {
+            let encoded = serde_json::to_vec(&json!({ "json": input })).unwrap();
+            let (_st, _hdr, body) = self
+                .0
+                .handle_http(axum::http::Method::POST, path, "", &encoded, ctx)
+                .await;
+            parse_trpc_body(&body)
+        }
+    }
+    fn url_encode(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() * 3);
+        for b in s.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(b as char);
+                }
+                _ => out.push_str(&format!("%{b:02X}")),
+            }
+        }
+        out
+    }
+    fn parse_trpc_body(body: &[u8]) -> Result<serde_json::Value, (String, String)> {
+        let v: serde_json::Value = serde_json::from_slice(body).expect("valid json response");
+        if let Some(err) = v.get("error") {
+            let code = err
+                .pointer("/json/data/code")
+                .and_then(|c| c.as_str())
+                .unwrap_or("UNKNOWN")
+                .to_owned();
+            let msg = err
+                .pointer("/json/message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("")
+                .to_owned();
+            Err((code, msg))
+        } else {
+            Ok(v.pointer("/result/data/json")
+                .or_else(|| v.pointer("/result/data"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null))
+        }
+    }
+    let router = TestRouter(build_trpc_router(services));
+
+    // Seed Org A (owner + restricted member) and Org B (owner)
+    let now = Utc::now().naive_utc();
+    let now_str = Utc::now().to_rfc3339();
+    for (uid, email, name) in [
+        ("owner-a", "owner-a@example.com", "Owner A"),
+        ("member-a", "member-a@example.com", "Member A"),
+        ("owner-b", "owner-b@example.com", "Owner B"),
+    ] {
+        sqlx::query(
+            r#"INSERT INTO "user" (
+                "id", "firstName", "lastName", "createdAt", "created_at",
+                "email", "email_verified", "updated_at", "role", "two_factor_enabled"
+               )
+               VALUES ($1, $2, '', $3, $4, $5, true, $4, 'user', false)"#,
+        )
+        .bind(uid)
+        .bind(name)
+        .bind(&now_str)
+        .bind(now)
+        .bind(email)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    for (oid, name, slug, owner_id) in [
+        ("org-a", "Org A", "org-a", "owner-a"),
+        ("org-b", "Org B", "org-b", "owner-b"),
+    ] {
+        sqlx::query(
+            r#"INSERT INTO "organization" ("id", "name", "slug", "created_at", "owner_id")
+               VALUES ($1, $2, $3, $4, $5)"#,
+        )
+        .bind(oid)
+        .bind(name)
+        .bind(slug)
+        .bind(now)
+        .bind(owner_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        r#"INSERT INTO "member" ("id", "organization_id", "user_id", "role", "created_at", "is_default")
+           VALUES ('mem-oa', 'org-a', 'owner-a', 'owner', $1, true),
+                  ('mem-ob', 'org-b', 'owner-b', 'owner', $1, true)"#,
+    )
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO "member" ("id", "organization_id", "user_id", "role", "created_at", "is_default",
+           "canCreateServices", "canDeleteServices", "accesedProjects", "accessedEnvironments", "accesedServices")
+           VALUES ('mem-ma', 'org-a', 'member-a', 'member', $1, true, false, false, $2, $3, $4)"#,
+    )
+    .bind(now)
+    .bind(vec!["proj-a1"])
+    .bind(vec!["env-a1"])
+    .bind(Vec::<String>::new())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for (pid, name, oid) in [
+        ("proj-a1", "Project A1", "org-a"),
+        ("proj-b1", "Project B1", "org-b"),
+    ] {
+        sqlx::query(
+            r#"INSERT INTO "project" ("projectId", "name", "createdAt", "organizationId")
+               VALUES ($1, $2, $3, $4)"#,
+        )
+        .bind(pid)
+        .bind(name)
+        .bind(&now_str)
+        .bind(oid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    for (eid, name, pid) in [
+        ("env-a1", "production", "proj-a1"),
+        ("env-a2", "staging", "proj-a1"),
+        ("env-b1", "production", "proj-b1"),
+    ] {
+        sqlx::query(
+            r#"INSERT INTO "environment" ("environmentId", "name", "createdAt", "projectId")
+               VALUES ($1, $2, $3, $4)"#,
+        )
+        .bind(eid)
+        .bind(name)
+        .bind(&now_str)
+        .bind(pid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let expires = now + chrono::Duration::hours(1);
+    for (uid, org_id) in [("owner-a", "org-a"), ("member-a", "org-a"), ("owner-b", "org-b")] {
+        sqlx::query(
+            r#"INSERT INTO "session" ("id", "expires_at", "token", "created_at", "updated_at", "user_id", "active_organization_id")
+               VALUES ($1, $2, $3, $4, $4, $5, $6)"#,
+        )
+        .bind(format!("sess-{uid}"))
+        .bind(expires)
+        .bind(format!("tok-{uid}"))
+        .bind(now)
+        .bind(uid)
+        .bind(org_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let make_ctx = |user_id: &str, org_id: &str, role: &str| TrpcContext {
+        session: Some(json!({
+            "sessionId": format!("sess-{user_id}"),
+            "userId": user_id,
+            "email": format!("{user_id}@example.com"),
+            "name": user_id,
+            "role": role,
+            "activeOrganizationId": org_id,
+            "twoFactorEnabled": false,
+            "expiresAt": (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+        })),
+        request_headers: axum::http::HeaderMap::new(),
+        client_ip: None,
+    };
+
+    let owner_a = make_ctx("owner-a", "org-a", "owner");
+    let member_a = make_ctx("member-a", "org-a", "member");
+    let owner_b = make_ctx("owner-b", "org-b", "owner");
+
+    // 1. Create application in Org A
+    let created = router
+        .call_mutation(
+            "application.create",
+            json!({
+                "name": "Alpha App",
+                "appName": "alpha-app-1",
+                "description": "100% pure_app test",
+                "environmentId": "env-a1"
+            }),
+            owner_a.clone(),
+        )
+        .await
+        .expect("application.create");
+    let app_id = created["applicationId"].as_str().unwrap().to_owned();
+    assert_eq!(created["appName"], "alpha-app-1");
+
+    // Member without service:create cannot create
+    let err = router
+        .call_mutation(
+            "application.create",
+            json!({ "name": "Nope", "environmentId": "env-a1" }),
+            member_a.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, "FORBIDDEN");
+
+    // Org B cannot create inside Org A env
+    let err = router
+        .call_mutation(
+            "application.create",
+            json!({ "name": "Cross", "environmentId": "env-a1" }),
+            owner_b.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, "FORBIDDEN");
+
+    // 2. Cross-org & member isolation on `one`
+    let err = router
+        .call_query(
+            "application.one",
+            json!({ "applicationId": app_id }),
+            owner_b.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, "FORBIDDEN");
+
+    let err = router
+        .call_query(
+            "application.one",
+            json!({ "applicationId": app_id }),
+            member_a.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, "FORBIDDEN");
+
+    // 3. saveEnvironment encrypts env, buildArgs, buildSecrets with enc:v1:
+    let saved_env = router
+        .call_mutation(
+            "application.saveEnvironment",
+            json!({
+                "applicationId": app_id,
+                "env": "API_KEY=super-secret-env-val",
+                "buildArgs": "BUILD_ARG=secret-arg",
+                "buildSecrets": "BUILD_SEC=secret-bs",
+                "createEnvFile": true
+            }),
+            owner_a.clone(),
+        )
+        .await
+        .expect("saveEnvironment");
+    assert_eq!(saved_env, json!(true));
+
+    let raw_row = sqlx::query(
+        r#"SELECT "env", "buildArgs", "buildSecrets" FROM "application" WHERE "applicationId" = $1"#,
+    )
+    .bind(&app_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let raw_env: String = raw_row.get("env");
+    let raw_ba: String = raw_row.get("buildArgs");
+    let raw_bs: String = raw_row.get("buildSecrets");
+    assert!(raw_env.starts_with(ENCRYPTION_PREFIX), "env must be enc:v1:");
+    assert!(!raw_env.contains("super-secret-env-val"));
+    assert!(raw_ba.starts_with(ENCRYPTION_PREFIX));
+    assert!(raw_bs.starts_with(ENCRYPTION_PREFIX));
+
+    let fetched = router
+        .call_query(
+            "application.one",
+            json!({ "applicationId": app_id }),
+            owner_a.clone(),
+        )
+        .await
+        .expect("application.one");
+    assert_eq!(fetched["env"], "API_KEY=super-secret-env-val");
+    assert_eq!(fetched["buildArgs"], "BUILD_ARG=secret-arg");
+    assert_eq!(fetched["buildSecrets"], "BUILD_SEC=secret-bs");
+
+    // Corrupt ciphertext -> application.one fails closed without leaking raw enc:v1:
+    sqlx::query(r#"UPDATE "application" SET "env" = 'enc:v1:corrupted-ciphertext' WHERE "applicationId" = $1"#)
+        .bind(&app_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let dec_err = router
+        .call_query(
+            "application.one",
+            json!({ "applicationId": app_id }),
+            owner_a.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(dec_err.0, "INTERNAL_SERVER_ERROR");
+    assert!(!dec_err.1.contains("enc:v1:"));
+    assert!(!dec_err.1.contains("corrupted-ciphertext"));
+
+    // Restore valid encrypted env
+    router
+        .call_mutation(
+            "application.saveEnvironment",
+            json!({ "applicationId": app_id, "env": "OK=1", "createEnvFile": true }),
+            owner_a.clone(),
+        )
+        .await
+        .unwrap();
+
+    // 4. saveBuildType validates enum + updates
+    let err = router
+        .call_mutation(
+            "application.saveBuildType",
+            json!({ "applicationId": app_id, "buildType": "bogus_type" }),
+            owner_a.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, "BAD_REQUEST");
+
+    router
+        .call_mutation(
+            "application.saveBuildType",
+            json!({
+                "applicationId": app_id,
+                "buildType": "dockerfile",
+                "dockerfile": "Dockerfile.prod"
+            }),
+            owner_a.clone(),
+        )
+        .await
+        .unwrap();
+
+    // 5. saveDockerProvider encrypts password
+    router
+        .call_mutation(
+            "application.saveDockerProvider",
+            json!({
+                "applicationId": app_id,
+                "dockerImage": "nginx:1.27",
+                "username": "reguser",
+                "password": "my-registry-password"
+            }),
+            owner_a.clone(),
+        )
+        .await
+        .unwrap();
+    let raw_pw: String = sqlx::query_scalar(
+        r#"SELECT "password" FROM "application" WHERE "applicationId" = $1"#,
+    )
+    .bind(&app_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(raw_pw.starts_with(ENCRYPTION_PREFIX));
+    assert!(!raw_pw.contains("my-registry-password"));
+
+    // 6. refreshToken rotates token & disconnectGitProvider resets fields
+    router
+        .call_mutation(
+            "application.refreshToken",
+            json!({ "applicationId": app_id }),
+            owner_a.clone(),
+        )
+        .await
+        .unwrap();
+    router
+        .call_mutation(
+            "application.disconnectGitProvider",
+            json!({ "applicationId": app_id }),
+            owner_a.clone(),
+        )
+        .await
+        .unwrap();
+
+    // 7. search escapes LIKE wildcards (% and _) and isolates org
+    let search_res = router
+        .call_query(
+            "application.search",
+            json!({ "q": "100% pure_app", "limit": 20, "offset": 0 }),
+            owner_a.clone(),
+        )
+        .await
+        .expect("search");
+    assert_eq!(search_res["total"], 1);
+
+    let search_wildcard = router
+        .call_query(
+            "application.search",
+            json!({ "q": "%_%", "limit": 20, "offset": 0 }),
+            owner_a.clone(),
+        )
+        .await
+        .expect("search literal wildcard");
+    assert_eq!(search_wildcard["total"], 0);
+
+    let search_b = router
+        .call_query(
+            "application.search",
+            json!({ "q": "Alpha", "limit": 20, "offset": 0 }),
+            owner_b.clone(),
+        )
+        .await
+        .expect("search org b");
+    assert_eq!(search_b["total"], 0);
+
+    // 8. deploy enqueues non-blocking onto DeploymentQueue
+    router
+        .call_mutation(
+            "application.deploy",
+            json!({ "applicationId": app_id, "title": "First deploy" }),
+            owner_a.clone(),
+        )
+        .await
+        .expect("deploy");
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("deploy job should start on DeploymentQueue without blocking HTTP");
+    assert!(!processed_ids.lock().unwrap().is_empty());
+
+    // Release blocked job and test redeploy + cancelDeployment
+    release.notify_waiters();
+    router
+        .call_mutation(
+            "application.redeploy",
+            json!({ "applicationId": app_id, "title": "Second deploy" }),
+            owner_a.clone(),
+        )
+        .await
+        .expect("redeploy");
+    release.notify_waiters();
+
+    // 9. delete refuses when applicationStatus == 'running'
+    router
+        .call_mutation(
+            "application.markRunning",
+            json!({ "applicationId": app_id }),
+            owner_a.clone(),
+        )
+        .await
+        .unwrap();
+    let del_err = router
+        .call_mutation(
+            "application.delete",
+            json!({ "applicationId": app_id }),
+            owner_a.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(del_err.0, "BAD_REQUEST");
+
+    // Cancel deployment -> resets status to idle
+    let cancelled = router
+        .call_mutation(
+            "application.cancelDeployment",
+            json!({ "applicationId": app_id }),
+            owner_a.clone(),
+        )
+        .await
+        .expect("cancelDeployment");
+    assert_eq!(cancelled["success"], true);
+
+    // 10. move validates target environment org and moves app
+    let mv_err = router
+        .call_mutation(
+            "application.move",
+            json!({ "applicationId": app_id, "targetEnvironmentId": "env-b1" }),
+            owner_a.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(mv_err.0, "FORBIDDEN");
+
+    let moved = router
+        .call_mutation(
+            "application.move",
+            json!({ "applicationId": app_id, "targetEnvironmentId": "env-a2" }),
+            owner_a.clone(),
+        )
+        .await
+        .expect("move");
+    assert_eq!(moved["environmentId"], "env-a2");
+
+    // 11. readLogs validates input against injection
+    let log_err = router
+        .call_query(
+            "application.readLogs",
+            json!({ "applicationId": app_id, "tail": 100, "since": "1h; rm -rf /" }),
+            owner_a.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(log_err.0, "BAD_REQUEST");
+
+    // 12. readTraefikConfig & updateTraefikConfig
+    let yaml = "http:\n  routers: {}\n";
+    router
+        .call_mutation(
+            "application.updateTraefikConfig",
+            json!({ "applicationId": app_id, "traefikConfig": yaml }),
+            owner_a.clone(),
+        )
+        .await
+        .expect("updateTraefikConfig");
+    let read_cfg = router
+        .call_query(
+            "application.readTraefikConfig",
+            json!({ "applicationId": app_id }),
+            owner_a.clone(),
+        )
+        .await
+        .expect("readTraefikConfig");
+    assert_eq!(read_cfg, json!(yaml));
+
+    // 13. HA queries & setHighAvailability
+    router
+        .call_mutation(
+            "application.setHighAvailability",
+            json!({ "applicationId": app_id, "enabled": true }),
+            owner_a.clone(),
+        )
+        .await
+        .expect("setHighAvailability");
+    let ha_status = router
+        .call_query(
+            "application.highAvailabilityStatus",
+            json!({ "applicationId": app_id }),
+            owner_a.clone(),
+        )
+        .await
+        .expect("highAvailabilityStatus");
+    assert_eq!(ha_status["enabled"], true);
+
+    // 14. clearDeployments + cleanQueues + delete
+    router
+        .call_mutation(
+            "application.clearDeployments",
+            json!({ "applicationId": app_id }),
+            owner_a.clone(),
+        )
+        .await
+        .expect("clearDeployments");
+    router
+        .call_mutation(
+            "application.cleanQueues",
+            json!({ "applicationId": app_id }),
+            owner_a.clone(),
+        )
+        .await
+        .expect("cleanQueues");
+    let deleted = router
+        .call_mutation(
+            "application.delete",
+            json!({ "applicationId": app_id }),
+            owner_a.clone(),
+        )
+        .await
+        .expect("delete");
+    assert_eq!(deleted["applicationId"], app_id);
+
+    // Verify gone
+    let gone = router
+        .call_query(
+            "application.one",
+            json!({ "applicationId": app_id }),
+            owner_a,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(gone.0, "NOT_FOUND");
+
+    release.notify_waiters();
+    queue.close().await;
+}

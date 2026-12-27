@@ -1,5 +1,6 @@
 //! Core tRPC API routers for `dogploy`.
 
+pub mod application;
 pub mod certificates;
 pub mod connect;
 pub mod context;
@@ -59,6 +60,7 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     rollback::register(&mut router, Arc::clone(&services));
     patch::register(&mut router, Arc::clone(&services));
     settings::register(&mut router, Arc::clone(&services));
-    overview::register(&mut router, services);
+    overview::register(&mut router, Arc::clone(&services));
+    application::register(&mut router, services);
     router
 }
