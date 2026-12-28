@@ -986,13 +986,14 @@ async fn notification_email_crud_encryption_ssrf_crlf_rbac_and_501() {
         sign_session_token(&member_session_tok, TEST_SECRET)
     );
 
-    // 1. Unported notification.createSlack returns 501 NOT_IMPLEMENTED
+    // 1. Unported procedure (Phase 4) returns 501 NOT_IMPLEMENTED
+    // (notification.createSlack was ported in Phase 3 Task 2.)
     let (status, body) = trpc_mutation(
         &h.client,
         &h.base_url,
         &cookie_a,
-        "notification.createSlack",
-        json!({ "name": "slack-test", "webhookUrl": "https://example.com", "channel": "#ops" }),
+        "sandbox.create",
+        json!({ "name": "sandbox-test" }),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
