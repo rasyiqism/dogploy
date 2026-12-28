@@ -32,6 +32,7 @@ pub mod overview;
 pub mod patch;
 pub mod port;
 pub mod postgres;
+pub mod preview_deployment;
 pub mod project;
 pub mod redirects;
 pub mod redis;
@@ -100,6 +101,7 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     mongo::register(&mut router, Arc::clone(&services));
     redis::register(&mut router, Arc::clone(&services));
     libsql::register(&mut router, Arc::clone(&services));
+    preview_deployment::register(&mut router, Arc::clone(&services));
     application::register(&mut router, services);
     router
 }
