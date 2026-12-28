@@ -1206,6 +1206,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 };
                 let mut val = row_to_compose_json(&row, env_cipher, can_deploy)?;
                 if let Some(obj) = val.as_object_mut() {
+                    enrich_compose_relations(&svc.pool, &row, obj).await?;
                     obj.insert("hasGitProviderAccess".to_owned(), Value::Bool(true));
                     obj.insert("unauthorizedProvider".to_owned(), Value::Null);
                 }
@@ -2698,4 +2699,130 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
             }
         });
     }
+}
+
+async fn enrich_compose_relations(
+    pool: &sqlx::PgPool,
+    row: &PgRow,
+    obj: &mut serde_json::Map<String, Value>,
+) -> Result<(), TrpcError> {
+    let compose_id: String = row.get("composeId");
+    let env_id: String = row.get("environmentId");
+    let server_id: Option<String> = row.get("serverId");
+
+    let list_json = |sql: &'static str, id: String| async move {
+        let val: Value = sqlx::query_scalar(sql)
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .map_err(map_db_err)?;
+        Ok::<Value, TrpcError>(val)
+    };
+
+    let (domains, deployments, mounts, backups) = tokio::try_join!(
+        list_json(
+            r#"SELECT COALESCE(json_agg(to_jsonb(d)), '[]'::json) FROM "domain" d WHERE d."composeId" = $1"#,
+            compose_id.clone(),
+        ),
+        list_json(
+            r#"SELECT COALESCE(json_agg(to_jsonb(dp) ORDER BY dp."createdAt" DESC), '[]'::json) FROM "deployment" dp WHERE dp."composeId" = $1"#,
+            compose_id.clone(),
+        ),
+        list_json(
+            r#"SELECT COALESCE(json_agg(to_jsonb(m)), '[]'::json) FROM "mount" m WHERE m."composeId" = $1"#,
+            compose_id.clone(),
+        ),
+        list_json(
+            r#"SELECT COALESCE(json_agg(to_jsonb(b)), '[]'::json) FROM "backup" b WHERE b."composeId" = $1"#,
+            compose_id,
+        ),
+    )?;
+
+    obj.insert("domains".to_owned(), domains);
+    obj.insert("deployments".to_owned(), deployments);
+    obj.insert("mounts".to_owned(), mounts);
+    obj.insert("backups".to_owned(), backups);
+
+    let environment: Option<Value> = sqlx::query_scalar(
+        r#"
+        SELECT to_jsonb(e) || jsonb_build_object('project', to_jsonb(pr))
+        FROM "environment" e
+        INNER JOIN "project" pr ON pr."projectId" = e."projectId"
+        WHERE e."environmentId" = $1
+        LIMIT 1
+        "#,
+    )
+    .bind(&env_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(map_db_err)?;
+    obj.insert("environment".to_owned(), environment.unwrap_or(Value::Null));
+
+    let server: Option<Value> = match server_id {
+        Some(ref sid) => sqlx::query_scalar(
+            r#"SELECT to_jsonb(s) - 'agentConfig' - 'command' FROM "server" s WHERE s."serverId" = $1 LIMIT 1"#,
+        )
+        .bind(sid)
+        .fetch_optional(pool)
+        .await
+        .map_err(map_db_err)?,
+        None => None,
+    };
+    obj.insert("server".to_owned(), server.unwrap_or(Value::Null));
+
+    for (key, fk_col, table, pk_col, drop_cols) in [
+        (
+            "github",
+            "githubId",
+            "github",
+            "githubId",
+            "- 'githubClientSecret' - 'githubPrivateKey' - 'githubWebhookSecret'",
+        ),
+        (
+            "gitlab",
+            "gitlabId",
+            "gitlab",
+            "gitlabId",
+            "- 'secret' - 'access_token' - 'refresh_token'",
+        ),
+        (
+            "bitbucket",
+            "bitbucketId",
+            "bitbucket",
+            "bitbucketId",
+            "- 'appPassword' - 'apiToken'",
+        ),
+        (
+            "gitea",
+            "giteaId",
+            "gitea",
+            "giteaId",
+            "- 'client_secret' - 'access_token' - 'refresh_token'",
+        ),
+        (
+            "azureDevops",
+            "azureDevopsId",
+            "azure_devops",
+            "azureDevopsId",
+            "- 'personalAccessToken'",
+        ),
+    ] {
+        let fk: Option<String> = row.try_get(fk_col).ok().flatten();
+        let nested: Option<Value> = match fk {
+            Some(ref id) => {
+                let sql = format!(
+                    r#"SELECT to_jsonb(t) {drop_cols} FROM "{table}" t WHERE t."{pk_col}" = $1 LIMIT 1"#
+                );
+                sqlx::query_scalar(&sql)
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(map_db_err)?
+            }
+            None => None,
+        };
+        obj.insert(key.to_owned(), nested.unwrap_or(Value::Null));
+    }
+
+    Ok(())
 }
