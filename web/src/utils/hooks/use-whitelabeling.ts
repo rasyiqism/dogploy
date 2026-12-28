@@ -28,7 +28,7 @@ const DEFAULT_RESULT = {
 };
 
 /**
- * OSS fallback: always returns default Dokploy branding (Phase 5 handles visual/brand restyle).
+ * OSS fallback: always returns default Dogploy branding.
  */
 export function useWhitelabeling() {
 	return DEFAULT_RESULT;

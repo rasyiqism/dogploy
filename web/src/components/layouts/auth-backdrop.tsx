@@ -107,7 +107,7 @@ export const AuthBackdrop = () => (
 		aria-hidden
 		className="pointer-events-none absolute inset-0 overflow-hidden"
 	>
-		<div className="absolute inset-x-0 top-0 hidden h-[520px] dark:block bg-[radial-gradient(ellipse_50%_60%_at_50%_0%,color-mix(in_srgb,var(--foreground)_7%,transparent),transparent)]" />
+		<div className="absolute inset-x-0 top-0 hidden h-[520px] dark:block bg-[radial-gradient(ellipse_55%_60%_at_50%_0%,color-mix(in_srgb,var(--primary)_18%,transparent),transparent)]" />
 		<div className="absolute inset-0 [perspective:1400px]">
 			<div className="absolute inset-[-5%_-8%_-15%] origin-[50%_60%] [transform:rotateX(40deg)] mask-[radial-gradient(ellipse_60%_60%_at_50%_50%,black_30%,transparent_85%)]">
 				<div className="absolute inset-0 bg-[linear-gradient(to_right,color-mix(in_srgb,var(--foreground)_7%,transparent)_1px,transparent_1px),linear-gradient(to_bottom,color-mix(in_srgb,var(--foreground)_7%,transparent)_1px,transparent_1px)] bg-size-[56px_56px]" />
@@ -126,15 +126,15 @@ export const AuthBackdrop = () => (
 								className="auth-edge"
 								style={{ animationDelay: `${300 + i * 120}ms` }}
 								fill="none"
-								stroke="color-mix(in srgb, var(--muted-foreground) 30%, transparent)"
+								stroke="color-mix(in srgb, var(--primary) 38%, transparent)"
 								strokeWidth={1.25}
 							/>
 						))}
 						{EDGES.map(([from, to], i) => (
 							<circle
 								key={`packet-${from}-${to}`}
-								r={2.5}
-								fill="var(--foreground)"
+								r={3}
+								fill="var(--primary)"
 								opacity={0}
 							>
 								<animateMotion

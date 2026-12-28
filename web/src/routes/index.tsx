@@ -389,7 +389,7 @@ function Home() {
 				isTwoFactor
 					? "Enter the 6-digit code from your authenticator app."
 					: demo?.email
-						? "This is the Dokploy demo. The login is already filled in, just press Continue."
+						? "This is the Dogploy demo. The login is already filled in, just press Continue."
 						: undefined
 			}
 			footer={isTwoFactor || demo ? undefined : forgotPasswordLink}

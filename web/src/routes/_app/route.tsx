@@ -2,7 +2,7 @@ import { createFileRoute, Outlet, redirect } from "@tanstack/react-router";
 import { useEffect } from "react";
 import { ImpersonationBar } from "~/components/dashboard/impersonation/impersonation-bar";
 import { DemoBanner } from "~/components/layouts/demo-banner";
-import { Header } from "~/components/layouts/header";
+import { AppSidebar, Header } from "~/components/layouts/header";
 import { installDemoToastGuard } from "~/lib/demo-notice";
 import { api } from "~/utils/api";
 
@@ -53,13 +53,16 @@ function AppLayout() {
 	}, [demo]);
 
 	return (
-		<div className="flex min-h-screen flex-col bg-background text-foreground">
-			<Header />
-			{demo && <DemoBanner />}
-			<main className="flex min-w-0 flex-1 flex-col">
-				<Outlet />
-			</main>
-			{haveRootAccess === true && <ImpersonationBar />}
+		<div className="flex min-h-screen bg-background text-foreground">
+			<AppSidebar />
+			<div className="flex min-w-0 flex-1 flex-col">
+				<Header />
+				{demo && <DemoBanner />}
+				<main className="flex min-w-0 flex-1 flex-col">
+					<Outlet />
+				</main>
+				{haveRootAccess === true && <ImpersonationBar />}
+			</div>
 		</div>
 	);
 }

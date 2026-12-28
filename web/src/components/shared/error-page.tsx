@@ -16,7 +16,7 @@ export function ErrorPage({ statusCode, error, onRetry }: Props) {
 	const stack = trpcData?.stack || (error instanceof Error ? error.stack : "");
 	const displayStatusCode = statusCode || 500;
 	const { config: whitelabeling } = useWhitelabelingPublic();
-	const appName = whitelabeling?.appName || "Dokploy";
+	const appName = whitelabeling?.appName || "Dogploy";
 	const logoUrl = whitelabeling?.logoUrl || undefined;
 	const logoLightUrl = whitelabeling?.logoLightUrl || undefined;
 	const errorTitle = whitelabeling?.errorPageTitle;
@@ -110,12 +110,12 @@ export function ErrorPage({ statusCode, error, onRetry }: Props) {
 								whitelabeling.footerText
 							) : (
 								<a
-									href="https://github.com/Dokploy/dokploy/issues"
+									href="https://github.com/rasyiqism/dogploy/issues"
 									target="_blank"
 									rel="noreferrer"
 									className="underline hover:text-primary transition-colors"
 								>
-									Submit Log in issue on Github
+									Report an issue on GitHub
 								</a>
 							)}
 						</p>

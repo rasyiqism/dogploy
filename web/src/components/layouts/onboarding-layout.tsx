@@ -66,7 +66,7 @@ export const OnboardingLayout = ({
 						}
 					/>
 					<span className="text-xl font-semibold tracking-[-0.02em]">
-						{whitelabeling?.appName || "Dokploy"}
+						{whitelabeling?.appName || "Dogploy"}
 					</span>
 				</Link>
 				<div className="auth-card normal-nums w-full max-w-[400px] rounded-xl border border-border bg-card/85 p-6 shadow-[0_24px_60px_-28px_rgba(0,0,0,0.45)] backdrop-blur-md sm:p-8">
