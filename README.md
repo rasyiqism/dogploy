@@ -175,6 +175,15 @@ python3 scripts/parity-check.py \
 
 ---
 
+## Documentation
+
+- [Architecture](docs/architecture.md) — crate layout, multi-VPS model, queue & scheduler, database compatibility
+- [Deployment Guide](docs/deployment.md) — local run, VPS production setup, `systemd`, firewall & TLS
+- [Configuration Reference](docs/configuration.md) — CLI subcommands and environment variables
+- [API Coverage](docs/api-coverage.md) — `667 / 669` OSS parity, exclusions, REST webhooks, WebSockets
+- [Development Guide](docs/development.md) — build, lint, PostgreSQL 16 tests, parity check
+- [Benchmarks](docs/benchmarks/phase-1a-baseline.md) — binary size and idle `VmRSS` measurements
+
 ## License & Attribution
 
 Licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
