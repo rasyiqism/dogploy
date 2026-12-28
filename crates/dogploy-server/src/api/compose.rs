@@ -2855,15 +2855,30 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
     }
 }
 
+const DEFAULT_TEMPLATES_BASE_URL: &str =
+    "https://raw.githubusercontent.com/rasyiqism/dogploy/templates";
+
+fn resolve_templates_base_url(base_url: Option<&str>) -> String {
+    base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var("TEMPLATES_BASE_URL")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_TEMPLATES_BASE_URL.to_owned())
+        .trim_end_matches('/')
+        .to_owned()
+}
+
 async fn fetch_template_bundle(
     template_id: &str,
     base_url: Option<&str>,
 ) -> Result<(String, Option<String>, Option<String>), TrpcError> {
-    let base = base_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("https://templates.dokploy.com")
-        .trim_end_matches('/');
+    let base = resolve_templates_base_url(base_url);
 
     let compose_url = format!("{base}/blueprints/{template_id}/docker-compose.yml");
     let toml_url = format!("{base}/blueprints/{template_id}/template.toml");
@@ -3021,11 +3036,7 @@ fn extract_template_env_lines(toml: &str, app_name: &str, server_ip: &str) -> St
 }
 
 async fn fetch_templates_catalog(base_url: Option<&str>) -> Vec<Value> {
-    let base = base_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("https://templates.dokploy.com")
-        .trim_end_matches('/');
+    let base = resolve_templates_base_url(base_url);
     let url = format!("{base}/meta.json");
     let validated = match crate::api::git_http::validate_outbound_url(&url, true).await {
         Ok(u) => u,
