@@ -1890,7 +1890,44 @@ async fn volume_backups_crud_isolation_traversal_and_sensitive() {
     .await;
     assert_eq!(err_code(&upd_x_dest), "NOT_FOUND");
 
-    // 7. Sensitive verification enforced on delete
+    // 7. Sensitive verification enforced on delete and restoreVolumeBackupWithLogs
+    let stale_restore = trpc_mutation(
+        server.addr,
+        "volumeBackups.restoreVolumeBackupWithLogs",
+        json!({
+            "backupFileName": "volumes/pg/vba-pg-app-data.tar",
+            "destinationId": dest_a_id,
+            "volumeName": "vba-pg-app-data",
+            "id": cmp_a_id,
+            "serviceType": "compose"
+        }),
+        &owner_a_stale,
+    )
+    .await;
+    assert_eq!(err_code(&stale_restore), "FORBIDDEN");
+    assert!(
+        stale_restore
+            .raw_body
+            .contains("SENSITIVE_VERIFICATION_REQUIRED"),
+        "expected SENSITIVE_VERIFICATION_REQUIRED on restore, got: {}",
+        stale_restore.raw_body
+    );
+
+    let traversal_restore = trpc_mutation(
+        server.addr,
+        "volumeBackups.restoreVolumeBackupWithLogs",
+        json!({
+            "backupFileName": "../evil.tar",
+            "destinationId": dest_a_id,
+            "volumeName": "vba-pg-app-data",
+            "id": cmp_a_id,
+            "serviceType": "compose"
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(err_code(&traversal_restore), "BAD_REQUEST");
+
     let stale_del = trpc_mutation(
         server.addr,
         "volumeBackups.delete",

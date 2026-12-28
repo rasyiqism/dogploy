@@ -959,7 +959,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 )?;
 
                 let cmd = format!(
-                    "trap 'rm -f {tmp_arg}' EXIT; docker run --rm -v {vol_arg} -v /tmp:/backup alpine tar -cf {}/{} -C /volume-data . && {}",
+                    "trap 'rm -f {tmp_arg}' EXIT; docker run --rm -v {vol_arg} -v /tmp:/backup alpine tar -cf {}/{} -C /volume-data . && ( {} )",
                     sq("/backup")?,
                     sq(&archive_name)?,
                     rclone.command
@@ -974,7 +974,14 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 .await
                 {
                     Ok(_) => Ok(Value::Bool(true)),
-                    Err(_) => Ok(Value::Bool(false)),
+                    Err(err) => {
+                        tracing::warn!(
+                            volume_backup_id = %existing.volume_backup_id,
+                            error = %err.message,
+                            "manual volume backup failed"
+                        );
+                        Ok(Value::Bool(false))
+                    }
                 }
             }
         });
@@ -1023,7 +1030,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 )?;
 
                 let cmd = format!(
-                    "trap 'rm -f {tmp_arg}' EXIT; {} && docker run --rm -v {vol_arg} -v /tmp:/backup alpine tar -xf {}/{} -C /volume-data",
+                    "trap 'rm -f {tmp_arg}' EXIT; ( {} ) && docker run --rm -v {vol_arg} -v /tmp:/backup alpine tar -xf {}/{} -C /volume-data",
                     rclone.command,
                     sq("/backup")?,
                     sq(tmp_path.trim_start_matches("/tmp/"))?

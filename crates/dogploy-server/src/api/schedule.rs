@@ -30,7 +30,7 @@ use crate::api::context::{
     deserialize_double_option, generate_id, is_api_key_request, map_db_err, parse_input,
     require_org_ctx, require_permission, require_sensitive_verification, AppServices,
 };
-use crate::api::db_common::{assert_server_accessible, load_db_service_access, run_db_shell_with_stdin, sq, DbEngine};
+use crate::api::db_common::{assert_server_accessible, load_db_service_access, run_db_shell_with_stdin, DbEngine};
 
 const SCHEDULE_COLS_SELECT: &str = r#"
     s."scheduleId",
@@ -706,11 +706,6 @@ async fn resolve_schedule_server_id(
         .map_err(map_db_err)?
         .flatten();
     Ok(sid)
-}
-
-#[allow(dead_code)]
-fn _quote_helper(s: &str) -> Result<String, TrpcError> {
-    sq(s)
 }
 
 /// Registers all 6 `schedule.*` tRPC procedures.
