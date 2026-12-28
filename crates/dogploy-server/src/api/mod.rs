@@ -7,6 +7,7 @@ pub mod certificates;
 pub mod compose;
 pub mod connect;
 pub mod context;
+pub mod db_common;
 pub mod deployment;
 pub mod docker;
 pub mod docker_resources;

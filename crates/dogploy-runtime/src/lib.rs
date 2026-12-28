@@ -8,9 +8,14 @@ mod ssh;
 use thiserror::Error;
 
 pub use docker::{
-    ContainerSummary, DockerClient, DockerCredentials, ImageSummary, Network, NetworkSummary,
-    Service, ServiceSpec, ServiceSpecMode, ServiceSpecModeReplicated, SystemDataUsageResponse,
-    TaskSpec, TaskSpecContainerSpec, Volume, VolumeSummary,
+    ContainerSummary, DockerClient, DockerCredentials, EndpointPortConfig,
+    EndpointPortConfigProtocolEnum, EndpointPortConfigPublishModeEnum, EndpointSpec,
+    EndpointSpecModeEnum, HealthConfig, ImageSummary, Limit, Mount, MountType, Network,
+    NetworkAttachmentConfig, NetworkSummary, ResourceObject, Service, ServiceSpec, ServiceSpecMode,
+    ServiceSpecModeReplicated, ServiceSpecUpdateConfig, ServiceSpecUpdateConfigFailureActionEnum,
+    ServiceSpecUpdateConfigOrderEnum, SystemDataUsageResponse, TaskSpec, TaskSpecContainerSpec,
+    TaskSpecResources, TaskSpecRestartPolicy, TaskSpecRestartPolicyConditionEnum, Volume,
+    VolumeSummary,
 };
 pub use paths::{BasePaths, DEFAULT_BASE_PATH};
 pub use shell::{shell_join, shell_quote};
