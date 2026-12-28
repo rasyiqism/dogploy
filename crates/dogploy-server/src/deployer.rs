@@ -1798,6 +1798,14 @@ async fn run_compose_job(
                 "--remove-orphans".to_owned(),
             ];
             run_cli_target(deps, target.as_ref(), "docker", &args, &log).await?;
+            if target.is_none() {
+                ensure_local_traefik_connected(
+                    deps,
+                    &format!("{}_default", cmp.app_name),
+                    &log,
+                )
+                .await;
+            }
         }
 
         log.write_line("Compose deployment completed successfully.");
@@ -1867,6 +1875,103 @@ async fn check_swarm_conflicts(
         }
     }
     Ok(())
+}
+
+/// Best-effort local Traefik bootstrap and network attachment for Compose deploys.
+/// Reuses an existing `dogploy-traefik` or `dokploy-traefik` container so it never
+/// conflicts with an existing reverse proxy on the host.
+async fn ensure_local_traefik_connected(deps: &DeployerDeps, network: &str, log: &LogSink) {
+    let check_running = |name: &str| {
+        let name = name.to_owned();
+        async move {
+            tokio::process::Command::new("docker")
+                .args(["inspect", "-f", "{{.State.Running}}", &name])
+                .output()
+                .await
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        }
+    };
+
+    let traefik_name = if let Some(state) = check_running("dokploy-traefik").await {
+        if state != "true" {
+            let _ = tokio::process::Command::new("docker")
+                .args(["start", "dokploy-traefik"])
+                .output()
+                .await;
+        }
+        "dokploy-traefik"
+    } else if let Some(state) = check_running("dogploy-traefik").await {
+        if state != "true" {
+            log.write_line("Starting dogploy-traefik...");
+            let _ = tokio::process::Command::new("docker")
+                .args(["start", "dogploy-traefik"])
+                .output()
+                .await;
+        }
+        "dogploy-traefik"
+    } else {
+        log.write_line("Starting dogploy-traefik on ports 80/443...");
+        let dyn_dir = deps.paths.traefik_path().join("dynamic");
+        let _ = std::fs::create_dir_all(&dyn_dir);
+        let dyn_mount = format!("{}:/etc/traefik/dynamic:ro", dyn_dir.display());
+        let out = tokio::process::Command::new("docker")
+            .args([
+                "run",
+                "-d",
+                "--name",
+                "dogploy-traefik",
+                "--restart",
+                "unless-stopped",
+                "-p",
+                "80:80",
+                "-p",
+                "443:443",
+                "-e",
+                "DOCKER_API_VERSION=1.44",
+                "-v",
+                "/var/run/docker.sock:/var/run/docker.sock:ro",
+                "-v",
+                &dyn_mount,
+                "traefik:v3.6",
+                "--providers.docker=true",
+                "--providers.docker.exposedbydefault=false",
+                "--providers.file.directory=/etc/traefik/dynamic",
+                "--providers.file.watch=true",
+                "--entrypoints.web.address=:80",
+                "--entrypoints.websecure.address=:443",
+            ])
+            .output()
+            .await;
+        match out {
+            Ok(o) if o.status.success() => "dogploy-traefik",
+            Ok(o) => {
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                log.write_line(&format!(
+                    "WARNING: could not auto-start dogploy-traefik: {}",
+                    stderr.trim()
+                ));
+                return;
+            }
+            Err(err) => {
+                log.write_line(&format!(
+                    "WARNING: could not auto-start dogploy-traefik: {err}"
+                ));
+                return;
+            }
+        }
+    };
+
+    if let Ok(out) = tokio::process::Command::new("docker")
+        .args(["network", "connect", network, traefik_name])
+        .output()
+        .await
+    {
+        if out.status.success() {
+            log.write_line(&format!("Connected {traefik_name} to network {network}."));
+        }
+    }
 }
 
 /// Executes a single queued deployment job against local Docker/FS or remote SSH.
