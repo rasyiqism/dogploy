@@ -11,6 +11,7 @@ pub mod context;
 pub mod db_common;
 pub mod deployment;
 pub mod destination;
+pub mod dns_provider;
 pub mod docker;
 pub mod docker_resources;
 pub mod domain;
@@ -104,6 +105,7 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     redis::register(&mut router, Arc::clone(&services));
     libsql::register(&mut router, Arc::clone(&services));
     preview_deployment::register(&mut router, Arc::clone(&services));
+    dns_provider::register(&mut router, Arc::clone(&services));
     application::register(&mut router, services);
     router
 }

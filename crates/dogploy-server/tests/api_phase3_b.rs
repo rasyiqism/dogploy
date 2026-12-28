@@ -1,0 +1,875 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use axum::routing::{get, put};
+use axum::{Json, Router};
+use chrono::{Duration, Utc};
+use dogploy_auth::{hash_password, sign_session_token, AuthState, SESSION_COOKIE_NAME};
+use dogploy_crypto::{resolve_secrets, FieldCipher};
+use dogploy_db::{apply_migrations, connect_pool, load_journal_migrations, DbConfig, PgPool};
+use dogploy_queue::DeploymentQueue;
+use dogploy_runtime::{BasePaths, SshPool, SshPoolConfig};
+use dogploy_server::api::{build_trpc_router, AppServices};
+use dogploy_server::{build_app, AppState};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+const TEST_SECRET: &str = "api-phase3-b-test-secret-do-not-use-0123456789abcdef0123456789";
+
+fn replace_database_in_url(base_url: &str, db_name: &str) -> String {
+    let (without_query, query) = match base_url.split_once('?') {
+        Some((prefix, q)) => (prefix, Some(q)),
+        None => (base_url, None),
+    };
+    let Some((authority_and_scheme, _)) = without_query.rsplit_once('/') else {
+        panic!("TEST_DATABASE_URL must contain a database path: {base_url}");
+    };
+    match query {
+        Some(q) => format!("{authority_and_scheme}/{db_name}?{q}"),
+        None => format!("{authority_and_scheme}/{db_name}"),
+    }
+}
+
+async fn setup_temp_db(admin_url: &str) -> (String, PgPool) {
+    let admin_pool = connect_pool(&DbConfig {
+        database_url: admin_url.to_owned(),
+        min_connections: 1,
+        max_connections: 2,
+        allow_schema_mismatch: false,
+    })
+    .await
+    .expect("connect to TEST_DATABASE_URL");
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let db_name = format!("dogploy_api_p3b_{}_{}", std::process::id(), nanos);
+
+    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
+        .execute(&admin_pool)
+        .await
+        .expect("create temp database");
+    admin_pool.close().await;
+
+    let db_url = replace_database_in_url(admin_url, &db_name);
+    let pool = connect_pool(&DbConfig {
+        database_url: db_url,
+        min_connections: 1,
+        max_connections: 8,
+        allow_schema_mismatch: false,
+    })
+    .await
+    .expect("connect to temp database");
+
+    let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../migrations-upstream");
+    let migrations = load_journal_migrations(&migrations_dir).expect("load migrations");
+    apply_migrations(&pool, &migrations, false)
+        .await
+        .expect("apply migrations");
+
+    (db_name, pool)
+}
+
+async fn teardown_temp_db(admin_url: &str, db_name: &str, pool: PgPool) {
+    pool.close().await;
+    let admin_pool = connect_pool(&DbConfig {
+        database_url: admin_url.to_owned(),
+        min_connections: 1,
+        max_connections: 2,
+        allow_schema_mismatch: false,
+    })
+    .await
+    .expect("connect to admin DB");
+    let _ = sqlx::query(&format!(
+        r#"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}' AND pid <> pg_backend_pid()"#
+    ))
+    .execute(&admin_pool)
+    .await;
+    let _ = sqlx::query(&format!(r#"DROP DATABASE IF EXISTS "{db_name}""#))
+        .execute(&admin_pool)
+        .await;
+    admin_pool.close().await;
+}
+
+struct TestServer {
+    addr: std::net::SocketAddr,
+    services: Arc<AppServices>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+async fn spawn_server(pool: PgPool) -> TestServer {
+    let secrets = resolve_secrets(
+        |k| match k {
+            "BETTER_AUTH_SECRET" => Some(TEST_SECRET.to_owned()),
+            _ => None,
+        },
+        false,
+    )
+    .expect("resolve secrets");
+    let cipher = FieldCipher::new(&secrets, None).expect("cipher");
+    let auth = Arc::new(AuthState::new(pool.clone(), TEST_SECRET, false).expect("auth"));
+    let paths = BasePaths::new(std::env::temp_dir().join("dogploy-test-phase3b"));
+    let queue = DeploymentQueue::new(
+        Arc::new(|_| 2),
+        Arc::new(|_| Box::pin(async { Ok(()) })),
+    );
+    let services = Arc::new(AppServices::new(
+        pool,
+        cipher,
+        SshPool::new(SshPoolConfig::default()),
+        None,
+        queue,
+        auth,
+        paths,
+        false,
+    ));
+    let trpc_router = Arc::new(build_trpc_router(Arc::clone(&services)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let state = AppState::new(
+        Arc::clone(&services),
+        trpc_router,
+        None,
+        "127.0.0.1".to_owned(),
+        addr.port(),
+    );
+    let app = build_app(state);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    TestServer {
+        addr,
+        services,
+        handle,
+    }
+}
+
+async fn raw_http(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    cookie: Option<&str>,
+    body: Option<&str>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let body_bytes = body.map(str::as_bytes).unwrap_or(&[]);
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n",
+        addr.port()
+    );
+    if let Some(c) = cookie {
+        req.push_str(&format!("Cookie: {c}\r\n"));
+    }
+    if body.is_some() {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.expect("write headers");
+    if !body_bytes.is_empty() {
+        stream.write_all(body_bytes).await.expect("write body");
+    }
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.expect("read");
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, resp_body.to_owned())
+}
+
+async fn trpc_query(
+    addr: std::net::SocketAddr,
+    proc: &str,
+    cookie: &str,
+    input: Option<Value>,
+) -> (u16, Value) {
+    let path = match input {
+        Some(v) => format!(
+            "/api/trpc/{proc}?input={}",
+            urlencoding::encode(&json!({ "json": v }).to_string())
+        ),
+        None => format!("/api/trpc/{proc}"),
+    };
+    let (status, body) = raw_http(addr, "GET", &path, Some(cookie), None).await;
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+async fn trpc_mutate(
+    addr: std::net::SocketAddr,
+    proc: &str,
+    cookie: &str,
+    input: Value,
+) -> (u16, Value) {
+    let path = format!("/api/trpc/{proc}");
+    let wrapped = json!({ "json": input });
+    let (status, body) = raw_http(addr, "POST", &path, Some(cookie), Some(&wrapped.to_string())).await;
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+struct SeededUser {
+    cookie: String,
+    session_id: String,
+    org_id: String,
+}
+
+async fn seed_user_and_org(
+    pool: &PgPool,
+    suffix: &str,
+    role: &str,
+    existing_org: Option<&str>,
+    sensitive_verified: bool,
+) -> SeededUser {
+    let user_id = format!("usr_{suffix}");
+    let email = format!("{suffix}@example.com");
+    let now = Utc::now().naive_utc();
+    let hash = hash_password("TestPassword123!").expect("hash");
+
+    let now_rfc3339 = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"INSERT INTO "user" ("id", "firstName", "lastName", "email", "email_verified", "role", "createdAt", "created_at", "updated_at")
+           VALUES ($1, $2, 'Test', $3, true, 'user', $4, $5, $5)"#,
+    )
+    .bind(&user_id)
+    .bind(suffix)
+    .bind(&email)
+    .bind(&now_rfc3339)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("insert user");
+
+    let org_id = match existing_org {
+        Some(id) => id.to_owned(),
+        None => {
+            let oid = format!("org_{suffix}");
+            sqlx::query(
+                r#"INSERT INTO "organization" ("id", "name", "created_at", "owner_id", "require_sensitive_action_verification")
+                   VALUES ($1, $2, $3, $4, true)"#,
+            )
+            .bind(&oid)
+            .bind(format!("Org {suffix}"))
+            .bind(now)
+            .bind(&user_id)
+            .execute(pool)
+            .await
+            .expect("insert org");
+            oid
+        }
+    };
+
+    sqlx::query(
+        r#"INSERT INTO "account" ("id", "account_id", "provider_id", "user_id", "password", "created_at", "updated_at")
+           VALUES ($1, $2, 'credential', $2, $3, $4, $4)"#,
+    )
+    .bind(format!("acc_{suffix}"))
+    .bind(&user_id)
+    .bind(&hash)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("insert account");
+
+    sqlx::query(
+        r#"INSERT INTO "member" ("id", "organization_id", "user_id", "role", "created_at", "is_default")
+           VALUES ($1, $2, $3, $4, $5, true)"#,
+    )
+    .bind(format!("mem_{suffix}"))
+    .bind(&org_id)
+    .bind(&user_id)
+    .bind(role)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("insert member");
+
+    let session_id = format!("ses_{suffix}");
+    let raw_token = format!("tok_{suffix}");
+    let session_created = if sensitive_verified {
+        now
+    } else {
+        now - Duration::hours(1)
+    };
+    let verified_at = sensitive_verified.then_some(now);
+    sqlx::query(
+        r#"INSERT INTO "session" ("id", "expires_at", "token", "created_at", "updated_at", "user_id", "active_organization_id", "sensitive_verified_at")
+           VALUES ($1, $2, $3, $4, $4, $5, $6, $7)"#,
+    )
+    .bind(&session_id)
+    .bind(now + Duration::hours(2))
+    .bind(&raw_token)
+    .bind(session_created)
+    .bind(&user_id)
+    .bind(&org_id)
+    .bind(verified_at)
+    .execute(pool)
+    .await
+    .expect("insert session");
+
+    let signed = sign_session_token(&raw_token, TEST_SECRET);
+    SeededUser {
+        cookie: format!("{SESSION_COOKIE_NAME}={signed}"),
+        session_id,
+        org_id,
+    }
+}
+
+fn trpc_data(body: &Value) -> &Value {
+    &body["result"]["data"]["json"]
+}
+
+fn trpc_error_code(body: &Value) -> &str {
+    body["error"]["json"]["data"]["code"].as_str().unwrap_or("")
+}
+
+// ---------------------------------------------------------------------------
+// Local mock Cloudflare DNS API server
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct MockCfState {
+    records: Vec<Value>,
+    last_auth: Option<String>,
+}
+
+async fn spawn_mock_cloudflare() -> (std::net::SocketAddr, Arc<Mutex<MockCfState>>, tokio::task::JoinHandle<()>) {
+    let state = Arc::new(Mutex::new(MockCfState {
+        records: vec![json!({
+            "id": "rec_1",
+            "type": "A",
+            "name": "app.example.com",
+            "content": "1.2.3.4",
+            "ttl": 300,
+            "proxied": true
+        })],
+        last_auth: None,
+    }));
+
+    let app = Router::new()
+        .route(
+            "/zones",
+            get(|headers: HeaderMap, State(st): State<Arc<Mutex<MockCfState>>>| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                let mut guard = st.lock().unwrap();
+                guard.last_auth = auth.clone();
+                if auth.as_deref() != Some("Bearer cf-secret-token-xyz") {
+                    return (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        Json(json!({ "success": false, "errors": [{ "code": 10000, "message": "Invalid token" }], "result": null })),
+                    );
+                }
+                (
+                    axum::http::StatusCode::OK,
+                    Json(json!({
+                        "success": true,
+                        "errors": [],
+                        "result": [{ "id": "zone_123", "name": "example.com" }]
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/zones/{zone_id}/dns_records",
+            get(
+                |Path(_zone_id): Path<String>,
+                 Query(params): Query<HashMap<String, String>>,
+                 State(st): State<Arc<Mutex<MockCfState>>>| async move {
+                    let guard = st.lock().unwrap();
+                    let filtered: Vec<Value> = guard
+                        .records
+                        .iter()
+                        .filter(|r| {
+                            if let Some(t) = params.get("type") {
+                                if r["type"].as_str() != Some(t.as_str()) {
+                                    return false;
+                                }
+                            }
+                            if let Some(n) = params.get("name") {
+                                if r["name"].as_str() != Some(n.as_str()) {
+                                    return false;
+                                }
+                            }
+                            true
+                        })
+                        .cloned()
+                        .collect();
+                    Json(json!({ "success": true, "errors": [], "result": filtered }))
+                },
+            )
+            .post(
+                |Path(_zone_id): Path<String>,
+                 State(st): State<Arc<Mutex<MockCfState>>>,
+                 Json(payload): Json<Value>| async move {
+                    let mut guard = st.lock().unwrap();
+                    let id = format!("rec_{}", guard.records.len() + 1);
+                    let mut rec = payload;
+                    rec["id"] = json!(id);
+                    guard.records.push(rec.clone());
+                    Json(json!({ "success": true, "errors": [], "result": rec }))
+                },
+            ),
+        )
+        .route(
+            "/zones/{zone_id}/dns_records/{record_id}",
+            put(
+                |Path((_zone_id, record_id)): Path<(String, String)>,
+                 State(st): State<Arc<Mutex<MockCfState>>>,
+                 Json(payload): Json<Value>| async move {
+                    let mut guard = st.lock().unwrap();
+                    if let Some(r) = guard.records.iter_mut().find(|r| r["id"] == record_id) {
+                        let mut updated = payload;
+                        updated["id"] = json!(record_id);
+                        *r = updated.clone();
+                        return Json(json!({ "success": true, "errors": [], "result": updated }));
+                    }
+                    Json(json!({ "success": false, "errors": [{ "code": 81044, "message": "Record not found" }], "result": null }))
+                },
+            )
+            .delete(
+                |Path((_zone_id, record_id)): Path<(String, String)>,
+                 State(st): State<Arc<Mutex<MockCfState>>>| async move {
+                    let mut guard = st.lock().unwrap();
+                    guard.records.retain(|r| r["id"] != record_id);
+                    Json(json!({ "success": true, "errors": [], "result": { "id": record_id } }))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&state));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock cf");
+    let addr = listener.local_addr().expect("mock cf addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, state, handle)
+}
+
+#[tokio::test]
+async fn dns_provider_crud_encryption_ssrf_rbac_and_cloudflare_roundtrip() {
+    let admin_url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set");
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let server = spawn_server(pool.clone()).await;
+    let (cf_addr, _cf_state, cf_handle) = spawn_mock_cloudflare().await;
+    let cf_base_url = format!("http://127.0.0.1:{}", cf_addr.port());
+
+    let owner_a = seed_user_and_org(&pool, "dns_own_a", "owner", None, true).await;
+    let unverified_a =
+        seed_user_and_org(&pool, "dns_unv_a", "admin", Some(&owner_a.org_id), false).await;
+    let member_a =
+        seed_user_and_org(&pool, "dns_mem_a", "member", Some(&owner_a.org_id), true).await;
+    let owner_b = seed_user_and_org(&pool, "dns_own_b", "owner", None, true).await;
+
+    let _keep_session_id = &unverified_a.session_id;
+
+    // 1. Sensitive verification enforced on create
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "dnsProvider.create",
+        &unverified_a.cookie,
+        json!({
+            "name": "unverified-cf",
+            "config": { "providerType": "cloudflare", "apiToken": "tok-secret" }
+        }),
+    )
+    .await;
+    assert_eq!(st, 403, "unverified create: {body}");
+
+    // 2. Member RBAC denied on create & all
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "dnsProvider.create",
+        &member_a.cookie,
+        json!({
+            "name": "member-cf",
+            "config": { "providerType": "cloudflare", "apiToken": "tok-secret" }
+        }),
+    )
+    .await;
+    assert_eq!(st, 403, "member create: {body}");
+    assert_eq!(trpc_error_code(&body), "FORBIDDEN");
+
+    let (st, body) = trpc_query(server.addr, "dnsProvider.all", &member_a.cookie, None).await;
+    assert_eq!(st, 403, "member all: {body}");
+
+    // 3. SSRF rejection on create & testConnection
+    for blocked in [
+        "http://169.254.169.254/latest/meta-data",
+        "http://100.100.100.200/latest/meta-data",
+        "http://[64:ff9b::169.254.169.254]/",
+        "http://2852039166/",
+    ] {
+        let (st, body) = trpc_mutate(
+            server.addr,
+            "dnsProvider.create",
+            &owner_a.cookie,
+            json!({
+                "name": "ssrf-test",
+                "config": {
+                    "providerType": "cloudflare",
+                    "apiToken": "tok-secret",
+                    "apiBaseUrl": blocked
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, 400, "create SSRF {blocked}: {body}");
+
+        let (st, body) = trpc_mutate(
+            server.addr,
+            "dnsProvider.testConnection",
+            &owner_a.cookie,
+            json!({
+                "config": {
+                    "providerType": "cloudflare",
+                    "apiToken": "tok-secret",
+                    "apiBaseUrl": blocked
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, 400, "testConnection SSRF {blocked}: {body}");
+    }
+
+    // 4. Create Cloudflare provider pointing to local mock server
+    let secret_token = "cf-secret-token-xyz";
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "dnsProvider.create",
+        &owner_a.cookie,
+        json!({
+            "name": "primary-cf",
+            "config": {
+                "providerType": "cloudflare",
+                "apiToken": secret_token,
+                "apiBaseUrl": cf_base_url
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "create cf: {body}");
+    let created = trpc_data(&body);
+    let provider_id = created["dnsProviderId"].as_str().expect("id").to_owned();
+    assert_eq!(created["config"]["apiToken"].as_str(), Some("********"));
+    assert!(!body.to_string().contains(secret_token));
+    assert!(!body.to_string().contains("enc:v1:"));
+
+    // 5. Verify DB stores encrypted ciphertext (enc:v1:) and NOT plaintext
+    let stored_config: Value = sqlx::query_scalar(
+        r#"SELECT "config" FROM "dns_provider" WHERE "dnsProviderId" = $1"#,
+    )
+    .bind(&provider_id)
+    .fetch_one(&pool)
+    .await
+    .expect("select config");
+    let enc_str = stored_config["__enc"].as_str().expect("__enc string");
+    assert!(enc_str.starts_with("enc:v1:"), "expected enc:v1: got {enc_str}");
+    assert!(!stored_config.to_string().contains(secret_token));
+
+    // 6. Duplicate name CONFLICT
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "dnsProvider.create",
+        &owner_a.cookie,
+        json!({
+            "name": "primary-cf",
+            "config": { "providerType": "cloudflare", "apiToken": "other-tok" }
+        }),
+    )
+    .await;
+    assert_eq!(st, 409, "duplicate name: {body}");
+
+    // 7. all & one return masked secret only
+    let (st, body) = trpc_query(server.addr, "dnsProvider.all", &owner_a.cookie, None).await;
+    assert_eq!(st, 200, "all: {body}");
+    assert_eq!(trpc_data(&body).as_array().unwrap().len(), 1);
+    assert!(!body.to_string().contains(secret_token));
+    assert!(!body.to_string().contains("enc:v1:"));
+
+    let (st, body) = trpc_query(
+        server.addr,
+        "dnsProvider.one",
+        &owner_a.cookie,
+        Some(json!({ "dnsProviderId": provider_id })),
+    )
+    .await;
+    assert_eq!(st, 200, "one: {body}");
+    assert_eq!(trpc_data(&body)["config"]["apiToken"].as_str(), Some("********"));
+    assert!(!body.to_string().contains(secret_token));
+
+    // 8. Cross-org NOT_FOUND on all ID-bearing procedures
+    let (st, body) = trpc_query(
+        server.addr,
+        "dnsProvider.one",
+        &owner_b.cookie,
+        Some(json!({ "dnsProviderId": provider_id })),
+    )
+    .await;
+    assert_eq!(st, 404, "cross-org one: {body}");
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "dnsProvider.update",
+        &owner_b.cookie,
+        json!({ "dnsProviderId": provider_id, "name": "hijack" }),
+    )
+    .await;
+    assert_eq!(st, 404, "cross-org update: {body}");
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "dnsProvider.remove",
+        &owner_b.cookie,
+        json!({ "dnsProviderId": provider_id }),
+    )
+    .await;
+    assert_eq!(st, 404, "cross-org remove: {body}");
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "dnsProvider.testConnection",
+        &owner_b.cookie,
+        json!({ "dnsProviderId": provider_id }),
+    )
+    .await;
+    assert_eq!(st, 404, "cross-org testConnection: {body}");
+    let (st, body) = trpc_query(
+        server.addr,
+        "dnsProvider.listZones",
+        &owner_b.cookie,
+        Some(json!({ "dnsProviderId": provider_id })),
+    )
+    .await;
+    assert_eq!(st, 404, "cross-org listZones: {body}");
+    let (st, body) = trpc_query(
+        server.addr,
+        "dnsProvider.listRecords",
+        &owner_b.cookie,
+        Some(json!({ "dnsProviderId": provider_id, "zoneId": "zone_123" })),
+    )
+    .await;
+    assert_eq!(st, 404, "cross-org listRecords: {body}");
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "dnsProvider.createRecord",
+        &owner_b.cookie,
+        json!({ "dnsProviderId": provider_id, "zoneId": "zone_123", "type": "A", "name": "x.example.com", "content": "1.1.1.1" }),
+    )
+    .await;
+    assert_eq!(st, 404, "cross-org createRecord: {body}");
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "dnsProvider.updateRecord",
+        &owner_b.cookie,
+        json!({ "dnsProviderId": provider_id, "zoneId": "zone_123", "recordId": "rec_1", "type": "A", "name": "x.example.com", "content": "1.1.1.1" }),
+    )
+    .await;
+    assert_eq!(st, 404, "cross-org updateRecord: {body}");
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "dnsProvider.deleteRecord",
+        &owner_b.cookie,
+        json!({ "dnsProviderId": provider_id, "zoneId": "zone_123", "recordId": "rec_1" }),
+    )
+    .await;
+    assert_eq!(st, 404, "cross-org deleteRecord: {body}");
+
+    // 9. Path-segment traversal rejection on zoneId / recordId
+    for bad in ["../evil", "a/b", "zone?x=1", "zone%2f..", ".."] {
+        let (st, body) = trpc_query(
+            server.addr,
+            "dnsProvider.listRecords",
+            &owner_a.cookie,
+            Some(json!({ "dnsProviderId": provider_id, "zoneId": bad })),
+        )
+        .await;
+        assert_eq!(st, 400, "listRecords traversal {bad}: {body}");
+
+        let (st, body) = trpc_mutate(
+            server.addr,
+            "dnsProvider.deleteRecord",
+            &owner_a.cookie,
+            json!({ "dnsProviderId": provider_id, "zoneId": "zone_123", "recordId": bad }),
+        )
+        .await;
+        assert_eq!(st, 400, "deleteRecord traversal {bad}: {body}");
+    }
+
+    // 10. Mock HTTP Cloudflare roundtrip
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "dnsProvider.testConnection",
+        &owner_a.cookie,
+        json!({ "dnsProviderId": provider_id }),
+    )
+    .await;
+    assert_eq!(st, 200, "testConnection: {body}");
+    assert_eq!(trpc_data(&body), &json!(true));
+
+    let (st, body) = trpc_query(
+        server.addr,
+        "dnsProvider.listZones",
+        &owner_a.cookie,
+        Some(json!({ "dnsProviderId": provider_id })),
+    )
+    .await;
+    assert_eq!(st, 200, "listZones: {body}");
+    assert_eq!(trpc_data(&body)[0]["id"], "zone_123");
+
+    let (st, body) = trpc_query(
+        server.addr,
+        "dnsProvider.listRecords",
+        &owner_a.cookie,
+        Some(json!({ "dnsProviderId": provider_id, "zoneId": "zone_123" })),
+    )
+    .await;
+    assert_eq!(st, 200, "listRecords: {body}");
+    assert_eq!(trpc_data(&body).as_array().unwrap().len(), 1);
+
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "dnsProvider.createRecord",
+        &owner_a.cookie,
+        json!({
+            "dnsProviderId": provider_id,
+            "zoneId": "zone_123",
+            "type": "A",
+            "name": "api.example.com",
+            "content": "5.6.7.8",
+            "ttl": 120,
+            "proxied": false
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "createRecord: {body}");
+    let created_rec_id = trpc_data(&body)["id"].as_str().expect("rec id").to_owned();
+
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "dnsProvider.updateRecord",
+        &owner_a.cookie,
+        json!({
+            "dnsProviderId": provider_id,
+            "zoneId": "zone_123",
+            "recordId": created_rec_id,
+            "type": "A",
+            "name": "api.example.com",
+            "content": "9.9.9.9",
+            "ttl": 300
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "updateRecord: {body}");
+    assert_eq!(trpc_data(&body)["id"].as_str(), Some(created_rec_id.as_str()));
+
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "dnsProvider.deleteRecord",
+        &owner_a.cookie,
+        json!({
+            "dnsProviderId": provider_id,
+            "zoneId": "zone_123",
+            "recordId": created_rec_id
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "deleteRecord: {body}");
+    assert_eq!(trpc_data(&body), &json!(true));
+
+    // 11. Update preserving masked token & renaming
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "dnsProvider.update",
+        &owner_a.cookie,
+        json!({
+            "dnsProviderId": provider_id,
+            "name": "renamed-cf",
+            "config": {
+                "providerType": "cloudflare",
+                "apiToken": "********",
+                "apiBaseUrl": cf_base_url
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "update preserve mask: {body}");
+    assert_eq!(trpc_data(&body)["name"], "renamed-cf");
+    assert_eq!(trpc_data(&body)["config"]["apiToken"], "********");
+    assert!(!body.to_string().contains(secret_token));
+
+    // Confirm preserved secret still works against mock server
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "dnsProvider.testConnection",
+        &owner_a.cookie,
+        json!({ "dnsProviderId": provider_id }),
+    )
+    .await;
+    assert_eq!(st, 200, "testConnection after masked update: {body}");
+
+    // 12. Update rejecting mask when changing provider type
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "dnsProvider.update",
+        &owner_a.cookie,
+        json!({
+            "dnsProviderId": provider_id,
+            "name": "renamed-cf",
+            "config": {
+                "providerType": "infomaniak",
+                "apiToken": "********"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, 400, "mask on provider change: {body}");
+
+    // 13. Remove enforces sensitive verification
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "dnsProvider.remove",
+        &unverified_a.cookie,
+        json!({ "dnsProviderId": provider_id }),
+    )
+    .await;
+    assert_eq!(st, 403, "unverified remove: {body}");
+
+    // 14. Remove succeeds for verified owner
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "dnsProvider.remove",
+        &owner_a.cookie,
+        json!({ "dnsProviderId": provider_id }),
+    )
+    .await;
+    assert_eq!(st, 200, "remove: {body}");
+    assert_eq!(trpc_data(&body), &json!(true));
+
+    // Verify gone
+    let (st, _) = trpc_query(
+        server.addr,
+        "dnsProvider.one",
+        &owner_a.cookie,
+        Some(json!({ "dnsProviderId": provider_id })),
+    )
+    .await;
+    assert_eq!(st, 404);
+
+    // Silence unused warning check on cipher
+    let _ = &server.services;
+
+    cf_handle.abort();
+    server.handle.abort();
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}
