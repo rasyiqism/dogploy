@@ -1,5 +1,6 @@
 //! Core tRPC API routers for `dogploy`.
 
+pub mod admin;
 pub mod application;
 pub mod azure_devops;
 pub mod backup;
@@ -66,6 +67,7 @@ pub use context::AppServices;
 /// Builds the tRPC router with all ported OSS procedures mounted.
 pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     let mut router = TrpcRouter::new();
+    admin::register(&mut router, Arc::clone(&services));
     org::register(&mut router, Arc::clone(&services));
     user::register(&mut router, Arc::clone(&services));
     sensitive_action::register(&mut router, Arc::clone(&services));

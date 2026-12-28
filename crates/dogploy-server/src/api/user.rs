@@ -1,8 +1,4 @@
-//! Port of the 28 self-hosted procedures from upstream `user` tRPC router.
-//!
-//! Unported `user.*` procedures (`getBackups`, `getMonitoringStatus`,
-//! `getServerMetrics`, `listPasskeys`) are intentionally NOT registered so they
-//! return `501 NOT_IMPLEMENTED` via the tRPC dispatcher.
+//! Port of all 32 self-hosted procedures from upstream `user` tRPC router.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -2548,6 +2544,388 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 tx.commit().await.map_err(map_db_err)?;
 
                 Ok(json!({ "isBookmarked": !is_bookmarked }))
+            }
+        });
+    }
+
+    // 29. user.listPasskeys (protected query — safe columns only, scoped to session.user_id)
+    {
+        let svc = Arc::clone(&services);
+        router.register_query("user.listPasskeys", move |_input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let session = require_session(&ctx)?;
+                let rows = sqlx::query(
+                    r#"
+                    SELECT
+                        "id",
+                        "name",
+                        "device_type",
+                        "backed_up",
+                        "created_at",
+                        "aaguid"
+                    FROM "passkey"
+                    WHERE "user_id" = $1
+                    ORDER BY "created_at" DESC NULLS LAST
+                    "#,
+                )
+                .bind(&session.user_id)
+                .fetch_all(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let out: Vec<Value> = rows
+                    .into_iter()
+                    .map(|r| {
+                        let created_at: Option<NaiveDateTime> = r.get("created_at");
+                        json!({
+                            "id": r.get::<String, _>("id"),
+                            "name": r.get::<Option<String>, _>("name"),
+                            "deviceType": r.get::<String, _>("device_type"),
+                            "backedUp": r.get::<bool, _>("backed_up"),
+                            "createdAt": created_at.map(|dt| dt.and_utc().to_rfc3339()),
+                            "aaguid": r.get::<Option<String>, _>("aaguid"),
+                        })
+                    })
+                    .collect();
+
+                Ok(Value::Array(out))
+            }
+        });
+    }
+
+    // 30. user.getBackups (admin query — scoped to session.user_id and active org, no secrets)
+    {
+        let svc = Arc::clone(&services);
+        router.register_query("user.getBackups", move |_input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                if !is_admin_or_owner(&perms) {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::Forbidden,
+                        "You must be an admin or owner to view backups",
+                    ));
+                }
+
+                let user_row = sqlx::query(
+                    r#"
+                    SELECT
+                        u."id",
+                        u."firstName",
+                        u."lastName",
+                        u."email",
+                        u."image",
+                        u."allowImpersonation",
+                        u."enablePaidFeatures",
+                        u."created_at",
+                        u."updated_at"
+                    FROM "member" m
+                    JOIN "user" u ON u."id" = m."user_id"
+                    WHERE m."user_id" = $1 AND m."organization_id" = $2
+                    LIMIT 1
+                    "#,
+                )
+                .bind(&session.user_id)
+                .bind(&org_id)
+                .fetch_optional(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let Some(u) = user_row else {
+                    return Ok(Value::Null);
+                };
+
+                let backup_rows = sqlx::query(
+                    r#"
+                    SELECT
+                        b."backupId",
+                        b."appName",
+                        b."schedule",
+                        b."enabled",
+                        b."database",
+                        b."prefix",
+                        b."customName",
+                        b."serviceName",
+                        b."destinationId",
+                        b."keepLatestCount",
+                        b."includeEncryptionKey",
+                        b."backupType"::text AS "backupType",
+                        b."databaseType"::text AS "databaseType",
+                        b."composeId",
+                        b."postgresId",
+                        b."mariadbId",
+                        b."mysqlId",
+                        b."mongoId",
+                        b."libsqlId",
+                        b."userId",
+                        d."name" AS "dest_name",
+                        d."provider" AS "dest_provider",
+                        d."bucket" AS "dest_bucket",
+                        d."region" AS "dest_region",
+                        d."endpoint" AS "dest_endpoint",
+                        d."additionalFlags" AS "dest_additionalFlags",
+                        d."encryptionEnabled" AS "dest_encryptionEnabled",
+                        d."organizationId" AS "dest_organizationId",
+                        d."createdAt" AS "dest_createdAt"
+                    FROM "backup" b
+                    JOIN "destination" d ON d."destinationId" = b."destinationId"
+                    WHERE b."userId" = $1 AND d."organizationId" = $2
+                    ORDER BY b."backupId" ASC
+                    "#,
+                )
+                .bind(&session.user_id)
+                .bind(&org_id)
+                .fetch_all(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let backup_ids: Vec<String> = backup_rows
+                    .iter()
+                    .map(|r| r.get::<String, _>("backupId"))
+                    .collect();
+
+                let dep_rows = if backup_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    sqlx::query(
+                        r#"
+                        SELECT
+                            "deploymentId",
+                            "title",
+                            "description",
+                            "status"::text AS "status",
+                            "logPath",
+                            "createdAt",
+                            "startedAt",
+                            "finishedAt",
+                            "errorMessage",
+                            "backupId"
+                        FROM "deployment"
+                        WHERE "backupId" = ANY($1)
+                        ORDER BY "createdAt" DESC NULLS LAST
+                        "#,
+                    )
+                    .bind(&backup_ids)
+                    .fetch_all(&svc.pool)
+                    .await
+                    .map_err(map_db_err)?
+                };
+
+                let mut deps_by_backup: std::collections::HashMap<String, Vec<Value>> =
+                    std::collections::HashMap::new();
+                for d in dep_rows {
+                    let bid: String = d.get("backupId");
+                    deps_by_backup.entry(bid).or_default().push(json!({
+                        "deploymentId": d.get::<String, _>("deploymentId"),
+                        "title": d.get::<String, _>("title"),
+                        "description": d.get::<Option<String>, _>("description"),
+                        "status": d.get::<Option<String>, _>("status"),
+                        "logPath": d.get::<String, _>("logPath"),
+                        "createdAt": d.get::<Option<String>, _>("createdAt"),
+                        "startedAt": d.get::<Option<String>, _>("startedAt"),
+                        "finishedAt": d.get::<Option<String>, _>("finishedAt"),
+                        "errorMessage": d.get::<Option<String>, _>("errorMessage"),
+                    }));
+                }
+
+                let backups: Vec<Value> = backup_rows
+                    .into_iter()
+                    .map(|r| {
+                        let bid: String = r.get("backupId");
+                        let deployments = deps_by_backup.remove(&bid).unwrap_or_default();
+                        json!({
+                            "backupId": bid,
+                            "appName": r.get::<String, _>("appName"),
+                            "schedule": r.get::<String, _>("schedule"),
+                            "enabled": r.get::<Option<bool>, _>("enabled"),
+                            "database": r.get::<String, _>("database"),
+                            "prefix": r.get::<String, _>("prefix"),
+                            "customName": r.get::<Option<String>, _>("customName"),
+                            "serviceName": r.get::<Option<String>, _>("serviceName"),
+                            "destinationId": r.get::<String, _>("destinationId"),
+                            "keepLatestCount": r.get::<Option<i32>, _>("keepLatestCount"),
+                            "includeEncryptionKey": r.get::<Option<bool>, _>("includeEncryptionKey"),
+                            "backupType": r.get::<String, _>("backupType"),
+                            "databaseType": r.get::<String, _>("databaseType"),
+                            "composeId": r.get::<Option<String>, _>("composeId"),
+                            "postgresId": r.get::<Option<String>, _>("postgresId"),
+                            "mariadbId": r.get::<Option<String>, _>("mariadbId"),
+                            "mysqlId": r.get::<Option<String>, _>("mysqlId"),
+                            "mongoId": r.get::<Option<String>, _>("mongoId"),
+                            "libsqlId": r.get::<Option<String>, _>("libsqlId"),
+                            "userId": r.get::<Option<String>, _>("userId"),
+                            "destination": {
+                                "destinationId": r.get::<String, _>("destinationId"),
+                                "name": r.get::<String, _>("dest_name"),
+                                "provider": r.get::<Option<String>, _>("dest_provider"),
+                                "bucket": r.get::<String, _>("dest_bucket"),
+                                "region": r.get::<String, _>("dest_region"),
+                                "endpoint": r.get::<String, _>("dest_endpoint"),
+                                "additionalFlags": r.get::<Option<Vec<String>>, _>("dest_additionalFlags"),
+                                "encryptionEnabled": r.get::<bool, _>("dest_encryptionEnabled"),
+                                "organizationId": r.get::<String, _>("dest_organizationId"),
+                                "createdAt": r.get::<Option<NaiveDateTime>, _>("dest_createdAt").map(|dt| dt.and_utc().to_rfc3339()),
+                            },
+                            "deployments": deployments,
+                        })
+                    })
+                    .collect();
+
+                let api_key_rows = sqlx::query(
+                    r#"
+                    SELECT
+                        "id",
+                        "name",
+                        "prefix",
+                        "enabled",
+                        "expires_at",
+                        "created_at",
+                        "access"
+                    FROM "apikey"
+                    WHERE "reference_id" = $1
+                    ORDER BY "created_at" DESC NULLS LAST
+                    "#,
+                )
+                .bind(&session.user_id)
+                .fetch_all(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let api_keys: Vec<Value> = api_key_rows
+                    .into_iter()
+                    .map(|k| {
+                        let expires_at: Option<NaiveDateTime> = k.get("expires_at");
+                        let created_at: Option<NaiveDateTime> = k.get("created_at");
+                        json!({
+                            "id": k.get::<String, _>("id"),
+                            "name": k.get::<Option<String>, _>("name"),
+                            "prefix": k.get::<Option<String>, _>("prefix"),
+                            "enabled": k.get::<Option<bool>, _>("enabled"),
+                            "expiresAt": expires_at.map(|dt| dt.and_utc().to_rfc3339()),
+                            "createdAt": created_at.map(|dt| dt.and_utc().to_rfc3339()),
+                            "access": k.get::<Option<Value>, _>("access"),
+                        })
+                    })
+                    .collect();
+
+                let created_at: Option<NaiveDateTime> = u.get("created_at");
+                let updated_at: Option<NaiveDateTime> = u.get("updated_at");
+                Ok(json!({
+                    "id": u.get::<String, _>("id"),
+                    "firstName": u.get::<String, _>("firstName"),
+                    "lastName": u.get::<String, _>("lastName"),
+                    "email": u.get::<String, _>("email"),
+                    "image": u.get::<Option<String>, _>("image"),
+                    "allowImpersonation": u.get::<bool, _>("allowImpersonation"),
+                    "enablePaidFeatures": u.get::<bool, _>("enablePaidFeatures"),
+                    "createdAt": created_at.map(|dt| dt.and_utc().to_rfc3339()),
+                    "updatedAt": updated_at.map(|dt| dt.and_utc().to_rfc3339()),
+                    "backups": backups,
+                    "apiKeys": api_keys,
+                }))
+            }
+        });
+    }
+
+    // 31. user.getMonitoringStatus (monitoring:read — never returns agent token)
+    {
+        let svc = Arc::clone(&services);
+        router.register_query("user.getMonitoringStatus", move |_input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (_session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                require_permission(&perms, "monitoring", "read")?;
+
+                let enabled_features: bool = sqlx::query_scalar(
+                    r#"
+                    SELECT u."enablePaidFeatures"
+                    FROM "organization" o
+                    JOIN "user" u ON u."id" = o."owner_id"
+                    WHERE o."id" = $1
+                    LIMIT 1
+                    "#,
+                )
+                .bind(&org_id)
+                .fetch_optional(&svc.pool)
+                .await
+                .map_err(map_db_err)?
+                .unwrap_or(false);
+
+                let agent_config: Option<Value> = sqlx::query_scalar(
+                    r#"
+                    SELECT "agentConfig"
+                    FROM "webServerSettings"
+                    ORDER BY "created_at" ASC NULLS LAST
+                    LIMIT 1
+                    "#,
+                )
+                .fetch_optional(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let enabled = agent_config
+                    .and_then(|c| c.get("token").and_then(Value::as_str).map(|t| !t.is_empty()))
+                    .unwrap_or(false);
+
+                Ok(json!({
+                    "enabledFeatures": enabled_features,
+                    "enabled": enabled,
+                }))
+            }
+        });
+    }
+
+    // 32. user.getServerMetrics (monitoring:read — safe caller profile scoped to org)
+    {
+        let svc = Arc::clone(&services);
+        router.register_query("user.getServerMetrics", move |_input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                require_permission(&perms, "monitoring", "read")?;
+
+                let row = sqlx::query(
+                    r#"
+                    SELECT
+                        u."id",
+                        u."firstName",
+                        u."lastName",
+                        u."email",
+                        u."image",
+                        u."allowImpersonation",
+                        u."enablePaidFeatures",
+                        u."created_at",
+                        u."updated_at"
+                    FROM "member" m
+                    JOIN "user" u ON u."id" = m."user_id"
+                    WHERE m."user_id" = $1 AND m."organization_id" = $2
+                    LIMIT 1
+                    "#,
+                )
+                .bind(&session.user_id)
+                .bind(&org_id)
+                .fetch_optional(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let Some(u) = row else {
+                    return Ok(Value::Null);
+                };
+
+                let created_at: Option<NaiveDateTime> = u.get("created_at");
+                let updated_at: Option<NaiveDateTime> = u.get("updated_at");
+                Ok(json!({
+                    "id": u.get::<String, _>("id"),
+                    "firstName": u.get::<String, _>("firstName"),
+                    "lastName": u.get::<String, _>("lastName"),
+                    "email": u.get::<String, _>("email"),
+                    "image": u.get::<Option<String>, _>("image"),
+                    "allowImpersonation": u.get::<bool, _>("allowImpersonation"),
+                    "enablePaidFeatures": u.get::<bool, _>("enablePaidFeatures"),
+                    "createdAt": created_at.map(|dt| dt.and_utc().to_rfc3339()),
+                    "updatedAt": updated_at.map(|dt| dt.and_utc().to_rfc3339()),
+                }))
             }
         });
     }

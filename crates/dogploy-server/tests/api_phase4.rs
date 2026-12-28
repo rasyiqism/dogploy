@@ -1,0 +1,659 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use chrono::{Duration, Utc};
+use dogploy_auth::{hash_password, sign_session_token, AuthState, SESSION_COOKIE_NAME};
+use dogploy_crypto::{resolve_secrets, FieldCipher};
+use dogploy_db::{apply_migrations, connect_pool, load_journal_migrations, DbConfig, PgPool};
+use dogploy_queue::DeploymentQueue;
+use dogploy_runtime::{BasePaths, SshPool, SshPoolConfig};
+use dogploy_server::api::{build_trpc_router, AppServices};
+use dogploy_server::{build_app, AppState};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+const TEST_SECRET: &str = "api-phase4-test-secret-do-not-use-0123456789abcdef0123456789ab";
+
+fn replace_database_in_url(base_url: &str, db_name: &str) -> String {
+    let (without_query, query) = match base_url.split_once('?') {
+        Some((prefix, q)) => (prefix, Some(q)),
+        None => (base_url, None),
+    };
+    let Some((authority_and_scheme, _)) = without_query.rsplit_once('/') else {
+        panic!("TEST_DATABASE_URL must contain a database path: {base_url}");
+    };
+    match query {
+        Some(q) => format!("{authority_and_scheme}/{db_name}?{q}"),
+        None => format!("{authority_and_scheme}/{db_name}"),
+    }
+}
+
+async fn setup_temp_db(admin_url: &str) -> (String, PgPool) {
+    let admin_pool = connect_pool(&DbConfig {
+        database_url: admin_url.to_owned(),
+        min_connections: 1,
+        max_connections: 2,
+        allow_schema_mismatch: false,
+    })
+    .await
+    .expect("connect to TEST_DATABASE_URL");
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let db_name = format!("dogploy_api_p4_{}_{}", std::process::id(), nanos);
+
+    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
+        .execute(&admin_pool)
+        .await
+        .expect("create temp database");
+    admin_pool.close().await;
+
+    let db_url = replace_database_in_url(admin_url, &db_name);
+    let pool = connect_pool(&DbConfig {
+        database_url: db_url,
+        min_connections: 1,
+        max_connections: 8,
+        allow_schema_mismatch: false,
+    })
+    .await
+    .expect("connect to temp database");
+
+    let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../migrations-upstream");
+    let migrations = load_journal_migrations(&migrations_dir).expect("load migrations");
+    apply_migrations(&pool, &migrations, false)
+        .await
+        .expect("apply migrations");
+
+    (db_name, pool)
+}
+
+async fn teardown_temp_db(admin_url: &str, db_name: &str, pool: PgPool) {
+    pool.close().await;
+    let admin_pool = connect_pool(&DbConfig {
+        database_url: admin_url.to_owned(),
+        min_connections: 1,
+        max_connections: 2,
+        allow_schema_mismatch: false,
+    })
+    .await
+    .expect("connect to admin DB");
+    let _ = sqlx::query(&format!(
+        r#"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}' AND pid <> pg_backend_pid()"#
+    ))
+    .execute(&admin_pool)
+    .await;
+    let _ = sqlx::query(&format!(r#"DROP DATABASE IF EXISTS "{db_name}""#))
+        .execute(&admin_pool)
+        .await;
+    admin_pool.close().await;
+}
+
+struct TestServer {
+    addr: std::net::SocketAddr,
+    _services: Arc<AppServices>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+async fn spawn_server(pool: PgPool) -> TestServer {
+    let secrets = resolve_secrets(
+        |k| match k {
+            "BETTER_AUTH_SECRET" => Some(TEST_SECRET.to_owned()),
+            _ => None,
+        },
+        false,
+    )
+    .expect("resolve secrets");
+    let cipher = FieldCipher::new(&secrets, None).expect("cipher");
+    let auth = Arc::new(AuthState::new(pool.clone(), TEST_SECRET, false).expect("auth"));
+    let paths = BasePaths::new(std::env::temp_dir().join("dogploy-test-phase4"));
+    let queue = DeploymentQueue::new(
+        Arc::new(|_| 2),
+        Arc::new(|_| Box::pin(async move { Ok(()) })),
+    );
+    let services = Arc::new(AppServices::new(
+        pool,
+        cipher,
+        SshPool::new(SshPoolConfig::default()),
+        None,
+        queue,
+        auth,
+        paths,
+        false,
+    ));
+    let trpc_router = Arc::new(build_trpc_router(Arc::clone(&services)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let state = AppState::new(
+        Arc::clone(&services),
+        trpc_router,
+        None,
+        "127.0.0.1".to_owned(),
+        addr.port(),
+    );
+    let app = build_app(state);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    TestServer {
+        addr,
+        _services: services,
+        handle,
+    }
+}
+
+struct TrpcResp {
+    status: u16,
+    raw_body: String,
+    json: Value,
+}
+
+async fn raw_http_with_headers(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    cookie: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.expect("tcp connect");
+    let body_bytes = body.map(str::as_bytes).unwrap_or(&[]);
+    let mut has_host = false;
+    let mut header_lines = String::new();
+    for (k, v) in extra_headers {
+        if k.eq_ignore_ascii_case("host") {
+            has_host = true;
+        }
+        header_lines.push_str(&format!("{k}: {v}\r\n"));
+    }
+    let host_line = if has_host { "" } else { "Host: localhost\r\n" };
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\n{host_line}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{header_lines}",
+        body_bytes.len()
+    );
+    if let Some(c) = cookie {
+        req.push_str(&format!("Cookie: {c}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.expect("write req");
+    stream.write_all(body_bytes).await.expect("write body");
+
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.expect("read resp");
+    let resp_str = String::from_utf8_lossy(&resp).into_owned();
+    let (head, body_out) = resp_str.split_once("\r\n\r\n").expect("http split");
+    let status: u16 = head
+        .lines()
+        .next()
+        .expect("status line")
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("parse status");
+    (status, body_out.to_owned())
+}
+
+async fn trpc_query(
+    addr: std::net::SocketAddr,
+    proc_name: &str,
+    cookie: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    input: Option<Value>,
+) -> TrpcResp {
+    let path = match input {
+        Some(v) => {
+            let encoded = urlencoding::encode(&json!({ "json": v }).to_string()).into_owned();
+            format!("/api/trpc/{proc_name}?input={encoded}")
+        }
+        None => format!("/api/trpc/{proc_name}"),
+    };
+    let (status, raw_body) =
+        raw_http_with_headers(addr, "GET", &path, cookie, extra_headers, None).await;
+    let json: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
+    TrpcResp {
+        status,
+        raw_body,
+        json,
+    }
+}
+
+async fn trpc_mutate(
+    addr: std::net::SocketAddr,
+    proc_name: &str,
+    cookie: Option<&str>,
+    input: Value,
+) -> TrpcResp {
+    let body = json!({ "json": input }).to_string();
+    let (status, raw_body) = raw_http_with_headers(
+        addr,
+        "POST",
+        &format!("/api/trpc/{proc_name}"),
+        cookie,
+        &[],
+        Some(&body),
+    )
+    .await;
+    let json: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
+    TrpcResp {
+        status,
+        raw_body,
+        json,
+    }
+}
+
+fn data_of(resp: &TrpcResp) -> &Value {
+    &resp.json["result"]["data"]["json"]
+}
+
+fn err_code_of(resp: &TrpcResp) -> Option<&str> {
+    resp.json["error"]["json"]["data"]["code"].as_str()
+}
+
+fn err_message_of(resp: &TrpcResp) -> Option<&str> {
+    resp.json["error"]["json"]["message"].as_str()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_user_and_session(
+    pool: &PgPool,
+    user_id: &str,
+    email: &str,
+    org_id: &str,
+    role: &str,
+    session_id: &str,
+    token: &str,
+    verified_sensitive: bool,
+) -> String {
+    let pw_hash = hash_password("TestPass123!").expect("hash");
+    sqlx::query(
+        r#"
+        INSERT INTO "user" ("id", "firstName", "lastName", "email", "email_verified", "role", "licenseKey", "enablePaidFeatures", "createdAt", "updated_at")
+        VALUES ($1, 'Test', 'User', $2, true, $3, 'SECRET-LICENSE-KEY-SHOULD-NOT-LEAK', true, NOW()::text, NOW())
+        ON CONFLICT ("id") DO NOTHING
+        "#,
+    )
+    .bind(user_id)
+    .bind(email)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("insert user");
+
+    sqlx::query(
+        r#"
+        INSERT INTO "account" ("id", "account_id", "provider_id", "user_id", "password", "created_at", "updated_at")
+        VALUES ($1, $2, 'credential', $3, $4, NOW(), NOW())
+        ON CONFLICT ("id") DO NOTHING
+        "#,
+    )
+    .bind(format!("acc-{user_id}"))
+    .bind(user_id)
+    .bind(user_id)
+    .bind(pw_hash)
+    .execute(pool)
+    .await
+    .expect("insert account");
+
+    sqlx::query(
+        r#"
+        INSERT INTO "organization" ("id", "name", "slug", "owner_id", "created_at", "require_sensitive_action_verification")
+        VALUES ($1, $2, $3, $4, NOW(), true)
+        ON CONFLICT ("id") DO NOTHING
+        "#,
+    )
+    .bind(org_id)
+    .bind(format!("Org {org_id}"))
+    .bind(format!("org-{org_id}"))
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .expect("insert org");
+
+    sqlx::query(
+        r#"
+        INSERT INTO "member" ("id", "organization_id", "user_id", "role", "created_at")
+        VALUES ($1, $2, $3, $4, NOW())
+        ON CONFLICT ("id") DO NOTHING
+        "#,
+    )
+    .bind(format!("mem-{user_id}-{org_id}"))
+    .bind(org_id)
+    .bind(user_id)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("insert member");
+
+    let expires_at = (Utc::now() + Duration::hours(24)).naive_utc();
+    let created_at = if verified_sensitive {
+        Utc::now().naive_utc()
+    } else {
+        (Utc::now() - Duration::minutes(10)).naive_utc()
+    };
+    let sensitive_verified_at = if verified_sensitive {
+        Some(Utc::now().naive_utc())
+    } else {
+        None
+    };
+    sqlx::query(
+        r#"
+        INSERT INTO "session" ("id", "token", "expires_at", "user_id", "active_organization_id", "created_at", "updated_at", "sensitive_verified_at")
+        VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7)
+        "#,
+    )
+    .bind(session_id)
+    .bind(token)
+    .bind(expires_at)
+    .bind(user_id)
+    .bind(org_id)
+    .bind(created_at)
+    .bind(sensitive_verified_at)
+    .execute(pool)
+    .await
+    .expect("insert session");
+
+    let signed = sign_session_token(token, TEST_SECRET);
+    format!("{SESSION_COOKIE_NAME}={signed}")
+}
+
+#[tokio::test]
+async fn phase4_admin_user_settings_and_enterprise_exclusions() {
+    let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("SKIP: TEST_DATABASE_URL not set");
+        return;
+    };
+
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let srv = spawn_server(pool.clone()).await;
+
+    // Reset webServerSettings so our seeded row is the sole row
+    sqlx::query(r#"DELETE FROM "webServerSettings""#)
+        .execute(&pool)
+        .await
+        .expect("clear webServerSettings");
+    sqlx::query(
+        r#"
+        INSERT INTO "webServerSettings" ("id", "serverIp", "certificateType", "https", "agentConfig", "created_at", "updated_at")
+        VALUES (
+            'wss-1',
+            '127.0.0.1',
+            'none',
+            false,
+            '{"token":"INITIAL-AGENT-SECRET-TOKEN-999","interval":60,"retentionDays":30,"thresholds":{"cpu":80,"memory":85}}'::jsonb,
+            NOW(),
+            NOW()
+        )
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert webServerSettings");
+
+    // Seed org-1 owner (verified & unverified) and member, plus org-2 owner
+    let owner_verified = seed_user_and_session(
+        &pool,
+        "u-owner-1",
+        "owner1@example.com",
+        "org-1",
+        "owner",
+        "sess-owner-1v",
+        "tok-owner-1v",
+        true,
+    )
+    .await;
+    let owner_unverified = seed_user_and_session(
+        &pool,
+        "u-owner-1",
+        "owner1@example.com",
+        "org-1",
+        "owner",
+        "sess-owner-1u",
+        "tok-owner-1u",
+        false,
+    )
+    .await;
+    let member_cookie = seed_user_and_session(
+        &pool,
+        "u-member-1",
+        "member1@example.com",
+        "org-1",
+        "member",
+        "sess-member-1",
+        "tok-member-1",
+        true,
+    )
+    .await;
+    let other_owner = seed_user_and_session(
+        &pool,
+        "u-owner-2",
+        "owner2@example.com",
+        "org-2",
+        "owner",
+        "sess-owner-2",
+        "tok-owner-2",
+        true,
+    )
+    .await;
+
+    // ------------------------------------------------------------------
+    // 1. admin.getAgentSettings & admin.setupMonitoring
+    // ------------------------------------------------------------------
+    let r = trpc_query(srv.addr, "admin.getAgentSettings", Some(&member_cookie), &[], None).await;
+    assert_eq!(r.status, 403, "member must be forbidden: {}", r.raw_body);
+    assert_eq!(err_code_of(&r), Some("FORBIDDEN"));
+
+    let r = trpc_mutate(srv.addr, "admin.setupMonitoring", Some(&member_cookie), json!({})).await;
+    assert_eq!(r.status, 403, "member must be forbidden: {}", r.raw_body);
+    assert_eq!(err_code_of(&r), Some("FORBIDDEN"));
+
+    let r = trpc_mutate(srv.addr, "admin.setupMonitoring", Some(&owner_unverified), json!({})).await;
+    assert_eq!(r.status, 403, "unverified owner must be forbidden: {}", r.raw_body);
+    assert_eq!(err_message_of(&r), Some("SENSITIVE_VERIFICATION_REQUIRED"));
+
+    let r = trpc_query(srv.addr, "admin.getAgentSettings", Some(&owner_verified), &[], None).await;
+    assert_eq!(r.status, 200, "getAgentSettings failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)["hasToken"], json!(true));
+    assert_eq!(data_of(&r)["interval"], json!(60));
+    assert_eq!(data_of(&r)["retentionDays"], json!(30));
+    assert!(
+        !r.raw_body.contains("INITIAL-AGENT-SECRET-TOKEN-999"),
+        "agent token MUST NOT leak: {}",
+        r.raw_body
+    );
+
+    // Invalid interval rejected
+    let r = trpc_mutate(
+        srv.addr,
+        "admin.setupMonitoring",
+        Some(&owner_verified),
+        json!({ "agentConfig": { "interval": 5 } }),
+    )
+    .await;
+    assert_eq!(r.status, 400, "interval < 10 must fail: {}", r.raw_body);
+
+    // Valid update persists config, redacts token, and is honest about deployment
+    let r = trpc_mutate(
+        srv.addr,
+        "admin.setupMonitoring",
+        Some(&owner_verified),
+        json!({
+            "agentConfig": {
+                "token": "NEW-SUPER-SECRET-TOKEN-XYZ",
+                "interval": 30,
+                "retentionDays": 14,
+                "thresholds": { "cpu": 75, "memory": 90 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "setupMonitoring failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)["updated"], json!(true));
+    assert_eq!(data_of(&r)["hasToken"], json!(true));
+    assert_eq!(data_of(&r)["interval"], json!(30));
+    assert_eq!(data_of(&r)["retentionDays"], json!(14));
+    assert_eq!(data_of(&r)["agentDeployed"], json!(false));
+    assert!(
+        !r.raw_body.contains("NEW-SUPER-SECRET-TOKEN-XYZ"),
+        "new agent token MUST NOT leak: {}",
+        r.raw_body
+    );
+
+    // ------------------------------------------------------------------
+    // 2. user.listPasskeys (strictly scoped, no public_key/credential_id)
+    // ------------------------------------------------------------------
+    sqlx::query(
+        r#"
+        INSERT INTO "passkey" ("id", "name", "public_key", "user_id", "credential_id", "counter", "device_type", "backed_up", "created_at", "aaguid")
+        VALUES
+            ('pk-1', 'Owner Key', 'SECRET-PUBKEY-1', 'u-owner-1', 'SECRET-CREDID-1', 1, 'multiDevice', true, NOW(), 'aaguid-1'),
+            ('pk-2', 'Other Key', 'SECRET-PUBKEY-2', 'u-owner-2', 'SECRET-CREDID-2', 2, 'singleDevice', false, NOW(), 'aaguid-2')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert passkeys");
+
+    let r = trpc_query(srv.addr, "user.listPasskeys", Some(&owner_verified), &[], None).await;
+    assert_eq!(r.status, 200, "listPasskeys failed: {}", r.raw_body);
+    let list = data_of(&r).as_array().expect("passkey array");
+    assert_eq!(list.len(), 1, "must only return caller's passkeys");
+    assert_eq!(list[0]["id"], json!("pk-1"));
+    assert_eq!(list[0]["name"], json!("Owner Key"));
+    assert!(!r.raw_body.contains("SECRET-PUBKEY-1"));
+    assert!(!r.raw_body.contains("SECRET-CREDID-1"));
+    assert!(!r.raw_body.contains("pk-2"));
+
+    // ------------------------------------------------------------------
+    // 3. user.getBackups (admin RBAC, strictly scoped to user+org, no secrets)
+    // ------------------------------------------------------------------
+    sqlx::query(
+        r#"
+        INSERT INTO "destination" ("destinationId", "name", "provider", "accessKey", "secretAccessKey", "bucket", "region", "endpoint", "encryptionEnabled", "encryptionKey", "organizationId", "createdAt")
+        VALUES
+            ('dst-1', 'Org1 Dest', 'S3', 'AKIA-SECRET-1', 'SECRET-KEY-1', 'bkt-1', 'us-east-1', 'https://s3.example.com', true, 'ENC-KEY-1', 'org-1', '2026-01-01T00:00:00Z'),
+            ('dst-2', 'Org2 Dest', 'S3', 'AKIA-SECRET-2', 'SECRET-KEY-2', 'bkt-2', 'us-east-1', 'https://s3.example.com', true, 'ENC-KEY-2', 'org-2', '2026-01-01T00:00:00Z')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert destinations");
+
+    sqlx::query(
+        r#"
+        INSERT INTO "backup" ("backupId", "appName", "schedule", "enabled", "database", "prefix", "destinationId", "backupType", "databaseType", "userId")
+        VALUES
+            ('bkp-1', 'app-1', '0 0 * * *', true, 'db1', 'pref', 'dst-1', 'database', 'postgres', 'u-owner-1'),
+            ('bkp-2', 'app-2', '0 0 * * *', true, 'db2', 'pref', 'dst-2', 'database', 'postgres', 'u-owner-2'),
+            ('bkp-3', 'app-3', '0 0 * * *', true, 'db3', 'pref', 'dst-1', 'database', 'postgres', 'u-owner-2')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert backups");
+
+    let r = trpc_query(srv.addr, "user.getBackups", Some(&member_cookie), &[], None).await;
+    assert_eq!(r.status, 403, "member must be forbidden on getBackups: {}", r.raw_body);
+
+    let r = trpc_query(srv.addr, "user.getBackups", Some(&owner_verified), &[], None).await;
+    assert_eq!(r.status, 200, "getBackups failed: {}", r.raw_body);
+    let backups = data_of(&r)["backups"].as_array().expect("backups array");
+    assert_eq!(backups.len(), 1, "must only include caller's org-scoped backup");
+    assert_eq!(backups[0]["backupId"], json!("bkp-1"));
+    assert!(!r.raw_body.contains("AKIA-SECRET-1"));
+    assert!(!r.raw_body.contains("SECRET-KEY-1"));
+    assert!(!r.raw_body.contains("ENC-KEY-1"));
+    assert!(!r.raw_body.contains("SECRET-LICENSE-KEY-SHOULD-NOT-LEAK"));
+    assert!(!r.raw_body.contains("bkp-2"));
+    assert!(!r.raw_body.contains("bkp-3"));
+
+    // ------------------------------------------------------------------
+    // 4. user.getMonitoringStatus & user.getServerMetrics
+    // ------------------------------------------------------------------
+    let r = trpc_query(srv.addr, "user.getMonitoringStatus", Some(&owner_verified), &[], None).await;
+    assert_eq!(r.status, 200, "getMonitoringStatus failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)["enabled"], json!(true));
+    assert_eq!(data_of(&r)["enabledFeatures"], json!(true));
+    assert!(!r.raw_body.contains("NEW-SUPER-SECRET-TOKEN-XYZ"));
+
+    let r = trpc_query(srv.addr, "user.getServerMetrics", Some(&owner_verified), &[], None).await;
+    assert_eq!(r.status, 200, "getServerMetrics failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)["id"], json!("u-owner-1"));
+    assert!(!r.raw_body.contains("SECRET-LICENSE-KEY-SHOULD-NOT-LEAK"));
+    assert!(!r.raw_body.contains("NEW-SUPER-SECRET-TOKEN-XYZ"));
+
+    // Other owner sees their own profile only
+    let r = trpc_query(srv.addr, "user.getServerMetrics", Some(&other_owner), &[], None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(data_of(&r)["id"], json!("u-owner-2"));
+
+    // ------------------------------------------------------------------
+    // 5. settings.getOpenApiDocument
+    // ------------------------------------------------------------------
+    let r = trpc_query(srv.addr, "settings.getOpenApiDocument", None, &[], None).await;
+    assert_eq!(r.status, 401, "unauthenticated must be 401: {}", r.raw_body);
+
+    let r = trpc_query(
+        srv.addr,
+        "settings.getOpenApiDocument",
+        Some(&member_cookie),
+        &[("x-forwarded-proto", "https"), ("host", "panel.example.com")],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "getOpenApiDocument failed: {}", r.raw_body);
+    let doc = data_of(&r);
+    assert_eq!(doc["openapi"], json!("3.1.0"));
+    assert_eq!(doc["info"]["title"], json!("Dokploy API"));
+    assert_eq!(doc["servers"][0]["url"], json!("https://panel.example.com/api"));
+    assert!(doc["paths"].is_object());
+    assert!(doc["components"]["securitySchemes"]["apiKey"].is_object());
+
+    // ------------------------------------------------------------------
+    // 6. settings.pullUpdateImage (RBAC, sensitive verification, tag validation, honest 501)
+    // ------------------------------------------------------------------
+    let r = trpc_mutate(srv.addr, "settings.pullUpdateImage", Some(&member_cookie), json!({})).await;
+    assert_eq!(r.status, 403, "member must be forbidden: {}", r.raw_body);
+
+    let r = trpc_mutate(srv.addr, "settings.pullUpdateImage", Some(&owner_unverified), json!({})).await;
+    assert_eq!(r.status, 403, "unverified owner must be forbidden: {}", r.raw_body);
+    assert_eq!(err_message_of(&r), Some("SENSITIVE_VERIFICATION_REQUIRED"));
+
+    let r = trpc_mutate(
+        srv.addr,
+        "settings.pullUpdateImage",
+        Some(&owner_verified),
+        json!({ "tag": "v0.32.0; id" }),
+    )
+    .await;
+    assert_eq!(r.status, 400, "invalid tag must be rejected: {}", r.raw_body);
+
+    let r = trpc_mutate(
+        srv.addr,
+        "settings.pullUpdateImage",
+        Some(&owner_verified),
+        json!({ "tag": "v0.32.0" }),
+    )
+    .await;
+    assert_eq!(r.status, 501, "pullUpdateImage must return honest 501: {}", r.raw_body);
+    assert_eq!(err_code_of(&r), Some("NOT_IMPLEMENTED"));
+
+    // ------------------------------------------------------------------
+    // 7. Enterprise procedures MUST remain 501 NOT_IMPLEMENTED
+    // ------------------------------------------------------------------
+    for proc_name in ["settings.updateEnforceSSO", "settings.updateRemoteServersOnly"] {
+        let r = trpc_mutate(srv.addr, proc_name, Some(&owner_verified), json!({})).await;
+        assert_eq!(
+            r.status, 501,
+            "{proc_name} must remain 501 NOT_IMPLEMENTED: {}",
+            r.raw_body
+        );
+        assert_eq!(err_code_of(&r), Some("NOT_IMPLEMENTED"));
+    }
+
+    srv.handle.abort();
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}

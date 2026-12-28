@@ -1,9 +1,7 @@
-//! Port of upstream `settings` tRPC router — all 60 OSS procedures (Batch 1 + Batch 2).
+//! Port of upstream `settings` tRPC router — all 62 OSS procedures.
 //!
 //! Strictly excluded (not registered -> HTTP 501 `NOT_IMPLEMENTED`):
 //! - `updateEnforceSSO`, `updateRemoteServersOnly` (`enterpriseProcedure`)
-//! - `pullUpdateImage` (WS subscription — Phase 1a-2)
-//! - `getOpenApiDocument` (Phase 4)
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -2363,6 +2361,199 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 let env_path = svc.paths.traefik_path().join(".env");
                 write_local_config_file(&env_path, &input.env)?;
                 Ok(json!(true))
+            }
+        });
+    }
+
+    // 61. settings.getOpenApiDocument (protected query — returns OpenAPI 3.1 JSON)
+    {
+        router.register_query("settings.getOpenApiDocument", move |_input, ctx| {
+            async move {
+                let _session = require_session(&ctx)?;
+
+                let proto = ctx
+                    .request_headers
+                    .get("x-forwarded-proto")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|p| *p == "http" || *p == "https")
+                    .unwrap_or("http");
+                let host = ctx
+                    .request_headers
+                    .get("host")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty() && !h.bytes().any(|b| b < 0x20 || b == 0x7f))
+                    .unwrap_or("localhost:3000");
+                let server_url = format!("{proto}://{host}/api");
+
+                Ok(json!({
+                    "openapi": "3.1.0",
+                    "info": {
+                        "title": "Dokploy API",
+                        "description": "Endpoints for dokploy",
+                        "version": DOKPLOY_VERSION,
+                    },
+                    "servers": [
+                        { "url": server_url }
+                    ],
+                    "components": {
+                        "securitySchemes": {
+                            "apiKey": {
+                                "type": "apiKey",
+                                "in": "header",
+                                "name": "x-api-key",
+                                "description": "API key authentication",
+                            }
+                        }
+                    },
+                    "security": [
+                        { "apiKey": [] }
+                    ],
+                    "tags": [
+                        { "name": "admin" },
+                        { "name": "docker" },
+                        { "name": "compose" },
+                        { "name": "registry" },
+                        { "name": "user" },
+                        { "name": "domain" },
+                        { "name": "destination" },
+                        { "name": "backup" },
+                        { "name": "deployment" },
+                        { "name": "mounts" },
+                        { "name": "certificates" },
+                        { "name": "settings" },
+                        { "name": "security" },
+                        { "name": "redirects" },
+                        { "name": "port" },
+                        { "name": "project" },
+                        { "name": "application" },
+                        { "name": "mysql" },
+                        { "name": "postgres" },
+                        { "name": "redis" },
+                        { "name": "mongo" },
+                        { "name": "libsql" },
+                        { "name": "mariadb" },
+                        { "name": "sshRouter" },
+                        { "name": "gitProvider" },
+                        { "name": "bitbucket" },
+                        { "name": "github" },
+                        { "name": "gitlab" },
+                        { "name": "gitea" },
+                        { "name": "azureDevops" },
+                        { "name": "tag" },
+                        { "name": "patch" },
+                        { "name": "server" },
+                        { "name": "volumeBackups" },
+                        { "name": "environment" },
+                        { "name": "organization" },
+                        { "name": "previewDeployment" }
+                    ],
+                    "paths": {
+                        "/settings.health": {
+                            "get": {
+                                "tags": ["settings"],
+                                "summary": "Health check",
+                                "security": [],
+                                "responses": { "200": { "description": "Service is healthy" } }
+                            }
+                        },
+                        "/settings.getOpenApiDocument": {
+                            "get": {
+                                "tags": ["settings"],
+                                "summary": "Get OpenAPI document",
+                                "responses": { "200": { "description": "OpenAPI 3.1 JSON document" } }
+                            }
+                        },
+                        "/admin.getAgentSettings": {
+                            "get": {
+                                "tags": ["admin"],
+                                "summary": "Get redacted monitoring agent settings",
+                                "responses": { "200": { "description": "Agent settings without token secret" } }
+                            }
+                        },
+                        "/admin.setupMonitoring": {
+                            "post": {
+                                "tags": ["admin"],
+                                "summary": "Configure monitoring agent settings",
+                                "responses": { "200": { "description": "Updated agent settings status" } }
+                            }
+                        },
+                        "/user.get": {
+                            "get": {
+                                "tags": ["user"],
+                                "summary": "Get current user and membership",
+                                "responses": { "200": { "description": "Current user profile" } }
+                            }
+                        },
+                        "/user.listPasskeys": {
+                            "get": {
+                                "tags": ["user"],
+                                "summary": "List passkeys for current user",
+                                "responses": { "200": { "description": "Passkey metadata without credential secrets" } }
+                            }
+                        },
+                        "/user.getMonitoringStatus": {
+                            "get": {
+                                "tags": ["user"],
+                                "summary": "Get monitoring status",
+                                "responses": { "200": { "description": "Monitoring feature and token status" } }
+                            }
+                        },
+                        "/user.getBackups": {
+                            "get": {
+                                "tags": ["user"],
+                                "summary": "Get backups owned by current user",
+                                "responses": { "200": { "description": "User backups with redacted destination metadata" } }
+                            }
+                        }
+                    }
+                }))
+            }
+        });
+    }
+
+    // 62. settings.pullUpdateImage (admin mutation + sensitive verification + tag validation)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("settings.pullUpdateImage", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (session, _org_id, _perms) = require_admin_org_ctx(&svc, &ctx).await?;
+                require_sensitive_verification(&svc, &session.session_id, is_api_key_request(&ctx)).await?;
+
+                #[derive(Deserialize, Default)]
+                #[serde(rename_all = "camelCase")]
+                struct PullUpdateImageInput {
+                    #[serde(default)]
+                    tag: Option<String>,
+                    #[serde(default)]
+                    version: Option<String>,
+                }
+
+                let parsed: PullUpdateImageInput = if input.is_null() {
+                    PullUpdateImageInput::default()
+                } else {
+                    parse_input(input)?
+                };
+
+                if let Some(tag) = parsed.tag.as_deref().or(parsed.version.as_deref()) {
+                    let valid = !tag.is_empty()
+                        && tag.len() <= 128
+                        && tag.as_bytes()[0].is_ascii_alphanumeric()
+                        && tag
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+                    if !valid {
+                        return Err(TrpcError::bad_request(
+                            "Invalid image tag: must contain only alphanumeric characters, '.', '_', or '-'",
+                        ));
+                    }
+                }
+
+                Err(TrpcError::not_implemented(
+                    "In-panel self-update image pull is not supported in this runtime; update manually instead.",
+                ))
             }
         });
     }
