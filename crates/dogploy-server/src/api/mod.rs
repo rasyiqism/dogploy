@@ -18,6 +18,7 @@ pub mod git_provider;
 pub mod gitea;
 pub mod github;
 pub mod gitlab;
+pub mod libsql;
 pub mod mariadb;
 pub mod mongo;
 pub mod mounts;
@@ -31,6 +32,7 @@ pub mod port;
 pub mod postgres;
 pub mod project;
 pub mod redirects;
+pub mod redis;
 pub mod registry;
 pub mod rollback;
 pub mod security;
@@ -88,6 +90,8 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     mysql::register(&mut router, Arc::clone(&services));
     mariadb::register(&mut router, Arc::clone(&services));
     mongo::register(&mut router, Arc::clone(&services));
+    redis::register(&mut router, Arc::clone(&services));
+    libsql::register(&mut router, Arc::clone(&services));
     application::register(&mut router, services);
     router
 }

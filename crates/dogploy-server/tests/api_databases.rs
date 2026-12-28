@@ -1150,3 +1150,517 @@ async fn postgres_and_mysql_full_crud_rbac_and_security() {
     srv.handle.abort();
     teardown_temp_db(&admin_url, &db_name, pool).await;
 }
+
+#[tokio::test]
+async fn redis_and_libsql_crud_rbac_and_security() {
+    let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping redis_and_libsql_crud_rbac_and_security (TEST_DATABASE_URL unset)");
+        return;
+    };
+
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let srv = spawn_server(pool.clone()).await;
+
+    seed_user(&srv.services, "rd-owner-a", "rd-owner-a@example.com").await;
+    seed_user(&srv.services, "rd-owner-b", "rd-owner-b@example.com").await;
+    seed_org_project_env(&pool, "rd-org-a", "rd-owner-a", "rd-proj-a", "rd-env-a1", "rd-env-a2")
+        .await;
+    seed_org_project_env(&pool, "rd-org-b", "rd-owner-b", "rd-proj-b", "rd-env-b1", "rd-env-b2")
+        .await;
+
+    let (owner_a_cookie, owner_a_sid) = seed_user_and_session(
+        &srv.services,
+        "rd-owner-a",
+        "rd-owner-a@example.com",
+        "rd-org-a",
+        "owner",
+        &[],
+        &[],
+        &[],
+        true,
+    )
+    .await;
+    let (owner_b_cookie, _) = seed_user_and_session(
+        &srv.services,
+        "rd-owner-b",
+        "rd-owner-b@example.com",
+        "rd-org-b",
+        "owner",
+        &[],
+        &[],
+        &[],
+        true,
+    )
+    .await;
+    let env_a1 = "rd-env-a1";
+    let env_a2 = "rd-env-a2";
+    let env_b = "rd-env-b1";
+    let proj_a = "rd-proj-a";
+    let org_a = "rd-org-a";
+
+    // -----------------------------------------------------------------------
+    // 1. Redis create (password column) + one + update + saveEnvironment + changeStatus + move
+    // -----------------------------------------------------------------------
+    let rd_created_resp = trpc_mutation(
+        srv.addr,
+        "redis.create",
+        json!({
+            "name": "cache-100%",
+            "password": "RedisInitPass123",
+            "environmentId": env_a1,
+            "description": "100% literal cache"
+        }),
+        &owner_a_cookie,
+    )
+    .await;
+    let rd_created = ok_data(&rd_created_resp);
+    let rd_id = rd_created["redisId"].as_str().unwrap().to_owned();
+    assert_eq!(rd_created["password"], "RedisInitPass123");
+    assert!(rd_created.get("databasePassword").is_none());
+    assert_eq!(rd_created["applicationStatus"], "idle");
+
+    let rd_one_resp =
+        trpc_query(srv.addr, "redis.one", json!({ "redisId": rd_id }), &owner_a_cookie).await;
+    let rd_one = ok_data(&rd_one_resp);
+    assert_eq!(rd_one["redisId"], rd_id);
+    assert_eq!(rd_one["mounts"][0]["mountPath"], "/data");
+
+    assert_eq!(
+        ok_data(
+            &trpc_mutation(
+                srv.addr,
+                "redis.update",
+                json!({ "redisId": rd_id, "name": "cache-100%-renamed", "password": "RedisUpdatedPass123" }),
+                &owner_a_cookie,
+            )
+            .await
+        ),
+        &json!(true)
+    );
+    let rd_updated_resp =
+        trpc_query(srv.addr, "redis.one", json!({ "redisId": rd_id }), &owner_a_cookie).await;
+    let rd_updated = ok_data(&rd_updated_resp);
+    assert_eq!(rd_updated["name"], "cache-100%-renamed");
+    assert_eq!(rd_updated["password"], "RedisUpdatedPass123");
+
+    assert_eq!(
+        ok_data(
+            &trpc_mutation(
+                srv.addr,
+                "redis.saveEnvironment",
+                json!({ "redisId": rd_id, "env": "MAXMEMORY=256mb" }),
+                &owner_a_cookie,
+            )
+            .await
+        ),
+        &json!(true)
+    );
+    assert_eq!(
+        ok_data(
+            &trpc_mutation(
+                srv.addr,
+                "redis.changeStatus",
+                json!({ "redisId": rd_id, "applicationStatus": "done" }),
+                &owner_a_cookie,
+            )
+            .await
+        )["applicationStatus"],
+        "done"
+    );
+    assert_eq!(
+        ok_data(
+            &trpc_mutation(
+                srv.addr,
+                "redis.move",
+                json!({ "redisId": rd_id, "targetEnvironmentId": env_a2 }),
+                &owner_a_cookie,
+            )
+            .await
+        )["environmentId"],
+        env_a2
+    );
+
+    // -----------------------------------------------------------------------
+    // 2. LibSQL create (sqldNode/enableNamespaces) + one + update + saveEnvironment + changeStatus + move
+    // -----------------------------------------------------------------------
+    let ls_created_resp = trpc_mutation(
+        srv.addr,
+        "libsql.create",
+        json!({
+            "name": "turso-primary",
+            "databaseUser": "libsql_admin",
+            "databasePassword": "LibsqlInitPass123",
+            "sqldNode": "primary",
+            "enableNamespaces": true,
+            "environmentId": env_a1,
+            "description": "Primary libsql node"
+        }),
+        &owner_a_cookie,
+    )
+    .await;
+    let ls_created = ok_data(&ls_created_resp);
+    let ls_id = ls_created["libsqlId"].as_str().unwrap().to_owned();
+    assert_eq!(ls_created["sqldNode"], "primary");
+    assert_eq!(ls_created["enableNamespaces"], true);
+    assert_eq!(ls_created["applicationStatus"], "idle");
+
+    let ls_one_resp =
+        trpc_query(srv.addr, "libsql.one", json!({ "libsqlId": ls_id }), &owner_a_cookie).await;
+    let ls_one = ok_data(&ls_one_resp);
+    assert_eq!(ls_one["libsqlId"], ls_id);
+    assert_eq!(ls_one["mounts"][0]["mountPath"], "/var/lib/sqld");
+
+    // Invalid sqldPrimaryUrl schemes/whitespace rejected
+    for bad_url in ["ftp://example.com", "javascript:alert(1)", "http://bad host.com", ""] {
+        let r = trpc_mutation(
+            srv.addr,
+            "libsql.update",
+            json!({ "libsqlId": ls_id, "sqldPrimaryUrl": bad_url }),
+            &owner_a_cookie,
+        )
+        .await;
+        assert_eq!(
+            err_code(&r),
+            "BAD_REQUEST",
+            "libsql.update should reject sqldPrimaryUrl {bad_url:?}"
+        );
+    }
+
+    assert_eq!(
+        ok_data(
+            &trpc_mutation(
+                srv.addr,
+                "libsql.update",
+                json!({
+                    "libsqlId": ls_id,
+                    "sqldPrimaryUrl": "https://primary.internal:8080",
+                    "enableNamespaces": false
+                }),
+                &owner_a_cookie,
+            )
+            .await
+        ),
+        &json!(true)
+    );
+    let ls_updated_resp =
+        trpc_query(srv.addr, "libsql.one", json!({ "libsqlId": ls_id }), &owner_a_cookie).await;
+    let ls_updated = ok_data(&ls_updated_resp);
+    assert_eq!(ls_updated["sqldPrimaryUrl"], "https://primary.internal:8080");
+    assert_eq!(ls_updated["enableNamespaces"], false);
+
+    assert_eq!(
+        ok_data(
+            &trpc_mutation(
+                srv.addr,
+                "libsql.saveEnvironment",
+                json!({ "libsqlId": ls_id, "env": "RUST_LOG=info" }),
+                &owner_a_cookie,
+            )
+            .await
+        ),
+        &json!(true)
+    );
+    assert_eq!(
+        ok_data(
+            &trpc_mutation(
+                srv.addr,
+                "libsql.changeStatus",
+                json!({ "libsqlId": ls_id, "applicationStatus": "done" }),
+                &owner_a_cookie,
+            )
+            .await
+        )["applicationStatus"],
+        "done"
+    );
+    assert_eq!(
+        ok_data(
+            &trpc_mutation(
+                srv.addr,
+                "libsql.move",
+                json!({ "libsqlId": ls_id, "targetEnvironmentId": env_a2 }),
+                &owner_a_cookie,
+            )
+            .await
+        )["environmentId"],
+        env_a2
+    );
+
+    // -----------------------------------------------------------------------
+    // 3. LibSQL multi-port validation: duplicate rejection & replica gRPC rejection
+    // -----------------------------------------------------------------------
+    let dup_ports = trpc_mutation(
+        srv.addr,
+        "libsql.saveExternalPorts",
+        json!({
+            "libsqlId": ls_id,
+            "externalPort": 18080,
+            "externalGRPCPort": 18080,
+            "externalAdminPort": 15000
+        }),
+        &owner_a_cookie,
+    )
+    .await;
+    assert_eq!(err_code(&dup_ports), "BAD_REQUEST");
+
+    let dup_ports_admin = trpc_mutation(
+        srv.addr,
+        "libsql.saveExternalPorts",
+        json!({
+            "libsqlId": ls_id,
+            "externalPort": 18080,
+            "externalGRPCPort": 15001,
+            "externalAdminPort": 15001
+        }),
+        &owner_a_cookie,
+    )
+    .await;
+    assert_eq!(err_code(&dup_ports_admin), "BAD_REQUEST");
+
+    let replica_with_grpc = trpc_mutation(
+        srv.addr,
+        "libsql.create",
+        json!({
+            "name": "turso-replica-bad",
+            "databaseUser": "libsql_admin",
+            "databasePassword": "LibsqlInitPass123",
+            "sqldNode": "replica",
+            "sqldPrimaryUrl": "https://primary.internal:8080",
+            "externalGRPCPort": 15001,
+            "environmentId": env_a1
+        }),
+        &owner_a_cookie,
+    )
+    .await;
+    assert_eq!(err_code(&replica_with_grpc), "BAD_REQUEST");
+
+    // -----------------------------------------------------------------------
+    // 4. Cross-org NOT_FOUND (including move target env)
+    // -----------------------------------------------------------------------
+    assert_eq!(
+        err_code(&trpc_query(srv.addr, "redis.one", json!({ "redisId": rd_id }), &owner_b_cookie).await),
+        "NOT_FOUND"
+    );
+    assert_eq!(
+        err_code(&trpc_query(srv.addr, "libsql.one", json!({ "libsqlId": ls_id }), &owner_b_cookie).await),
+        "NOT_FOUND"
+    );
+    assert_eq!(
+        err_code(
+            &trpc_mutation(
+                srv.addr,
+                "redis.move",
+                json!({ "redisId": rd_id, "targetEnvironmentId": env_b }),
+                &owner_a_cookie,
+            )
+            .await
+        ),
+        "NOT_FOUND"
+    );
+    assert_eq!(
+        err_code(
+            &trpc_mutation(
+                srv.addr,
+                "libsql.move",
+                json!({ "libsqlId": ls_id, "targetEnvironmentId": env_b }),
+                &owner_a_cookie,
+            )
+            .await
+        ),
+        "NOT_FOUND"
+    );
+    assert_eq!(
+        err_code(
+            &trpc_mutation(
+                srv.addr,
+                "redis.move",
+                json!({ "redisId": rd_id, "targetEnvironmentId": env_b }),
+                &owner_b_cookie,
+            )
+            .await
+        ),
+        "NOT_FOUND"
+    );
+    assert_eq!(
+        err_code(
+            &trpc_mutation(
+                srv.addr,
+                "libsql.move",
+                json!({ "libsqlId": ls_id, "targetEnvironmentId": env_b }),
+                &owner_b_cookie,
+            )
+            .await
+        ),
+        "NOT_FOUND"
+    );
+    assert_eq!(
+        err_code(
+            &trpc_mutation(
+                srv.addr,
+                "redis.remove",
+                json!({ "redisId": rd_id }),
+                &owner_b_cookie,
+            )
+            .await
+        ),
+        "NOT_FOUND"
+    );
+    assert_eq!(
+        err_code(
+            &trpc_mutation(
+                srv.addr,
+                "libsql.remove",
+                json!({ "libsqlId": ls_id }),
+                &owner_b_cookie,
+            )
+            .await
+        ),
+        "NOT_FOUND"
+    );
+
+    // -----------------------------------------------------------------------
+    // 5. Member accessedServices RBAC + traefik.* label block
+    // -----------------------------------------------------------------------
+    let (member_no_svc_cookie, _) = seed_user_and_session(
+        &srv.services,
+        "rd-member-none",
+        "rd-member-none@example.com",
+        org_a,
+        "member",
+        &[proj_a],
+        &[env_a1, env_a2],
+        &[],
+        true,
+    )
+    .await;
+    let (member_rd_only_cookie, _) = seed_user_and_session(
+        &srv.services,
+        "rd-member-rd",
+        "rd-member-rd@example.com",
+        org_a,
+        "member",
+        &[proj_a],
+        &[env_a1, env_a2],
+        &[&rd_id],
+        true,
+    )
+    .await;
+
+    assert_eq!(
+        err_code(&trpc_query(srv.addr, "redis.one", json!({ "redisId": rd_id }), &member_no_svc_cookie).await),
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        err_code(&trpc_query(srv.addr, "libsql.one", json!({ "libsqlId": ls_id }), &member_no_svc_cookie).await),
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        ok_data(&trpc_query(srv.addr, "redis.one", json!({ "redisId": rd_id }), &member_rd_only_cookie).await)["redisId"],
+        rd_id
+    );
+    assert_eq!(
+        err_code(&trpc_query(srv.addr, "libsql.one", json!({ "libsqlId": ls_id }), &member_rd_only_cookie).await),
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        err_code(
+            &trpc_mutation(
+                srv.addr,
+                "redis.update",
+                json!({ "redisId": rd_id, "labelsSwarm": { "traefik.enable": "true" } }),
+                &member_rd_only_cookie,
+            )
+            .await
+        ),
+        "FORBIDDEN"
+    );
+
+    // -----------------------------------------------------------------------
+    // 6. redis.changePassword injection rejection
+    // -----------------------------------------------------------------------
+    for bad_pw in ["bad'pass", r"bad\pass", "bad\npass", "bad$pass", "bad pass", "bad\"pass", ""] {
+        let r = trpc_mutation(
+            srv.addr,
+            "redis.changePassword",
+            json!({ "redisId": rd_id, "password": bad_pw }),
+            &owner_a_cookie,
+        )
+        .await;
+        assert_eq!(
+            err_code(&r),
+            "BAD_REQUEST",
+            "redis.changePassword should reject {bad_pw:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. Escaped redis.search + remove sensitive verification
+    // -----------------------------------------------------------------------
+    assert_eq!(
+        ok_data(&trpc_query(srv.addr, "redis.search", json!({ "q": "100%" }), &owner_a_cookie).await)["total"],
+        1
+    );
+    assert_eq!(
+        ok_data(&trpc_query(srv.addr, "redis.search", json!({ "q": "100_%" }), &owner_a_cookie).await)["total"],
+        0
+    );
+
+    // Clear sensitive verification on owner_a's session to verify remove blocks it.
+    let old_ts = (Utc::now() - Duration::minutes(15)).naive_utc();
+    sqlx::query(
+        r#"UPDATE "session" SET "created_at" = $1, "sensitive_verified_at" = NULL WHERE "id" = $2"#,
+    )
+    .bind(old_ts)
+    .bind(&owner_a_sid)
+    .execute(&pool)
+    .await
+    .expect("clear sensitive verification");
+
+    assert_eq!(
+        err_code(&trpc_mutation(srv.addr, "redis.remove", json!({ "redisId": rd_id }), &owner_a_cookie).await),
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        err_code(&trpc_mutation(srv.addr, "libsql.remove", json!({ "libsqlId": ls_id }), &owner_a_cookie).await),
+        "FORBIDDEN"
+    );
+
+    // Re-verify sensitive action for deletion.
+    sqlx::query(
+        r#"UPDATE "session" SET "sensitive_verified_at" = $1 WHERE "id" = $2"#,
+    )
+    .bind(Utc::now().naive_utc())
+    .bind(&owner_a_sid)
+    .execute(&pool)
+    .await
+    .expect("restore sensitive verification");
+
+    assert_eq!(
+        ok_data(&trpc_mutation(srv.addr, "redis.remove", json!({ "redisId": rd_id }), &owner_a_cookie).await)["redisId"],
+        rd_id
+    );
+    assert_eq!(
+        ok_data(&trpc_mutation(srv.addr, "libsql.remove", json!({ "libsqlId": ls_id }), &owner_a_cookie).await)["libsqlId"],
+        ls_id
+    );
+
+    let rd_exists: Option<String> = sqlx::query_scalar(
+        r#"SELECT "redisId" FROM "redis" WHERE "redisId" = $1"#,
+    )
+    .bind(&rd_id)
+    .fetch_optional(&pool)
+    .await
+    .expect("check redis deleted");
+    assert!(rd_exists.is_none());
+
+    let ls_exists: Option<String> = sqlx::query_scalar(
+        r#"SELECT "libsqlId" FROM "libsql" WHERE "libsqlId" = $1"#,
+    )
+    .bind(&ls_id)
+    .fetch_optional(&pool)
+    .await
+    .expect("check libsql deleted");
+    assert!(ls_exists.is_none());
+
+    srv.handle.abort();
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}
