@@ -4,7 +4,7 @@
 FROM oven/bun:1-alpine AS web-builder
 WORKDIR /app/web
 COPY web/package.json web/bun.lock ./
-RUN bun install --frozen-lockfile
+RUN bun install --frozen-lockfile --ignore-scripts
 COPY web/ ./
 RUN bun run build
 
