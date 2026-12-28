@@ -456,7 +456,7 @@ export const AppSidebar = () => {
 								)}
 								activeProps={{
 									className:
-										"bg-primary/12 text-foreground shadow-[inset_2px_0_0_var(--primary)] hover:bg-primary/15 [&_svg]:text-primary",
+										"bg-primary/12 text-foreground ring-1 ring-inset ring-primary/22 shadow-[inset_2px_0_0_var(--primary)] hover:bg-primary/16 [&_svg]:text-primary",
 								}}
 							>
 								<Icon className="size-4 flex-none transition-colors group-hover:text-foreground" />
@@ -553,6 +553,15 @@ export const AppSidebar = () => {
 							</DropdownMenuItem>
 						</DropdownMenuContent>
 					</DropdownMenu>
+
+					{!compact && (
+						<div className="flex items-center justify-between px-2 pb-0.5 text-[10px] font-medium text-muted-foreground/60">
+							<span className="tracking-wider uppercase">dogploy</span>
+							<span className="rounded bg-primary/10 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-primary/90">
+								RUST
+							</span>
+						</div>
+					)}
 				</div>
 			</div>
 		);
@@ -654,7 +663,7 @@ export const Header = () => {
 	const { data: permissions } = api.user.getPermissions.useQuery();
 
 	return (
-		<header className="sticky top-0 z-20 border-b border-border bg-background/85 backdrop-blur-md">
+		<header className="sticky top-0 z-20 border-b border-border/80 bg-background/80 backdrop-blur-md backdrop-saturate-150">
 			<div className="flex h-[52px] items-center gap-3 px-4 md:px-5">
 				<button
 					type="button"
@@ -678,11 +687,11 @@ export const Header = () => {
 					type="button"
 					aria-label="Search"
 					onClick={openSearch}
-					className="flex h-8 flex-none items-center gap-2 rounded-md border border-border bg-card px-2.5 text-left text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground lg:w-56"
+					className="flex h-8 flex-none items-center gap-2 rounded-md border border-border bg-card/80 px-2.5 text-left text-xs text-muted-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.03)] transition-all hover:border-primary/40 hover:bg-card hover:text-foreground lg:w-56"
 				>
 					<Search className="size-3.5 flex-none" />
 					<span className="hidden flex-1 lg:inline">Search or jump to…</span>
-					<kbd className="hidden rounded border border-input px-1.5 font-sans text-[10px] lg:inline">
+					<kbd className="hidden rounded border border-input bg-muted/70 px-1.5 py-0.5 font-sans text-[10px] leading-none shadow-[0_1px_0_var(--border)] lg:inline">
 						⌘J
 					</kbd>
 				</button>
