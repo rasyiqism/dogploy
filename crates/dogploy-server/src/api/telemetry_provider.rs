@@ -51,12 +51,13 @@ use crate::api::context::{
     deserialize_double_option, generate_id, is_api_key_request, map_db_err, parse_input, require_org_ctx,
     require_permission, require_sensitive_verification, AppServices,
 };
-use crate::api::db_common::assert_server_accessible;
+use crate::api::db_common::{assert_server_accessible, run_db_shell};
 use crate::api::git_http::{build_http_client, decrypt_secret_opt, validate_outbound_url};
 
 const TELEMETRY_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const ENC_WRAPPER_KEY: &str = "__enc";
 const LOCAL_SERVER_NAME: &str = "Dokploy Server";
+const VECTOR_CONTAINER_NAME: &str = "dokploy-vector";
 
 const ALL_PROVIDER_TYPES: &[&str] = &[
     "loki",
@@ -630,7 +631,6 @@ async fn find_targets_using_provider(
 }
 
 /// Builds a quoted shell command for stopping/removing a Vector agent container.
-#[allow(dead_code)]
 fn vector_remove_command(container_name: &str) -> Result<String, TrpcError> {
     let quoted = shell_quote(container_name).map_err(|_| TrpcError::bad_request("Invalid container name"))?;
     Ok(format!("docker rm -f {quoted} 2>/dev/null || true"))
@@ -892,6 +892,12 @@ async fn test_datadog(client: &Client, cfg: &RuntimeConfig) -> Result<(), TrpcEr
         .as_deref()
         .ok_or_else(|| TrpcError::bad_request("Datadog API key is required"))?;
     let site = extra_str(cfg.extra_config.as_ref(), "site").unwrap_or("datadoghq.com");
+    if site
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '@'))
+    {
+        return Err(TrpcError::bad_request("Invalid Datadog site"));
+    }
     let url = format!("https://http-intake.logs.{site}/api/v2/logs");
     validate_outbound_url(&url, false).await?;
 
@@ -1139,7 +1145,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
             async move {
                 let (session, org_id, perms) = require_org_ctx(&s, &ctx).await?;
                 let _ = &session;
-                require_permission(&perms, "telemetryProvider", "create")?;
+                require_permission(&perms, "telemetryProvider", "update")?;
                 require_sensitive_verification(&s, &session.session_id, is_api_key_request(&ctx)).await?;
 
                 let req: UpdateInput = parse_input(input)?;
@@ -1252,8 +1258,15 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     find_targets_using_provider(&s, &existing.runtime.telemetry_provider_id).await?;
                 let mut obj = row_to_sanitized_json(&s, &row)?;
                 if let Some(m) = obj.as_object_mut() {
-                    m.insert("reapplied".into(), json!(!targets.is_empty()));
-                    m.insert("warning".into(), Value::Null);
+                    m.insert("reapplied".into(), json!(false));
+                    if targets.is_empty() {
+                        m.insert("warning".into(), Value::Null);
+                    } else {
+                        m.insert(
+                            "warning".into(),
+                            json!("Vector agent configuration reapply is not yet implemented in this runtime; saved changes have not been pushed to active servers."),
+                        );
+                    }
                 }
                 Ok(obj)
             }
@@ -1296,9 +1309,10 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 sqlx::query(
                     r#"UPDATE "server"
                        SET "telemetryProviderIds" = array_remove("telemetryProviderIds", $1)
-                       WHERE $1 = ANY("telemetryProviderIds")"#,
+                       WHERE $1 = ANY("telemetryProviderIds") AND "organizationId" = $2"#,
                 )
                 .bind(&req.telemetry_provider_id)
+                .bind(&org_id)
                 .execute(&mut *tx)
                 .await
                 .map_err(map_db_err)?;
@@ -1457,7 +1471,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
             async move {
                 let (session, org_id, perms) = require_org_ctx(&s, &ctx).await?;
                 let _ = &session;
-                require_permission(&perms, "telemetryProvider", "create")?;
+                require_permission(&perms, "telemetryProvider", "update")?;
                 require_sensitive_verification(&s, &session.session_id, is_api_key_request(&ctx)).await?;
                 let req: DeployOnServerInput = parse_input(input)?;
 
@@ -1484,17 +1498,6 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                                 "This server has no SSH key, so the Vector agent can't be managed on it",
                             ));
                         }
-                        sqlx::query(
-                            r#"UPDATE "server"
-                               SET "telemetryProviderIds" = $1
-                               WHERE "serverId" = $2 AND "organizationId" = $3"#,
-                        )
-                        .bind(&req.provider_ids)
-                        .bind(server_id)
-                        .bind(&org_id)
-                        .execute(&s.pool)
-                        .await
-                        .map_err(map_db_err)?;
                     }
                     None => {
                         let claimed: Option<Option<String>> = sqlx::query_scalar(
@@ -1511,20 +1514,13 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                                 ));
                             }
                         }
-                        sqlx::query(
-                            r#"UPDATE "webServerSettings"
-                               SET "telemetryProviderIds" = $1,
-                                   "vectorAgentOrganizationId" = $2"#,
-                        )
-                        .bind(&req.provider_ids)
-                        .bind(&org_id)
-                        .execute(&s.pool)
-                        .await
-                        .map_err(map_db_err)?;
                     }
                 }
 
-                Ok(json!({ "installed": true }))
+                Err(TrpcError::new(
+                    TrpcErrorCode::NotImplemented,
+                    "Vector agent deployment is not yet implemented in this runtime",
+                ))
             }
         });
     }
@@ -1537,14 +1533,17 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
             async move {
                 let (session, org_id, perms) = require_org_ctx(&s, &ctx).await?;
                 let _ = &session;
-                require_permission(&perms, "telemetryProvider", "create")?;
+                require_permission(&perms, "telemetryProvider", "update")?;
                 require_sensitive_verification(&s, &session.session_id, is_api_key_request(&ctx)).await?;
                 let req: RemoveOnServerInput = parse_input(input)?;
                 let empty: Vec<String> = vec![];
+                let cmd = vector_remove_command(VECTOR_CONTAINER_NAME)?;
 
                 match req.server_id.as_deref().filter(|id| !id.is_empty()) {
                     Some(server_id) => {
                         assert_server_accessible(&s.pool, server_id, &org_id, &perms).await?;
+                        // Execute outside any DB transaction; only update DB if remote removal succeeds.
+                        let _ = run_db_shell(&s, Some(server_id), &cmd).await?;
                         sqlx::query(
                             r#"UPDATE "server"
                                SET "telemetryProviderIds" = $1
@@ -1572,6 +1571,8 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                                 ));
                             }
                         }
+                        // Execute outside any DB transaction; only update DB if local removal succeeds.
+                        let _ = run_db_shell(&s, None, &cmd).await?;
                         sqlx::query(
                             r#"UPDATE "webServerSettings"
                                SET "telemetryProviderIds" = $1,

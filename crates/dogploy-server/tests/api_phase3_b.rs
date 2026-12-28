@@ -1381,7 +1381,18 @@ async fn telemetry_provider_crud_encryption_ssrf_rbac_and_mock_http() {
     .await;
     assert_eq!(st, 200, "telemetry update: {body}");
     assert_eq!(trpc_data(&body)["name"], "prod-loki-v2");
+    assert_eq!(trpc_data(&body)["reapplied"], false);
     assert!(trpc_data(&body).get("apiKey").is_none());
+
+    // 8b. deployOnServer honestly reports NOT_IMPLEMENTED instead of faking success
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "telemetryProvider.deployOnServer",
+        &owner_a.cookie,
+        json!({ "providerIds": [provider_id] }),
+    )
+    .await;
+    assert_eq!(st, 501, "deployOnServer must return NOT_IMPLEMENTED: {body}");
 
     // 9. serverStatus returns local entry
     let (st, body) = trpc_query(
