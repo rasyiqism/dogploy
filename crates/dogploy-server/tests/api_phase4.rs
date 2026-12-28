@@ -1036,3 +1036,294 @@ async fn phase4_admin_user_settings_and_enterprise_exclusions() {
     srv.handle.abort();
     teardown_temp_db(&admin_url, &db_name, pool).await;
 }
+
+#[tokio::test]
+async fn phase4_cluster_and_swarm_security_and_honest_errors() {
+    let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping phase4_cluster_and_swarm_security_and_honest_errors: TEST_DATABASE_URL not set");
+        return;
+    };
+
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let srv = spawn_server(pool.clone()).await;
+
+    let owner_unverified = seed_user_and_session(
+        &pool,
+        "u-cs-owner",
+        "cs-owner@example.com",
+        "org-cs-1",
+        "owner",
+        "sess-cs-owner-u",
+        "tok-cs-owner-u",
+        false,
+    )
+    .await;
+    let owner_verified = seed_user_and_session(
+        &pool,
+        "u-cs-owner",
+        "cs-owner@example.com",
+        "org-cs-1",
+        "owner",
+        "sess-cs-owner-v",
+        "tok-cs-owner-v",
+        true,
+    )
+    .await;
+    let member_cookie = seed_user_and_session(
+        &pool,
+        "u-cs-member",
+        "cs-member@example.com",
+        "org-cs-1",
+        "member",
+        "sess-cs-member",
+        "tok-cs-member",
+        false,
+    )
+    .await;
+    let _other_owner = seed_user_and_session(
+        &pool,
+        "u-cs-other",
+        "cs-other@example.com",
+        "org-cs-2",
+        "owner",
+        "sess-cs-other",
+        "tok-cs-other",
+        true,
+    )
+    .await;
+
+    // Seed SSH key + cross-org server in org-cs-2
+    sqlx::query(
+        r#"
+        INSERT INTO "ssh-key" ("sshKeyId", "name", "privateKey", "publicKey", "createdAt", "organizationId")
+        VALUES ('ssh-cs-2', 'Other Key', 'dummy-key', 'ssh-ed25519 AAAA', NOW()::text, 'org-cs-2')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert ssh key");
+
+    sqlx::query(
+        r#"
+        INSERT INTO "server" (
+            "serverId", "name", "ipAddress", "port", "username", "appName",
+            "enableDockerCleanup", "createdAt", "organizationId", "serverStatus",
+            "serverType", "command", "sshKeyId"
+        )
+        VALUES (
+            'srv-cs-2', 'Other Server', '10.0.0.99', 22, 'root', 'other-srv',
+            true, NOW()::text, 'org-cs-2', 'active'::"serverStatus",
+            'deploy'::"serverType", '', 'ssh-cs-2'
+        )
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert cross-org server");
+
+    // ------------------------------------------------------------------
+    // cluster.* RBAC: member must be FORBIDDEN on all 4 procedures
+    // ------------------------------------------------------------------
+    for proc in ["cluster.getNodes", "cluster.addWorker", "cluster.addManager"] {
+        let r = trpc_query(srv.addr, proc, Some(&member_cookie), &[], Some(json!({}))).await;
+        assert_eq!(r.status, 403, "member must be forbidden on {proc}: {}", r.raw_body);
+        assert_eq!(err_code_of(&r), Some("FORBIDDEN"));
+    }
+
+    let r = trpc_mutate(
+        srv.addr,
+        "cluster.removeWorker",
+        Some(&member_cookie),
+        json!({ "nodeId": "node123" }),
+    )
+    .await;
+    assert_eq!(r.status, 403, "member must be forbidden on cluster.removeWorker: {}", r.raw_body);
+    assert_eq!(err_code_of(&r), Some("FORBIDDEN"));
+
+    // ------------------------------------------------------------------
+    // cluster.removeWorker sensitive verification + invalid nodeId rejection
+    // ------------------------------------------------------------------
+    let r = trpc_mutate(
+        srv.addr,
+        "cluster.removeWorker",
+        Some(&owner_unverified),
+        json!({ "nodeId": "node123" }),
+    )
+    .await;
+    assert_eq!(
+        r.status, 403,
+        "unverified owner must be forbidden on cluster.removeWorker: {}",
+        r.raw_body
+    );
+    assert_eq!(err_message_of(&r), Some("SENSITIVE_VERIFICATION_REQUIRED"));
+
+    for bad_node in ["-flag", "--force", "node;id", "node$(id)", "node`id`", "a/b", ""] {
+        let r = trpc_mutate(
+            srv.addr,
+            "cluster.removeWorker",
+            Some(&owner_verified),
+            json!({ "nodeId": bad_node }),
+        )
+        .await;
+        assert_eq!(
+            r.status, 400,
+            "invalid nodeId '{bad_node}' must return 400 on cluster.removeWorker: {}",
+            r.raw_body
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // cluster.* cross-org serverId must return NOT_FOUND
+    // ------------------------------------------------------------------
+    for proc in ["cluster.getNodes", "cluster.addWorker", "cluster.addManager"] {
+        let r = trpc_query(
+            srv.addr,
+            proc,
+            Some(&owner_verified),
+            &[],
+            Some(json!({ "serverId": "srv-cs-2" })),
+        )
+        .await;
+        assert_eq!(
+            r.status, 404,
+            "cross-org serverId must return 404 on {proc}: {}",
+            r.raw_body
+        );
+        assert_eq!(err_code_of(&r), Some("NOT_FOUND"));
+    }
+
+    let r = trpc_mutate(
+        srv.addr,
+        "cluster.removeWorker",
+        Some(&owner_verified),
+        json!({ "nodeId": "node123", "serverId": "srv-cs-2" }),
+    )
+    .await;
+    assert_eq!(
+        r.status, 404,
+        "cross-org serverId must return 404 on cluster.removeWorker: {}",
+        r.raw_body
+    );
+    assert_eq!(err_code_of(&r), Some("NOT_FOUND"));
+
+    // ------------------------------------------------------------------
+    // cluster.* honest Swarm-inactive / Docker-unavailable error handling
+    // (must NOT fabricate fake nodes or join tokens)
+    // ------------------------------------------------------------------
+    for proc in ["cluster.getNodes", "cluster.addWorker", "cluster.addManager"] {
+        let r = trpc_query(srv.addr, proc, Some(&owner_verified), &[], Some(json!({}))).await;
+        assert!(
+            matches!(r.status, 400 | 500),
+            "expected honest error when Swarm inactive on {proc}, got {}: {}",
+            r.status,
+            r.raw_body
+        );
+        assert!(!r.raw_body.contains("SWMTKN-"), "join token must never leak on error");
+    }
+
+    // ------------------------------------------------------------------
+    // swarm.* RBAC: member must be FORBIDDEN on all 5 procedures
+    // ------------------------------------------------------------------
+    for (proc, input) in [
+        ("swarm.getNodes", json!({})),
+        ("swarm.getNodeInfo", json!({ "nodeId": "node123" })),
+        ("swarm.getNodeApps", json!({})),
+        ("swarm.getAppInfos", json!({ "appName": ["my-app"] })),
+        ("swarm.getContainerStats", json!({})),
+    ] {
+        let r = trpc_query(srv.addr, proc, Some(&member_cookie), &[], Some(input)).await;
+        assert_eq!(r.status, 403, "member must be forbidden on {proc}: {}", r.raw_body);
+        assert_eq!(err_code_of(&r), Some("FORBIDDEN"));
+    }
+
+    // ------------------------------------------------------------------
+    // swarm.* cross-org serverId must return NOT_FOUND
+    // ------------------------------------------------------------------
+    for (proc, input) in [
+        ("swarm.getNodes", json!({ "serverId": "srv-cs-2" })),
+        ("swarm.getNodeInfo", json!({ "nodeId": "node123", "serverId": "srv-cs-2" })),
+        ("swarm.getNodeApps", json!({ "serverId": "srv-cs-2" })),
+        ("swarm.getAppInfos", json!({ "appName": ["my-app"], "serverId": "srv-cs-2" })),
+        ("swarm.getContainerStats", json!({ "serverId": "srv-cs-2" })),
+    ] {
+        let r = trpc_query(srv.addr, proc, Some(&owner_verified), &[], Some(input)).await;
+        assert_eq!(
+            r.status, 404,
+            "cross-org serverId must return 404 on {proc}: {}",
+            r.raw_body
+        );
+        assert_eq!(err_code_of(&r), Some("NOT_FOUND"));
+    }
+
+    // ------------------------------------------------------------------
+    // swarm.* strict validation for nodeId / appName / containerId
+    // ------------------------------------------------------------------
+    for bad in ["-flag", ";id", "$(id)", "a|b", "a/b", ""] {
+        let r = trpc_query(
+            srv.addr,
+            "swarm.getNodeInfo",
+            Some(&owner_verified),
+            &[],
+            Some(json!({ "nodeId": bad })),
+        )
+        .await;
+        assert_eq!(r.status, 400, "invalid nodeId '{bad}' must return 400: {}", r.raw_body);
+
+        let r = trpc_query(
+            srv.addr,
+            "swarm.getAppInfos",
+            Some(&owner_verified),
+            &[],
+            Some(json!({ "appName": [bad] })),
+        )
+        .await;
+        assert_eq!(r.status, 400, "invalid appName '{bad}' must return 400: {}", r.raw_body);
+
+        let r = trpc_query(
+            srv.addr,
+            "swarm.getContainerStats",
+            Some(&owner_verified),
+            &[],
+            Some(json!({ "containerId": bad })),
+        )
+        .await;
+        assert_eq!(
+            r.status, 400,
+            "invalid containerId '{bad}' must return 400: {}",
+            r.raw_body
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // swarm.* honest Swarm-inactive error handling (no fake success stubs)
+    // ------------------------------------------------------------------
+    for (proc, input) in [
+        ("swarm.getNodes", json!({})),
+        ("swarm.getNodeInfo", json!({ "nodeId": "node123" })),
+        ("swarm.getNodeApps", json!({})),
+        ("swarm.getAppInfos", json!({ "appName": ["my-app"] })),
+    ] {
+        let r = trpc_query(srv.addr, proc, Some(&owner_verified), &[], Some(input)).await;
+        assert!(
+            matches!(r.status, 400 | 500),
+            "expected honest error when Swarm inactive on {proc}, got {}: {}",
+            r.status,
+            r.raw_body
+        );
+    }
+
+    // Empty appName list short-circuits safely to []
+    let r = trpc_query(
+        srv.addr,
+        "swarm.getAppInfos",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "appName": [] })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "empty appName list should return []: {}", r.raw_body);
+    assert_eq!(data_of(&r), &json!([]));
+
+    srv.handle.abort();
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}
