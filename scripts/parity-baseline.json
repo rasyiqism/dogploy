@@ -18,7 +18,7 @@
   "summary": {
     "total_oss_routers": 58,
     "total_oss_procedures": 669,
-    "total_implemented_procedures": 613,
+    "total_implemented_procedures": 667,
     "proprietary_leaks": 0,
     "by_kind": {
       "mutation": 401,
@@ -42,89 +42,89 @@
     "admin": {
       "file": "admin.ts",
       "procedure_count": 2,
-      "implemented_count": 0,
+      "implemented_count": 2,
       "procedures": {
         "getAgentSettings": {
           "kind": "query",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "setupMonitoring": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         }
       }
     },
     "ai": {
       "file": "ai.ts",
       "procedure_count": 13,
-      "implemented_count": 0,
+      "implemented_count": 13,
       "procedures": {
         "analyzeLogs": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "create": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "delete": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "deploy": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getAll": {
           "kind": "query",
           "builder": "withAnyPermission",
-          "implemented": false
+          "implemented": true
         },
         "getCustomProviders": {
           "kind": "query",
           "builder": "withAnyPermission",
-          "implemented": false
+          "implemented": true
         },
         "getEnabledProviders": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getModels": {
           "kind": "query",
           "builder": "withAnyPermission",
-          "implemented": false
+          "implemented": true
         },
         "one": {
           "kind": "query",
           "builder": "withAnyPermission",
-          "implemented": false
+          "implemented": true
         },
         "saveCustomProviders": {
           "kind": "mutation",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "suggest": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "testConnection": {
           "kind": "mutation",
           "builder": "withAnyPermission",
-          "implemented": false
+          "implemented": true
         },
         "update": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -516,27 +516,27 @@
     "cluster": {
       "file": "cluster.ts",
       "procedure_count": 4,
-      "implemented_count": 0,
+      "implemented_count": 4,
       "procedures": {
         "addManager": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "addWorker": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getNodes": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "removeWorker": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -1495,32 +1495,32 @@
     "mcp": {
       "file": "mcp.ts",
       "procedure_count": 5,
-      "implemented_count": 0,
+      "implemented_count": 5,
       "procedures": {
         "client": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "connections": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "revokeConnection": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "settings": {
           "kind": "query",
           "builder": "instanceOwnerProcedure",
-          "implemented": false
+          "implemented": true
         },
         "updateSettings": {
           "kind": "mutation",
           "builder": "instanceOwnerProcedure",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -2653,62 +2653,62 @@
     "sandbox": {
       "file": "sandbox.ts",
       "procedure_count": 11,
-      "implemented_count": 0,
+      "implemented_count": 11,
       "procedures": {
         "create": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "exec": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "kill": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "list": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "listFiles": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "one": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "readFile": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "remove": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "setTimeout": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "templates": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "writeFile": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -2801,7 +2801,7 @@
     "server": {
       "file": "server.ts",
       "procedure_count": 29,
-      "implemented_count": 21,
+      "implemented_count": 29,
       "procedures": {
         "all": {
           "kind": "query",
@@ -2811,7 +2811,7 @@
         "allForPermissions": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "buildServers": {
           "kind": "query",
@@ -2851,27 +2851,27 @@
         "getAgentContainerMetrics": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getAgentLatestContainers": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getAgentMetrics": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getAgentSendError": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getAgentSettings": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getDefaultCommand": {
           "kind": "query",
@@ -2921,12 +2921,12 @@
         "setupMonitoring": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "setupWithLogs": {
           "kind": "subscription",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "update": {
           "kind": "mutation",
@@ -3020,7 +3020,7 @@
     "settings": {
       "file": "settings.ts",
       "procedure_count": 64,
-      "implemented_count": 60,
+      "implemented_count": 62,
       "procedures": {
         "assignDomainServer": {
           "kind": "mutation",
@@ -3120,7 +3120,7 @@
         "getOpenApiDocument": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "getPanelPortStatus": {
           "kind": "query",
@@ -3190,7 +3190,7 @@
         "pullUpdateImage": {
           "kind": "subscription",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "readDirectories": {
           "kind": "query",
@@ -3389,32 +3389,32 @@
     "swarm": {
       "file": "swarm.ts",
       "procedure_count": 5,
-      "implemented_count": 0,
+      "implemented_count": 5,
       "procedures": {
         "getAppInfos": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getContainerStats": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getNodeApps": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getNodeInfo": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getNodes": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -3542,7 +3542,7 @@
     "user": {
       "file": "user.ts",
       "procedure_count": 32,
-      "implemented_count": 28,
+      "implemented_count": 32,
       "procedures": {
         "all": {
           "kind": "query",
@@ -3597,7 +3597,7 @@
         "getBackups": {
           "kind": "query",
           "builder": "adminProcedure",
-          "implemented": false
+          "implemented": true
         },
         "getBookmarkedTemplates": {
           "kind": "query",
@@ -3612,7 +3612,7 @@
         "getMonitoringStatus": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getPermissions": {
           "kind": "query",
@@ -3622,7 +3622,7 @@
         "getServerMetrics": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getUserByToken": {
           "kind": "query",
@@ -3647,7 +3647,7 @@
         "listPasskeys": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "listSessions": {
           "kind": "query",

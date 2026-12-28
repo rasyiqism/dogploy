@@ -1106,9 +1106,9 @@ async fn user_remaining_18_procedures_and_security() {
         .expect("check u_owner1 deleted");
     assert!(!owner1_exists);
 
-    // 12. Ensure explicitly unported procedures still return 501 NOT_IMPLEMENTED
-    for unported in ["user.getBackups", "user.getMonitoringStatus", "user.getServerMetrics", "user.listPasskeys"] {
-        let res = trpc_query(&addr, unported, None, Some(&c_member1)).await;
+    // 12. Ensure excluded enterprise procedures still return 501 NOT_IMPLEMENTED
+    for unported in ["settings.updateEnforceSSO", "settings.updateRemoteServersOnly"] {
+        let res = trpc_mutate(&addr, unported, Some(json!({})), Some(&c_member1)).await;
         assert_eq!(res.status, 501, "{unported} must remain 501");
     }
 
@@ -1858,14 +1858,12 @@ async fn settings_batch1_status_rbac_redaction_and_traefik_confinement() {
             .expect("query sshPrivateKey");
     assert!(remaining_key.is_none(), "expected sshPrivateKey to be cleared");
 
-    // 8. Verify excluded procedures are NOT registered (501).
+    // 8. Verify excluded enterprise procedures are NOT registered (501).
     for excluded in [
         "settings.updateEnforceSSO",
         "settings.updateRemoteServersOnly",
-        "settings.pullUpdateImage",
-        "settings.getOpenApiDocument",
     ] {
-        let res = trpc_query(&addr, excluded, None, Some(&c_owner)).await;
+        let res = trpc_mutate(&addr, excluded, Some(json!({})), Some(&c_owner)).await;
         assert_eq!(res.status, 501, "expected 501 for excluded {excluded}, got {} {}", res.status, res.text());
     }
 

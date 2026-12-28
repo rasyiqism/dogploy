@@ -1796,3 +1796,236 @@ async fn ai_and_mcp_routers_end_to_end() {
     srv.handle.abort();
     teardown_temp_db(&admin_url, &db_name, pool).await;
 }
+
+#[tokio::test]
+async fn sandbox_router_rbac_isolation_and_path_safety() {
+    let admin_url = match std::env::var("TEST_DATABASE_URL") {
+        Ok(u) if !u.trim().is_empty() => u,
+        _ => {
+            eprintln!("skipping sandbox_router_rbac_isolation_and_path_safety (TEST_DATABASE_URL unset)");
+            return;
+        }
+    };
+
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let srv = spawn_server(pool.clone()).await;
+
+    let owner_verified = seed_user_and_session(
+        &pool,
+        "sb-owner",
+        "sb-owner@example.com",
+        "org-sb-1",
+        "owner",
+        "sess-sb-owner-v",
+        "tok-sb-owner-v",
+        true,
+    )
+    .await;
+    let owner_unverified = seed_user_and_session(
+        &pool,
+        "sb-owner",
+        "sb-owner@example.com",
+        "org-sb-1",
+        "owner",
+        "sess-sb-owner-u",
+        "tok-sb-owner-u",
+        false,
+    )
+    .await;
+    let member_cookie = seed_user_and_session(
+        &pool,
+        "sb-member",
+        "sb-member@example.com",
+        "org-sb-1",
+        "member",
+        "sess-sb-member",
+        "tok-sb-member",
+        true,
+    )
+    .await;
+    let other_org_owner = seed_user_and_session(
+        &pool,
+        "sb-other",
+        "sb-other@example.com",
+        "org-sb-2",
+        "owner",
+        "sess-sb-other",
+        "tok-sb-other",
+        true,
+    )
+    .await;
+
+    // Seed a server in org-sb-2 for cross-org serverId checks.
+    sqlx::query(
+        r#"
+        INSERT INTO "server" ("serverId", "name", "appName", "ipAddress", "port", "username", "organizationId", "createdAt", "enableDockerCleanup", "serverStatus", "serverType")
+        VALUES ('srv-sb-other', 'Other Server', 'other-server', '10.0.0.2', 22, 'root', 'org-sb-2', NOW()::text, false, 'active'::"serverStatus", 'deploy'::"serverType")
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed other org server");
+
+    let secret_env = "SANDBOX_SECRET_TOKEN=super-secret-value-999";
+    let enc_env = srv._services.cipher.encrypt(secret_env).expect("encrypt env");
+
+    // Seed sandboxes in org-sb-1 (running with container, error without container, expired running).
+    let now_str = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"
+        INSERT INTO "sandbox" ("sandboxId", "name", "organizationId", "image", "containerId", "status", "deadlineAt", "expiresAt", "envVars", "createdAt")
+        VALUES
+            ('sb-run-1', 'Running Sandbox', 'org-sb-1', 'ubuntu:24.04', 'ctr-123', 'running'::"sandboxStatus", NOW() + interval '1 hour', NOW() + interval '30 minutes', $1, $2),
+            ('sb-err-1', 'Error Sandbox', 'org-sb-1', 'alpine:3.20', NULL, 'error'::"sandboxStatus", NOW() + interval '1 hour', NULL, $1, $2),
+            ('sb-exp-1', 'Expired Sandbox', 'org-sb-1', 'alpine:3.20', NULL, 'running'::"sandboxStatus", NOW() + interval '1 hour', NOW() - interval '10 seconds', $1, $2),
+            ('sb-other-1', 'Other Org Sandbox', 'org-sb-2', 'alpine:3.20', NULL, 'error'::"sandboxStatus", NOW() + interval '1 hour', NULL, $1, $2)
+        "#,
+    )
+    .bind(&enc_env)
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .expect("seed sandboxes");
+
+    // 1. sandbox.templates
+    let r = trpc_query(srv.addr, "sandbox.templates", Some(&member_cookie), &[], None).await;
+    assert_eq!(r.status, 403, "member sandbox.templates must be 403");
+    let r = trpc_query(srv.addr, "sandbox.templates", Some(&owner_verified), &[], None).await;
+    assert_eq!(r.status, 200, "sandbox.templates failed: {}", r.raw_body);
+    let templates = data_of(&r).as_array().expect("templates array");
+    assert_eq!(templates.len(), 11);
+    assert!(templates.iter().any(|t| t["name"] == "python"));
+
+    // 2. sandbox.list — org isolation + never leaks envVars
+    let r = trpc_query(srv.addr, "sandbox.list", Some(&member_cookie), &[], None).await;
+    assert_eq!(r.status, 403, "member sandbox.list must be 403");
+    let r = trpc_query(srv.addr, "sandbox.list", Some(&owner_verified), &[], None).await;
+    assert_eq!(r.status, 200, "sandbox.list failed: {}", r.raw_body);
+    assert!(!r.raw_body.contains("envVars"), "envVars key must not appear");
+    assert!(!r.raw_body.contains("super-secret-value-999"), "secret env leaked");
+    assert!(!r.raw_body.contains("enc:v1:"), "ciphertext env leaked");
+    let list = data_of(&r).as_array().expect("list array");
+    assert_eq!(list.len(), 3);
+
+    // Cross-org serverId filter returns 404
+    let r = trpc_query(
+        srv.addr,
+        "sandbox.list",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "serverId": "srv-sb-other" })),
+    )
+    .await;
+    assert_eq!(r.status, 404, "cross-org serverId must be 404: {}", r.raw_body);
+
+    // 3. sandbox.one — cross-org 404, expired settles to killed, never leaks envVars
+    let r = trpc_query(
+        srv.addr,
+        "sandbox.one",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "sandboxId": "sb-other-1" })),
+    )
+    .await;
+    assert_eq!(r.status, 404, "cross-org sandbox.one must be 404");
+
+    let r = trpc_query(
+        srv.addr,
+        "sandbox.one",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "sandboxId": "sb-exp-1" })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "sandbox.one failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)["status"], json!("killed"));
+    assert!(!r.raw_body.contains("envVars"));
+    assert!(!r.raw_body.contains("enc:v1:"));
+
+    // 4. sandbox.create — RBAC, sensitive verification, validation, cross-org serverId, honest 501
+    let r = trpc_mutate(srv.addr, "sandbox.create", Some(&member_cookie), json!({ "template": "base" })).await;
+    assert_eq!(r.status, 403, "member sandbox.create must be 403");
+    let r = trpc_mutate(srv.addr, "sandbox.create", Some(&owner_unverified), json!({ "template": "base" })).await;
+    assert_eq!(r.status, 403, "unverified sandbox.create must be 403");
+    let r = trpc_mutate(srv.addr, "sandbox.create", Some(&owner_verified), json!({})).await;
+    assert_eq!(r.status, 400, "missing template/image must be 400");
+    let r = trpc_mutate(srv.addr, "sandbox.create", Some(&owner_verified), json!({ "template": "base", "workdir": "/home/../etc" })).await;
+    assert_eq!(r.status, 400, "traversal workdir must be 400");
+    let r = trpc_mutate(srv.addr, "sandbox.create", Some(&owner_verified), json!({ "template": "base", "serverId": "srv-sb-other" })).await;
+    assert_eq!(r.status, 404, "cross-org serverId must be 404");
+    let r = trpc_mutate(srv.addr, "sandbox.create", Some(&owner_verified), json!({ "template": "base", "name": "test-sb" })).await;
+    assert_eq!(r.status, 501, "sandbox.create without runtime must be 501: {}", r.raw_body);
+
+    // 5. sandbox.exec / listFiles / readFile / writeFile / setTimeout — RBAC, traversal, cross-org, precondition, 501
+    let r = trpc_mutate(srv.addr, "sandbox.exec", Some(&member_cookie), json!({ "sandboxId": "sb-run-1", "cmd": "echo hi" })).await;
+    assert_eq!(r.status, 403);
+    let r = trpc_query(srv.addr, "sandbox.listFiles", Some(&member_cookie), &[], Some(json!({ "sandboxId": "sb-run-1" }))).await;
+    assert_eq!(r.status, 403);
+    let r = trpc_query(srv.addr, "sandbox.readFile", Some(&member_cookie), &[], Some(json!({ "sandboxId": "sb-run-1", "path": "/home/user/a" }))).await;
+    assert_eq!(r.status, 403);
+    let r = trpc_mutate(srv.addr, "sandbox.writeFile", Some(&member_cookie), json!({ "sandboxId": "sb-run-1", "path": "/home/user/a", "content": "hi" })).await;
+    assert_eq!(r.status, 403);
+    let r = trpc_mutate(srv.addr, "sandbox.setTimeout", Some(&member_cookie), json!({ "sandboxId": "sb-run-1", "timeoutMs": 60000 })).await;
+    assert_eq!(r.status, 403);
+
+    // Path traversal rejections
+    for bad_path in ["../../etc/passwd", "/home/../etc/passwd", "/tmp/evil\0name", "relative/path"] {
+        let r = trpc_query(srv.addr, "sandbox.listFiles", Some(&owner_verified), &[], Some(json!({ "sandboxId": "sb-run-1", "path": bad_path }))).await;
+        assert_eq!(r.status, 400, "listFiles must reject {bad_path}: {}", r.raw_body);
+        let r = trpc_query(srv.addr, "sandbox.readFile", Some(&owner_verified), &[], Some(json!({ "sandboxId": "sb-run-1", "path": bad_path }))).await;
+        assert_eq!(r.status, 400, "readFile must reject {bad_path}: {}", r.raw_body);
+        let r = trpc_mutate(srv.addr, "sandbox.writeFile", Some(&owner_verified), json!({ "sandboxId": "sb-run-1", "path": bad_path, "content": "x" })).await;
+        assert_eq!(r.status, 400, "writeFile must reject {bad_path}: {}", r.raw_body);
+    }
+
+    // Cross-org 404
+    let r = trpc_mutate(srv.addr, "sandbox.exec", Some(&other_org_owner), json!({ "sandboxId": "sb-run-1", "cmd": "id" })).await;
+    assert_eq!(r.status, 404);
+    let r = trpc_mutate(srv.addr, "sandbox.setTimeout", Some(&other_org_owner), json!({ "sandboxId": "sb-run-1", "timeoutMs": 60000 })).await;
+    assert_eq!(r.status, 404);
+
+    // Non-running sandbox => 412 PRECONDITION_FAILED
+    let r = trpc_mutate(srv.addr, "sandbox.exec", Some(&owner_verified), json!({ "sandboxId": "sb-err-1", "cmd": "id" })).await;
+    assert_eq!(r.status, 412);
+
+    // Running sandbox => honest 501 NOT_IMPLEMENTED (no fake output)
+    let r = trpc_mutate(srv.addr, "sandbox.exec", Some(&owner_verified), json!({ "sandboxId": "sb-run-1", "cmd": "id" })).await;
+    assert_eq!(r.status, 501);
+    let r = trpc_query(srv.addr, "sandbox.listFiles", Some(&owner_verified), &[], Some(json!({ "sandboxId": "sb-run-1", "path": "/home/user" }))).await;
+    assert_eq!(r.status, 501);
+    let r = trpc_query(srv.addr, "sandbox.readFile", Some(&owner_verified), &[], Some(json!({ "sandboxId": "sb-run-1", "path": "/home/user/test.txt" }))).await;
+    assert_eq!(r.status, 501);
+    let r = trpc_mutate(srv.addr, "sandbox.writeFile", Some(&owner_verified), json!({ "sandboxId": "sb-run-1", "path": "/home/user/test.txt", "content": "hello" })).await;
+    assert_eq!(r.status, 501);
+    let r = trpc_mutate(srv.addr, "sandbox.setTimeout", Some(&owner_verified), json!({ "sandboxId": "sb-run-1", "timeoutMs": 60000 })).await;
+    assert_eq!(r.status, 501);
+
+    // 6. sandbox.kill & sandbox.remove
+    let r = trpc_mutate(srv.addr, "sandbox.kill", Some(&member_cookie), json!({ "sandboxId": "sb-err-1" })).await;
+    assert_eq!(r.status, 403);
+    let r = trpc_mutate(srv.addr, "sandbox.kill", Some(&owner_unverified), json!({ "sandboxId": "sb-err-1" })).await;
+    assert_eq!(r.status, 403);
+    let r = trpc_mutate(srv.addr, "sandbox.kill", Some(&other_org_owner), json!({ "sandboxId": "sb-err-1" })).await;
+    assert_eq!(r.status, 404);
+    let r = trpc_mutate(srv.addr, "sandbox.kill", Some(&owner_verified), json!({ "sandboxId": "sb-run-1" })).await;
+    assert_eq!(r.status, 501, "live container kill must return 501 without runtime");
+    let r = trpc_mutate(srv.addr, "sandbox.kill", Some(&owner_verified), json!({ "sandboxId": "sb-err-1" })).await;
+    assert_eq!(r.status, 200, "containerless sandbox kill failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)["status"], json!("killed"));
+    assert!(!r.raw_body.contains("envVars"));
+
+    let r = trpc_mutate(srv.addr, "sandbox.remove", Some(&member_cookie), json!({ "sandboxId": "sb-err-1" })).await;
+    assert_eq!(r.status, 403);
+    let r = trpc_mutate(srv.addr, "sandbox.remove", Some(&owner_unverified), json!({ "sandboxId": "sb-err-1" })).await;
+    assert_eq!(r.status, 403);
+    let r = trpc_mutate(srv.addr, "sandbox.remove", Some(&other_org_owner), json!({ "sandboxId": "sb-err-1" })).await;
+    assert_eq!(r.status, 404);
+    let r = trpc_mutate(srv.addr, "sandbox.remove", Some(&owner_verified), json!({ "sandboxId": "sb-run-1" })).await;
+    assert_eq!(r.status, 501, "live container remove must return 501 without runtime");
+    let r = trpc_mutate(srv.addr, "sandbox.remove", Some(&owner_verified), json!({ "sandboxId": "sb-err-1" })).await;
+    assert_eq!(r.status, 200, "containerless sandbox remove failed: {}", r.raw_body);
+    assert_eq!(data_of(&r), &json!(true));
+
+    srv.handle.abort();
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}

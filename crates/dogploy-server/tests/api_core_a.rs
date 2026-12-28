@@ -546,7 +546,13 @@ async fn run_all_tests(pool: PgPool) {
     assert_eq!(unauth.status, 401, "expected 401: {}", unauth.text());
     assert_eq!(unauth.trpc_error_code(), "UNAUTHORIZED");
 
-    let unported = trpc_query(&addr, "user.getBackups", None, Some(auth_a)).await;
+    let unported = trpc_mutation(
+        &addr,
+        "settings.updateEnforceSSO",
+        json!({ "enforceSSO": true }),
+        Some(auth_a),
+    )
+    .await;
     assert_eq!(unported.status, 501, "expected 501: {}", unported.text());
     assert_eq!(unported.trpc_error_code(), "NOT_IMPLEMENTED");
 

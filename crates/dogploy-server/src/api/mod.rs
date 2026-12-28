@@ -46,6 +46,7 @@ pub mod redirects;
 pub mod redis;
 pub mod registry;
 pub mod rollback;
+pub mod sandbox;
 pub mod schedule;
 pub mod security;
 pub mod sensitive_action;
@@ -126,6 +127,7 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     transfer::register(&mut router, Arc::clone(&services));
     ai::register(&mut router, Arc::clone(&services));
     mcp::register(&mut router, Arc::clone(&services));
+    sandbox::register(&mut router, Arc::clone(&services));
     application::register(&mut router, services);
     router
 }

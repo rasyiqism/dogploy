@@ -562,12 +562,10 @@ async fn settings_batch2_exclusions_rbac_persistence_confinement_and_ssh() {
     .await
     .unwrap();
 
-    // 1. Strictly excluded & deferred procedures MUST return 501 NOT_IMPLEMENTED
+    // 1. Strictly excluded enterprise procedures MUST return 501 NOT_IMPLEMENTED
     for (proc_name, is_query) in [
         ("settings.updateEnforceSSO", false),
         ("settings.updateRemoteServersOnly", false),
-        ("settings.pullUpdateImage", false),
-        ("settings.getOpenApiDocument", true),
     ] {
         let resp = if is_query {
             trpc_query(&addr, proc_name, None, &owner_cookie).await

@@ -949,15 +949,15 @@ async fn e2e_phase1a1_full_onboarding_connect_race_ssh_and_recovery() {
         bad_log_resp.text()
     );
 
-    // 12. Phase 3 agent procedure stays unregistered (501 NOT_IMPLEMENTED)
-    let agent_resp = trpc_query(
+    // 12. Excluded enterprise procedure stays unregistered (501 NOT_IMPLEMENTED)
+    let ent_resp = trpc_query(
         &addr,
-        "server.getAgentMetrics",
-        Some(json!({ "range": "1h" })),
+        "settings.updateEnforceSSO",
+        None,
         &cookie_a,
     )
     .await;
-    assert_eq!(agent_resp.status, 501, "expected 501 for deferred agent procedure");
+    assert_eq!(ent_resp.status, 501, "expected 501 for excluded enterprise procedure");
 
     // 13. Double-check org A still owns only connected_server_id
     let all_a = trpc_query(&addr, "server.all", None, &cookie_a).await;
