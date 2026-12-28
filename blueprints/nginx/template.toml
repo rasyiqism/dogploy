@@ -2,6 +2,10 @@
 main_domain = "${domain}"
 
 [config]
-env = [
-  "NGINX_HOST=${main_domain}",
-]
+env = {}
+mounts = []
+
+[[config.domains]]
+serviceName = "nginx"
+port = 80
+host = "${main_domain}"
