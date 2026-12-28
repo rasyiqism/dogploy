@@ -2138,7 +2138,8 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 if parsed.base_url.is_some() {
                     require_permission(&perms, "service", "create")?;
                 }
-                Err(TrpcError::not_implemented("compose.templates"))
+                let templates = fetch_templates_catalog(parsed.base_url.as_deref()).await;
+                Ok(Value::Array(templates))
             }
         });
     }
@@ -2154,7 +2155,19 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 if parsed.base_url.is_some() {
                     require_permission(&perms, "service", "create")?;
                 }
-                Err(TrpcError::not_implemented("compose.getTags"))
+                let templates = fetch_templates_catalog(parsed.base_url.as_deref()).await;
+                let mut seen = std::collections::HashSet::new();
+                let mut tags = Vec::new();
+                for tpl in templates {
+                    if let Some(arr) = tpl.get("tags").and_then(Value::as_array) {
+                        for tag in arr.iter().filter_map(Value::as_str) {
+                            if seen.insert(tag.to_owned()) {
+                                tags.push(Value::String(tag.to_owned()));
+                            }
+                        }
+                    }
+                }
+                Ok(Value::Array(tags))
             }
         });
     }
@@ -2699,6 +2712,62 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
             }
         });
     }
+}
+
+async fn fetch_templates_catalog(base_url: Option<&str>) -> Vec<Value> {
+    let base = base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://templates.dokploy.com")
+        .trim_end_matches('/');
+    let url = format!("{base}/meta.json");
+    let validated = match crate::api::git_http::validate_outbound_url(&url, true).await {
+        Ok(u) => u,
+        Err(err) => {
+            tracing::warn!(error = %err.message, "rejected templates catalog URL");
+            return Vec::new();
+        }
+    };
+    let client = match crate::api::git_http::build_http_client(std::time::Duration::from_secs(10)) {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!(error = %err.message, "failed to build templates HTTP client");
+            return Vec::new();
+        }
+    };
+    let resp = match client.get(validated).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            tracing::warn!(status = %r.status(), "templates catalog request failed");
+            return Vec::new();
+        }
+        Err(err) => {
+            tracing::warn!(error = %err.without_url(), "failed to fetch templates catalog");
+            return Vec::new();
+        }
+    };
+    let items: Vec<Value> = match resp.json().await {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to parse templates catalog JSON");
+            return Vec::new();
+        }
+    };
+    items
+        .into_iter()
+        .map(|t| {
+            let mut out = serde_json::Map::new();
+            for k in ["id", "name", "description", "version", "logo", "links", "tags"] {
+                if let Some(v) = t.get(k) {
+                    out.insert(k.to_owned(), v.clone());
+                }
+            }
+            if !out.contains_key("tags") {
+                out.insert("tags".to_owned(), Value::Array(Vec::new()));
+            }
+            Value::Object(out)
+        })
+        .collect()
 }
 
 async fn enrich_compose_relations(
