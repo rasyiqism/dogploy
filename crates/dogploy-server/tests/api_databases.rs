@@ -781,6 +781,372 @@ async fn postgres_and_mysql_full_crud_rbac_and_security() {
     .expect("check pg deleted");
     assert!(pg_exists.is_none());
 
+    // -----------------------------------------------------------------------
+    // 8. MariaDB CRUD, rootPassword, cross-org NOT_FOUND, RBAC, injection, remove
+    // -----------------------------------------------------------------------
+    let maria_create = trpc_mutation(
+        srv.addr,
+        "mariadb.create",
+        json!({
+            "name": "Maria Primary",
+            "databaseName": "maria_db",
+            "databaseUser": "maria_user",
+            "databasePassword": "ValidMariaPassword1!",
+            "rootPassword": "RootMariaPassword1!",
+            "description": "100% mariadb primary",
+            "environmentId": "env-a1"
+        }),
+        &owner_a_cookie,
+    )
+    .await;
+    // Note: `!` is disallowed by DATABASE_PASSWORD_REGEX
+    assert_eq!(err_code(&maria_create), "BAD_REQUEST");
+
+    let maria_create = trpc_mutation(
+        srv.addr,
+        "mariadb.create",
+        json!({
+            "name": "Maria Primary",
+            "databaseName": "maria_db",
+            "databaseUser": "maria_user",
+            "databasePassword": "ValidMariaPassword1@",
+            "rootPassword": "RootMariaPassword1@",
+            "description": "100% mariadb primary",
+            "environmentId": "env-a1"
+        }),
+        &owner_a_cookie,
+    )
+    .await;
+    let maria_data = ok_data(&maria_create);
+    let maria_id = maria_data["mariadbId"].as_str().unwrap().to_owned();
+    assert_eq!(maria_data["rootPassword"], "RootMariaPassword1@");
+    assert_eq!(maria_data["dockerImage"], "mariadb:11");
+
+    // Verify mariadb.one returns relations + mount
+    let maria_one = trpc_query(
+        srv.addr,
+        "mariadb.one",
+        json!({ "mariadbId": maria_id }),
+        &owner_a_cookie,
+    )
+    .await;
+    let maria_one_data = ok_data(&maria_one);
+    assert_eq!(maria_one_data["mounts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        maria_one_data["mounts"][0]["mountPath"],
+        "/var/lib/mysql"
+    );
+
+    // Update rootPassword via databaseRootPassword alias
+    let maria_upd = trpc_mutation(
+        srv.addr,
+        "mariadb.update",
+        json!({
+            "mariadbId": maria_id,
+            "databaseRootPassword": "NewRootMariaPassword2#"
+        }),
+        &owner_a_cookie,
+    )
+    .await;
+    assert_eq!(ok_data(&maria_upd), &json!(true));
+    let maria_after_upd = trpc_query(
+        srv.addr,
+        "mariadb.one",
+        json!({ "mariadbId": maria_id }),
+        &owner_a_cookie,
+    )
+    .await;
+    assert_eq!(
+        ok_data(&maria_after_upd)["rootPassword"],
+        "NewRootMariaPassword2#"
+    );
+
+    // saveEnvironment & changeStatus
+    assert_eq!(
+        ok_data(
+            &trpc_mutation(
+                srv.addr,
+                "mariadb.saveEnvironment",
+                json!({ "mariadbId": maria_id, "env": "MARIADB_AUTO_UPGRADE=1" }),
+                &owner_a_cookie
+            )
+            .await
+        ),
+        &json!(true)
+    );
+    assert_eq!(
+        ok_data(
+            &trpc_mutation(
+                srv.addr,
+                "mariadb.changeStatus",
+                json!({ "mariadbId": maria_id, "applicationStatus": "running" }),
+                &owner_a_cookie
+            )
+            .await
+        )["applicationStatus"],
+        "running"
+    );
+
+    // -----------------------------------------------------------------------
+    // 9. Mongo CRUD + replicaSets
+    // -----------------------------------------------------------------------
+    let mongo_create = trpc_mutation(
+        srv.addr,
+        "mongo.create",
+        json!({
+            "name": "Mongo RS",
+            "databaseUser": "mongo_admin",
+            "databasePassword": "ValidMongoPassword1@",
+            "replicaSets": true,
+            "description": "50_percent mongo replica",
+            "environmentId": "env-a1"
+        }),
+        &owner_a_cookie,
+    )
+    .await;
+    let mongo_data = ok_data(&mongo_create);
+    let mongo_id = mongo_data["mongoId"].as_str().unwrap().to_owned();
+    assert_eq!(mongo_data["replicaSets"], json!(true));
+    assert_eq!(mongo_data["dockerImage"], "mongo:8");
+
+    // Verify mongo.one has /data/db mount
+    let mongo_one = trpc_query(
+        srv.addr,
+        "mongo.one",
+        json!({ "mongoId": mongo_id }),
+        &owner_a_cookie,
+    )
+    .await;
+    let mongo_one_data = ok_data(&mongo_one);
+    assert_eq!(mongo_one_data["replicaSets"], json!(true));
+    assert_eq!(mongo_one_data["mounts"][0]["mountPath"], "/data/db");
+
+    // Toggle replicaSets via mongo.update
+    assert_eq!(
+        ok_data(
+            &trpc_mutation(
+                srv.addr,
+                "mongo.update",
+                json!({ "mongoId": mongo_id, "replicaSets": false }),
+                &owner_a_cookie
+            )
+            .await
+        ),
+        &json!(true)
+    );
+    let mongo_after_upd = trpc_query(
+        srv.addr,
+        "mongo.one",
+        json!({ "mongoId": mongo_id }),
+        &owner_a_cookie,
+    )
+    .await;
+    assert_eq!(ok_data(&mongo_after_upd)["replicaSets"], json!(false));
+
+    // saveEnvironment & changeStatus
+    assert_eq!(
+        ok_data(
+            &trpc_mutation(
+                srv.addr,
+                "mongo.saveEnvironment",
+                json!({ "mongoId": mongo_id, "env": "MONGO_LOG_LEVEL=1" }),
+                &owner_a_cookie
+            )
+            .await
+        ),
+        &json!(true)
+    );
+    assert_eq!(
+        ok_data(
+            &trpc_mutation(
+                srv.addr,
+                "mongo.changeStatus",
+                json!({ "mongoId": mongo_id, "applicationStatus": "done" }),
+                &owner_a_cookie
+            )
+            .await
+        )["applicationStatus"],
+        "done"
+    );
+
+    // -----------------------------------------------------------------------
+    // 10. Cross-org NOT_FOUND (including move) for MariaDB and Mongo
+    // -----------------------------------------------------------------------
+    assert_eq!(
+        err_code(&trpc_query(srv.addr, "mariadb.one", json!({ "mariadbId": maria_id }), &owner_b_cookie).await),
+        "NOT_FOUND"
+    );
+    assert_eq!(
+        err_code(&trpc_query(srv.addr, "mongo.one", json!({ "mongoId": mongo_id }), &owner_b_cookie).await),
+        "NOT_FOUND"
+    );
+    assert_eq!(
+        err_code(
+            &trpc_mutation(
+                srv.addr,
+                "mariadb.move",
+                json!({ "mariadbId": maria_id, "targetEnvironmentId": "env-b1" }),
+                &owner_a_cookie
+            )
+            .await
+        ),
+        "NOT_FOUND"
+    );
+    assert_eq!(
+        err_code(
+            &trpc_mutation(
+                srv.addr,
+                "mongo.move",
+                json!({ "mongoId": mongo_id, "targetEnvironmentId": "env-b1" }),
+                &owner_a_cookie
+            )
+            .await
+        ),
+        "NOT_FOUND"
+    );
+
+    // Same-org move succeeds
+    assert_eq!(
+        ok_data(
+            &trpc_mutation(
+                srv.addr,
+                "mariadb.move",
+                json!({ "mariadbId": maria_id, "targetEnvironmentId": "env-a2" }),
+                &owner_a_cookie
+            )
+            .await
+        )["environmentId"],
+        "env-a2"
+    );
+    assert_eq!(
+        ok_data(
+            &trpc_mutation(
+                srv.addr,
+                "mongo.move",
+                json!({ "mongoId": mongo_id, "targetEnvironmentId": "env-a2" }),
+                &owner_a_cookie
+            )
+            .await
+        )["environmentId"],
+        "env-a2"
+    );
+
+    // -----------------------------------------------------------------------
+    // 11. Member RBAC accessedServices + traefik label block
+    // -----------------------------------------------------------------------
+    let (member_maria_only_cookie, _) = seed_user_and_session(
+        &srv.services,
+        "user-a-mem-maria",
+        "mem-maria@example.com",
+        "org-a",
+        "member",
+        &["proj-a"],
+        &["env-a1", "env-a2"],
+        &[maria_id.as_str()],
+        true,
+    )
+    .await;
+
+    assert_eq!(
+        err_code(&trpc_query(srv.addr, "mariadb.one", json!({ "mariadbId": maria_id }), &member_no_svc_cookie).await),
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        err_code(&trpc_query(srv.addr, "mongo.one", json!({ "mongoId": mongo_id }), &member_no_svc_cookie).await),
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        ok_data(&trpc_query(srv.addr, "mariadb.one", json!({ "mariadbId": maria_id }), &member_maria_only_cookie).await)["mariadbId"],
+        maria_id
+    );
+    assert_eq!(
+        err_code(&trpc_query(srv.addr, "mongo.one", json!({ "mongoId": mongo_id }), &member_maria_only_cookie).await),
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        err_code(
+            &trpc_mutation(
+                srv.addr,
+                "mariadb.update",
+                json!({ "mariadbId": maria_id, "labelsSwarm": { "traefik.enable": "true" } }),
+                &member_maria_only_cookie
+            )
+            .await
+        ),
+        "FORBIDDEN"
+    );
+
+    // -----------------------------------------------------------------------
+    // 12. changePassword injection rejection for MariaDB and Mongo
+    // -----------------------------------------------------------------------
+    for bad_pw in ["bad'pass", r"bad\pass", "bad\npass", "bad$pass", "bad pass", "bad\"pass", ""] {
+        let r_maria = trpc_mutation(
+            srv.addr,
+            "mariadb.changePassword",
+            json!({ "mariadbId": maria_id, "password": bad_pw, "type": "root" }),
+            &owner_a_cookie,
+        )
+        .await;
+        assert_eq!(err_code(&r_maria), "BAD_REQUEST", "mariadb.changePassword should reject {bad_pw:?}");
+
+        let r_mongo = trpc_mutation(
+            srv.addr,
+            "mongo.changePassword",
+            json!({ "mongoId": mongo_id, "password": bad_pw }),
+            &owner_a_cookie,
+        )
+        .await;
+        assert_eq!(err_code(&r_mongo), "BAD_REQUEST", "mongo.changePassword should reject {bad_pw:?}");
+    }
+
+    // -----------------------------------------------------------------------
+    // 13. Search escaping + remove sensitive verification
+    // -----------------------------------------------------------------------
+    assert_eq!(
+        ok_data(&trpc_query(srv.addr, "mariadb.search", json!({ "q": "100%" }), &owner_a_cookie).await)["total"],
+        1
+    );
+    assert_eq!(
+        ok_data(&trpc_query(srv.addr, "mongo.search", json!({ "q": "50_percent" }), &owner_a_cookie).await)["total"],
+        1
+    );
+
+    assert_eq!(
+        err_code(&trpc_mutation(srv.addr, "mariadb.remove", json!({ "mariadbId": maria_id }), &owner_a_unverified_cookie).await),
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        err_code(&trpc_mutation(srv.addr, "mongo.remove", json!({ "mongoId": mongo_id }), &owner_a_unverified_cookie).await),
+        "FORBIDDEN"
+    );
+
+    assert_eq!(
+        ok_data(&trpc_mutation(srv.addr, "mariadb.remove", json!({ "mariadbId": maria_id }), &owner_a_cookie).await)["mariadbId"],
+        maria_id
+    );
+    assert_eq!(
+        ok_data(&trpc_mutation(srv.addr, "mongo.remove", json!({ "mongoId": mongo_id }), &owner_a_cookie).await)["mongoId"],
+        mongo_id
+    );
+
+    let maria_exists: Option<String> = sqlx::query_scalar(
+        r#"SELECT "mariadbId" FROM "mariadb" WHERE "mariadbId" = $1"#,
+    )
+    .bind(&maria_id)
+    .fetch_optional(&pool)
+    .await
+    .expect("check maria deleted");
+    assert!(maria_exists.is_none());
+
+    let mongo_exists: Option<String> = sqlx::query_scalar(
+        r#"SELECT "mongoId" FROM "mongo" WHERE "mongoId" = $1"#,
+    )
+    .bind(&mongo_id)
+    .fetch_optional(&pool)
+    .await
+    .expect("check mongo deleted");
+    assert!(mongo_exists.is_none());
+
     srv.handle.abort();
     teardown_temp_db(&admin_url, &db_name, pool).await;
 }
