@@ -2387,6 +2387,9 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     "enabled": app.replicas >= 2,
                     "replicas": app.replicas,
                     "readyReplicas": 0,
+                    "workersOnly": false,
+                    "canEnable": false,
+                    "checks": [],
                 }))
             }
         });
@@ -2413,6 +2416,12 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     "applicationId": app.application_id,
                     "desiredReplicas": app.replicas,
                     "replicas": [],
+                    "tasks": [],
+                    "health": {
+                        "running": 0,
+                        "total": app.replicas,
+                        "healthy": false,
+                    },
                 }))
             }
         });
