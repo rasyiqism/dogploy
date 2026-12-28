@@ -812,7 +812,7 @@ fn register_slack(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 .send()
                 .await
                 .map_err(|err| {
-                    tracing::warn!(error = %err, "Slack test notification request failed");
+                    tracing::warn!(error = %err.without_url(), "Slack test notification request failed");
                     TrpcError::bad_request("Failed to send Slack notification")
                 })?;
             if !resp.status().is_success() {
@@ -1000,7 +1000,7 @@ fn register_discord(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 .send()
                 .await
                 .map_err(|err| {
-                    tracing::warn!(error = %err, "Discord test notification request failed");
+                    tracing::warn!(error = %err.without_url(), "Discord test notification request failed");
                     TrpcError::bad_request("Failed to send Discord notification")
                 })?;
             if !resp.status().is_success() {
@@ -1179,10 +1179,11 @@ fn register_telegram(router: &mut TrpcRouter, services: Arc<AppServices>) {
             let req: TestTelegramInput = parse_input(input)?;
             let bot_token = validate_non_empty_field("botToken", &req.bot_token)?;
             let chat_id = validate_non_empty_field("chatId", &req.chat_id)?;
-            if bot_token
-                .bytes()
-                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'/' || b == b'?')
-            {
+            if bot_token.bytes().any(|b| {
+                b.is_ascii_control()
+                    || b.is_ascii_whitespace()
+                    || matches!(b, b'/' | b'?' | b'#' | b'\\')
+            }) {
                 return Err(TrpcError::bad_request("Invalid botToken format"));
             }
             if let Some(tid) = req.message_thread_id.as_deref() {
@@ -1207,7 +1208,7 @@ fn register_telegram(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 .send()
                 .await
                 .map_err(|err| {
-                    tracing::warn!(error = %err, "Telegram test notification request failed");
+                    tracing::warn!(error = %err.without_url(), "Telegram test notification request failed");
                     TrpcError::bad_request("Failed to send Telegram notification")
                 })?;
             if !resp.status().is_success() {
@@ -1408,7 +1409,7 @@ fn register_gotify(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 .send()
                 .await
                 .map_err(|err| {
-                    tracing::warn!(error = %err, "Gotify test notification request failed");
+                    tracing::warn!(error = %err.without_url(), "Gotify test notification request failed");
                     TrpcError::bad_request("Failed to send Gotify notification")
                 })?;
             if !resp.status().is_success() {
@@ -1615,7 +1616,7 @@ fn register_ntfy(router: &mut TrpcRouter, services: Arc<AppServices>) {
             }
 
             let resp = builder.send().await.map_err(|err| {
-                tracing::warn!(error = %err, "Ntfy test notification request failed");
+                tracing::warn!(error = %err.without_url(), "Ntfy test notification request failed");
                 TrpcError::bad_request("Failed to send ntfy notification")
             })?;
             if !resp.status().is_success() {
@@ -1827,7 +1828,7 @@ fn register_pushover(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 .send()
                 .await
                 .map_err(|err| {
-                    tracing::warn!(error = %err, "Pushover test notification request failed");
+                    tracing::warn!(error = %err.without_url(), "Pushover test notification request failed");
                     TrpcError::bad_request("Failed to send Pushover notification")
                 })?;
             if !resp.status().is_success() {
