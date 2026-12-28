@@ -2,6 +2,9 @@
 
 A lightweight, **Dokploy-compatible** self-hosted PaaS control plane rewritten in **Rust** (`axum` + `sqlx` + `bollard` + `russh`) with **zero Node.js runtime**, **zero Redis**, and **PostgreSQL 16** schema compatibility with upstream [Dokploy](https://github.com/Dokploy/dokploy) `v0.32.0`.
 
+> [!WARNING]
+> **Active Development:** `dogploy` is still under active development. Features, configuration, and UI details are evolving rapidly — expect rough edges and always test thoroughly (and back up your data & `ENCRYPTION_KEY`) before running critical production workloads.
+
 > **Current status:** **667 / 669 OSS procedures** ported across **58 / 58 OSS routers** (`0` proprietary leaks). The remaining 2 procedures (`settings.updateEnforceSSO` and `settings.updateRemoteServersOnly`) are excluded `enterpriseProcedure` endpoints and return `501 NOT_IMPLEMENTED`.
 
 ---
@@ -35,14 +38,14 @@ A lightweight, **Dokploy-compatible** self-hosted PaaS control plane rewritten i
 
 ### Honest `501 NOT_IMPLEMENTED` / Excluded Scope
 - **Excluded proprietary/enterprise features:** All 9 `/proprietary` routers (`audit-log`, `cloud-server`, `custom-role`, `forward-auth`, `license-key`, `resource-limit-profile`, `scim`, `sso`, `whitelabeling`), `stripe` / `IS_CLOUD` billing, `settings.updateEnforceSSO`, and `settings.updateRemoteServersOnly`.
-- **Unimplemented runtime ops (return honest `501`, never fake success):** `server.setupWithLogs`, `ai.deploy`, `telemetryProvider.deployOnServer`, `transfer.start`, `compose.{templates,getTags,deployTemplate}`, `settings.{toggleDashboard,updateTraefikPorts,fixCertificateConflicts,pullUpdateImage}`, and live container ops in `sandbox`.
+- **Unimplemented runtime ops (return honest `501`, never fake success):** `server.setupWithLogs`, `ai.deploy`, `telemetryProvider.deployOnServer`, `transfer.start`, `settings.{toggleDashboard,updateTraefikPorts,fixCertificateConflicts,pullUpdateImage}`, and live container ops in `sandbox`.
 
 ---
 
 ## Requirements
 
 - **Rust** (stable toolchain)
-- **Node.js + npm** (build-time only for `web/dist/`, **not** needed at runtime)
+- **Bun** (build-time only for `web/dist/`, **not** needed at runtime)
 - **PostgreSQL 16**
 - **Docker** with single-node Swarm initialized on each managed host (`docker swarm init --advertise-addr 127.0.0.1` for standalone VPS/local testing)
 
@@ -53,7 +56,7 @@ A lightweight, **Dokploy-compatible** self-hosted PaaS control plane rewritten i
 ### 1. Build the static UI and Rust binary
 
 ```bash
-cd web && npm ci && npm run build && cd ..
+cd web && bun install --frozen-lockfile --ignore-scripts && bun run build && cd ..
 cargo build --release -p dogploy-server
 ```
 
@@ -183,6 +186,15 @@ python3 scripts/parity-check.py \
 - [API Coverage](docs/api-coverage.md) — `667 / 669` OSS parity, exclusions, REST webhooks, WebSockets
 - [Development Guide](docs/development.md) — build, lint, PostgreSQL 16 tests, parity check
 - [Benchmarks](docs/benchmarks/phase-1a-baseline.md) — binary size and idle `VmRSS` measurements
+
+## Respect & Acknowledgments
+
+`dogploy` exists out of deep respect and gratitude for **[Dokploy](https://github.com/Dokploy/dokploy)**, its maintainers, and its community contributors. Dokploy set the bar for clean, self-hosted PaaS workflows, and this project is simply an independent community experiment to explore running those familiar open-source workflows on a lightweight Rust control plane.
+
+- `dogploy` is **not** affiliated with, sponsored by, or endorsed by Dokploy.
+- All proprietary/enterprise features (`/proprietary`, SaaS billing, SSO, whitelabeling, license management) are **intentionally excluded** to respect Dokploy's licensing and business model.
+- If you want the official, battle-tested platform — or want to support the original creators — please star, contribute to, or sponsor [Dokploy/dokploy](https://github.com/Dokploy/dokploy).
+- Community templates mirrored on the [`templates`](https://github.com/rasyiqism/dogploy/tree/templates) branch are attributed to [Dokploy/templates](https://github.com/Dokploy/templates) (MIT License).
 
 ## License & Attribution
 
