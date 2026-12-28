@@ -1433,6 +1433,103 @@ async fn redis_and_libsql_crud_rbac_and_security() {
     .await;
     assert_eq!(err_code(&replica_with_grpc), "BAD_REQUEST");
 
+    // Regression: libsql.update must also enforce merged port & replica invariants.
+    let upd_dup_ports = trpc_mutation(
+        srv.addr,
+        "libsql.update",
+        json!({
+            "libsqlId": ls_id,
+            "externalPort": 18081,
+            "externalGRPCPort": 18081
+        }),
+        &owner_a_cookie,
+    )
+    .await;
+    assert_eq!(err_code(&upd_dup_ports), "BAD_REQUEST");
+
+    let upd_replica_with_grpc = trpc_mutation(
+        srv.addr,
+        "libsql.update",
+        json!({
+            "libsqlId": ls_id,
+            "sqldNode": "replica",
+            "externalGRPCPort": 15001
+        }),
+        &owner_a_cookie,
+    )
+    .await;
+    assert_eq!(err_code(&upd_replica_with_grpc), "BAD_REQUEST");
+
+    // Set gRPC port on primary, then ensure switching to replica without clearing gRPC is rejected.
+    assert_eq!(
+        ok_data(
+            &trpc_mutation(
+                srv.addr,
+                "libsql.update",
+                json!({
+                    "libsqlId": ls_id,
+                    "externalGRPCPort": 15002
+                }),
+                &owner_a_cookie,
+            )
+            .await
+        ),
+        &json!(true)
+    );
+    let upd_switch_to_replica = trpc_mutation(
+        srv.addr,
+        "libsql.update",
+        json!({
+            "libsqlId": ls_id,
+            "sqldNode": "replica"
+        }),
+        &owner_a_cookie,
+    )
+    .await;
+    assert_eq!(err_code(&upd_switch_to_replica), "BAD_REQUEST");
+
+    // Duplicate against existing persisted externalGRPCPort is also rejected.
+    let upd_dup_existing = trpc_mutation(
+        srv.addr,
+        "libsql.update",
+        json!({
+            "libsqlId": ls_id,
+            "externalAdminPort": 15002
+        }),
+        &owner_a_cookie,
+    )
+    .await;
+    assert_eq!(err_code(&upd_dup_existing), "BAD_REQUEST");
+
+    // Clearing gRPC port while switching to replica succeeds, then re-adding gRPC is rejected.
+    assert_eq!(
+        ok_data(
+            &trpc_mutation(
+                srv.addr,
+                "libsql.update",
+                json!({
+                    "libsqlId": ls_id,
+                    "sqldNode": "replica",
+                    "externalGRPCPort": null
+                }),
+                &owner_a_cookie,
+            )
+            .await
+        ),
+        &json!(true)
+    );
+    let upd_grpc_on_replica = trpc_mutation(
+        srv.addr,
+        "libsql.update",
+        json!({
+            "libsqlId": ls_id,
+            "externalGRPCPort": 15003
+        }),
+        &owner_a_cookie,
+    )
+    .await;
+    assert_eq!(err_code(&upd_grpc_on_replica), "BAD_REQUEST");
+
     // -----------------------------------------------------------------------
     // 4. Cross-org NOT_FOUND (including move target env)
     // -----------------------------------------------------------------------

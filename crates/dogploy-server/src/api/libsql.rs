@@ -1194,15 +1194,34 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 if let Some(Some(ref url)) = req.sqld_primary_url {
                     validate_sqld_primary_url(url)?;
                 }
-                if let Some(Some(p)) = req.external_port {
-                    validate_port(p)?;
+
+                // Merge incoming node/port fields with the existing row so all
+                // invariants hold on the resulting state (not just per-field).
+                let current_node: String = current.get("sqldNode");
+                let current_http: Option<i32> = current.get("externalPort");
+                let current_grpc: Option<i32> = current.get("externalGRPCPort");
+                let current_admin: Option<i32> = current.get("externalAdminPort");
+
+                let eff_sqld_node = req.sqld_node.as_deref().unwrap_or(current_node.as_str());
+                let eff_http = match req.external_port {
+                    Some(v) => v,
+                    None => current_http,
+                };
+                let eff_grpc = match req.external_grpc_port {
+                    Some(v) => v,
+                    None => current_grpc,
+                };
+                let eff_admin = match req.external_admin_port {
+                    Some(v) => v,
+                    None => current_admin,
+                };
+
+                if eff_sqld_node == "replica" && eff_grpc.is_some() {
+                    return Err(TrpcError::bad_request(
+                        "externalGRPCPort cannot be set when sqldNode is 'replica'",
+                    ));
                 }
-                if let Some(Some(p)) = req.external_grpc_port {
-                    validate_port(p)?;
-                }
-                if let Some(Some(p)) = req.external_admin_port {
-                    validate_port(p)?;
-                }
+                validate_libsql_ports(eff_http, eff_grpc, eff_admin)?;
 
                 let mut qb = QueryBuilder::<Postgres>::new(r#"UPDATE "libsql" SET "#);
                 let mut sep = qb.separated(", ");

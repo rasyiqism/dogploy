@@ -807,7 +807,16 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 .await?;
                 if let Some(p) = req.external_port {
                     let port = validate_port(p)?;
-                    check_db_port_available(&s, port, svc.server_id.as_deref()).await?;
+                    let current_port: Option<i32> =
+                        sqlx::query_scalar(r#"SELECT "externalPort" FROM "redis" WHERE "redisId" = $1"#)
+                            .bind(&req.redis_id)
+                            .fetch_optional(&s.pool)
+                            .await
+                            .map_err(map_db_err)?
+                            .flatten();
+                    if current_port != Some(i32::from(port)) {
+                        check_db_port_available(&s, port, svc.server_id.as_deref()).await?;
+                    }
                 }
                 sqlx::query(r#"UPDATE "redis" SET "externalPort" = $1 WHERE "redisId" = $2"#)
                     .bind(req.external_port)
