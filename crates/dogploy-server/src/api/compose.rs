@@ -2961,6 +2961,119 @@ async fn fetch_template_bundle(
     Ok((compose_file, template_toml, logo_data_url))
 }
 
+fn expand_template_expr(expr: &str, app_name: &str, server_ip: &str) -> Option<String> {
+    use base64::Engine as _;
+    use rand::RngCore as _;
+
+    let (kind, arg) = match expr.split_once(':') {
+        Some((k, a)) => (k.trim(), Some(a.trim())),
+        None => (expr.trim(), None),
+    };
+    let parse_len = |default: usize| -> usize {
+        arg.and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(default)
+            .clamp(1, 512)
+    };
+    let mut rng = rand::thread_rng();
+
+    match kind {
+        "domain" => Some(format!(
+            "{app_name}-{}.traefik.me",
+            server_ip.replace('.', "-")
+        )),
+        "password" => {
+            const ALPHABET: &[u8] =
+                b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+            let len = parse_len(32);
+            let mut out = String::with_capacity(len);
+            let mut buf = [0u8; 1];
+            for _ in 0..len {
+                rng.fill_bytes(&mut buf);
+                out.push(ALPHABET[(buf[0] as usize) % ALPHABET.len()] as char);
+            }
+            Some(out)
+        }
+        "base64" => {
+            let nbytes = parse_len(32);
+            let mut buf = vec![0u8; nbytes];
+            rng.fill_bytes(&mut buf);
+            Some(base64::engine::general_purpose::STANDARD.encode(buf))
+        }
+        "hash" => {
+            let len = parse_len(32);
+            let nbytes = len.div_ceil(2);
+            let mut buf = vec![0u8; nbytes];
+            rng.fill_bytes(&mut buf);
+            let mut h = hex::encode(buf);
+            h.truncate(len);
+            Some(h)
+        }
+        "jwt" => {
+            let nbytes = parse_len(48);
+            let mut buf = vec![0u8; nbytes];
+            rng.fill_bytes(&mut buf);
+            Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf))
+        }
+        "uuid" => {
+            let mut buf = [0u8; 16];
+            rng.fill_bytes(&mut buf);
+            buf[6] = (buf[6] & 0x0f) | 0x40;
+            buf[8] = (buf[8] & 0x3f) | 0x80;
+            Some(format!(
+                "{}-{}-{}-{}-{}",
+                hex::encode(&buf[0..4]),
+                hex::encode(&buf[4..6]),
+                hex::encode(&buf[6..8]),
+                hex::encode(&buf[8..10]),
+                hex::encode(&buf[10..16]),
+            ))
+        }
+        "username" => {
+            let mut buf = [0u8; 4];
+            rng.fill_bytes(&mut buf);
+            Some(format!("user_{}", hex::encode(buf)))
+        }
+        "email" => Some(format!(
+            "admin@{app_name}-{}.traefik.me",
+            server_ip.replace('.', "-")
+        )),
+        "randomPort" => {
+            let mut buf = [0u8; 2];
+            rng.fill_bytes(&mut buf);
+            let port = 10000 + (u16::from_le_bytes(buf) as usize % 50000);
+            Some(port.to_string())
+        }
+        "timestamps" => Some(chrono::Utc::now().timestamp().to_string()),
+        _ => None,
+    }
+}
+
+fn replace_template_placeholders<F>(input: &str, mut resolve: F) -> String
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 2..];
+        if let Some(end) = after_start.find('}') {
+            let expr = &after_start[..end];
+            if let Some(val) = resolve(expr) {
+                out.push_str(&val);
+            } else {
+                out.push_str(&rest[start..start + 2 + end + 1]);
+            }
+            rest = &after_start[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn extract_template_env_lines(toml: &str, app_name: &str, server_ip: &str) -> String {
     let mut vars: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     vars.insert("APP_NAME".to_owned(), app_name.to_owned());
@@ -2996,15 +3109,12 @@ fn extract_template_env_lines(toml: &str, app_name: &str, server_ip: &str) -> St
         if section == "variables" {
             if let Some((k, v)) = line.split_once('=') {
                 let key = k.trim();
-                let mut val = v.trim().trim_matches('"').trim_matches('\'').to_owned();
-                if val.contains("${domain}") {
-                    val = val.replace(
-                        "${domain}",
-                        &format!("{app_name}-{}.traefik.me", server_ip.replace('.', "-")),
-                    );
-                }
-                if !key.is_empty() && !val.starts_with("${") {
-                    vars.insert(key.to_owned(), val);
+                let raw_val = v.trim().trim_matches('"').trim_matches('\'');
+                if !key.is_empty() {
+                    let expanded = replace_template_placeholders(raw_val, |expr| {
+                        expand_template_expr(expr, app_name, server_ip)
+                    });
+                    vars.insert(key.to_owned(), expanded);
                 }
             }
         } else if section == "config" && line.starts_with("env") {
@@ -3024,12 +3134,36 @@ fn extract_template_env_lines(toml: &str, app_name: &str, server_ip: &str) -> St
         }
     }
 
+    // Second pass: resolve cross-references between [variables] (e.g. api_domain = "api.${main_domain}").
+    let var_keys: Vec<String> = vars.keys().cloned().collect();
+    for _ in 0..3 {
+        let snapshot = vars.clone();
+        let mut changed = false;
+        for key in &var_keys {
+            if let Some(current) = vars.get(key).cloned() {
+                if current.contains("${") {
+                    let next = replace_template_placeholders(&current, |expr| {
+                        snapshot.get(expr.trim()).cloned()
+                    });
+                    if next != current {
+                        vars.insert(key.clone(), next);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
     let mut out = Vec::new();
     for line in env_lines {
-        let mut resolved = line;
-        for (k, v) in &vars {
-            resolved = resolved.replace(&format!("${{{k}}}"), v);
-        }
+        let resolved = replace_template_placeholders(&line, |expr| {
+            vars.get(expr.trim())
+                .cloned()
+                .or_else(|| expand_template_expr(expr, app_name, server_ip))
+        });
         out.push(resolved);
     }
     out.join("\n")
@@ -3211,4 +3345,48 @@ async fn enrich_compose_relations(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod template_env_tests {
+    use super::extract_template_env_lines;
+
+    #[test]
+    fn expands_9router_variables_and_cross_references() {
+        let toml = r#"
+[variables]
+main_domain = "${domain}"
+api_domain = "api.${main_domain}"
+jwt_secret = "${password:64}"
+initial_password = "${password:32}"
+api_key_secret = "${base64:24}"
+machine_id_salt = "${hash:16}"
+instance_id = "${uuid}"
+
+[config]
+env = [
+  "ROUTER_HOST=${main_domain}",
+  "API_HOST=${api_domain}",
+  "JWT_SECRET=${jwt_secret}",
+  "INITIAL_PASSWORD=${initial_password}",
+  "API_KEY_SECRET=${api_key_secret}",
+  "MACHINE_ID_SALT=${machine_id_salt}",
+  "INSTANCE_ID=${instance_id}",
+]
+"#;
+        let out = extract_template_env_lines(toml, "my-9router", "127.0.0.1");
+        let map: std::collections::BTreeMap<&str, &str> = out
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .collect();
+
+        assert_eq!(map.get("ROUTER_HOST"), Some(&"my-9router-127-0-0-1.traefik.me"));
+        assert_eq!(map.get("API_HOST"), Some(&"api.my-9router-127-0-0-1.traefik.me"));
+        assert_eq!(map["JWT_SECRET"].len(), 64);
+        assert_eq!(map["INITIAL_PASSWORD"].len(), 32);
+        assert_eq!(map["API_KEY_SECRET"].len(), 32);
+        assert_eq!(map["MACHINE_ID_SALT"].len(), 16);
+        assert_eq!(map["INSTANCE_ID"].len(), 36);
+        assert!(!out.contains("${"));
+    }
 }
