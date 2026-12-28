@@ -1431,3 +1431,447 @@ async fn telemetry_provider_crud_encryption_ssrf_rbac_and_mock_http() {
     server.handle.abort();
     teardown_temp_db(&admin_url, &db_name, pool).await;
 }
+
+#[tokio::test]
+async fn ownership_transfer_lifecycle_rbac_and_atomic_swap() {
+    let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping ownership_transfer test: TEST_DATABASE_URL not set");
+        return;
+    };
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let server = spawn_server(pool.clone()).await;
+
+    let owner = seed_user_and_org(&pool, "ot_owner", "owner", None, true).await;
+    let owner_id = "usr_ot_owner";
+    let unverified_owner =
+        seed_user_and_org(&pool, "ot_unv", "owner", Some(&owner.org_id), false).await;
+    let unverified_owner_id = "usr_ot_unv";
+    let admin = seed_user_and_org(&pool, "ot_admin", "admin", Some(&owner.org_id), true).await;
+    let admin_id = "usr_ot_admin";
+    let outsider = seed_user_and_org(&pool, "ot_out", "owner", None, true).await;
+    let outsider_id = "usr_ot_out";
+
+    // Pin instanceOwnerId to `owner`.
+    let now = Utc::now().naive_utc();
+    sqlx::query(
+        r#"INSERT INTO "webServerSettings" ("id", "instanceOwnerId", "created_at", "updated_at")
+           VALUES ('wss_ot', $1, $2, $2)"#,
+    )
+    .bind(owner_id)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 1. status for owner vs non-owner
+    let (st, body) = trpc_query(server.addr, "ownershipTransfer.status", &owner.cookie, None).await;
+    assert_eq!(st, 200, "status owner: {body}");
+    assert_eq!(trpc_data(&body)["isInstanceOwner"], true);
+    assert!(trpc_data(&body)["pending"].is_null());
+
+    let (st, body) = trpc_query(server.addr, "ownershipTransfer.status", &admin.cookie, None).await;
+    assert_eq!(st, 200, "status admin: {body}");
+    assert_eq!(trpc_data(&body)["isInstanceOwner"], false);
+
+    // 2. recipients: owner gets same-org admin, non-owner gets FORBIDDEN
+    let (st, body) =
+        trpc_query(server.addr, "ownershipTransfer.recipients", &owner.cookie, None).await;
+    assert_eq!(st, 200, "recipients owner: {body}");
+    let recips = trpc_data(&body).as_array().unwrap();
+    assert!(recips.iter().any(|r| r["id"] == admin_id));
+    assert!(!recips.iter().any(|r| r["id"] == outsider_id));
+
+    let (st, _) =
+        trpc_query(server.addr, "ownershipTransfer.recipients", &admin.cookie, None).await;
+    assert_eq!(st, 403, "non-owner recipients forbidden");
+
+    // 3. create rejects non-owner, cross-org recipient, wrong password, unverified sensitive action
+    let (st, _) = trpc_mutate(
+        server.addr,
+        "ownershipTransfer.create",
+        &admin.cookie,
+        json!({ "email": "ot_admin@example.com", "password": "TestPassword123!" }),
+    )
+    .await;
+    assert_eq!(st, 403, "non-owner create forbidden");
+
+    // Make unverified_owner not instance owner -> also 403; swap instanceOwnerId briefly to test sensitive verification
+    sqlx::query(r#"UPDATE "webServerSettings" SET "instanceOwnerId" = $1 WHERE "id" = 'wss_ot'"#)
+        .bind(unverified_owner_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (st, _) = trpc_mutate(
+        server.addr,
+        "ownershipTransfer.create",
+        &unverified_owner.cookie,
+        json!({ "email": "ot_admin@example.com", "password": "TestPassword123!" }),
+    )
+    .await;
+    assert_eq!(st, 403, "unverified create forbidden");
+    sqlx::query(r#"UPDATE "webServerSettings" SET "instanceOwnerId" = $1 WHERE "id" = 'wss_ot'"#)
+        .bind(owner_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (st, _) = trpc_mutate(
+        server.addr,
+        "ownershipTransfer.create",
+        &owner.cookie,
+        json!({ "email": "ot_out@example.com", "password": "TestPassword123!" }),
+    )
+    .await;
+    assert_eq!(st, 400, "cross-org recipient rejected");
+
+    let (st, _) = trpc_mutate(
+        server.addr,
+        "ownershipTransfer.create",
+        &owner.cookie,
+        json!({ "email": "ot_admin@example.com", "password": "WrongPassword!" }),
+    )
+    .await;
+    assert_eq!(st, 400, "wrong password rejected");
+
+    // 4. create succeeds
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "ownershipTransfer.create",
+        &owner.cookie,
+        json!({ "email": "ot_admin@example.com", "password": "TestPassword123!" }),
+    )
+    .await;
+    assert_eq!(st, 200, "create: {body}");
+    assert_eq!(trpc_data(&body)["toUser"]["id"], admin_id);
+
+    // 5. incoming visible to target, null to outsider
+    let (st, body) =
+        trpc_query(server.addr, "ownershipTransfer.incoming", &admin.cookie, None).await;
+    assert_eq!(st, 200, "incoming admin: {body}");
+    assert_eq!(trpc_data(&body)["fromUser"]["id"], owner_id);
+
+    let (st, body) =
+        trpc_query(server.addr, "ownershipTransfer.incoming", &outsider.cookie, None).await;
+    assert_eq!(st, 200, "incoming outsider: {body}");
+    assert!(trpc_data(&body).is_null());
+
+    // 6. decline by non-target returns NOT_FOUND, decline by target clears it
+    let (st, _) = trpc_mutate(
+        server.addr,
+        "ownershipTransfer.decline",
+        &outsider.cookie,
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 404, "outsider decline must be NOT_FOUND");
+
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "ownershipTransfer.decline",
+        &admin.cookie,
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 200, "decline: {body}");
+    assert_eq!(trpc_data(&body), true);
+
+    // 7. Re-create + cancel by owner
+    let (st, _) = trpc_mutate(
+        server.addr,
+        "ownershipTransfer.create",
+        &owner.cookie,
+        json!({ "email": "ot_admin@example.com", "password": "TestPassword123!" }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "ownershipTransfer.cancel",
+        &owner.cookie,
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 200, "cancel: {body}");
+    assert_eq!(trpc_data(&body), true);
+
+    // 8. Re-create + accept (atomic role swap verified in DB)
+    let (st, _) = trpc_mutate(
+        server.addr,
+        "ownershipTransfer.create",
+        &owner.cookie,
+        json!({ "email": "ot_admin@example.com", "password": "TestPassword123!" }),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // Non-target accept rejected
+    let (st, _) = trpc_mutate(
+        server.addr,
+        "ownershipTransfer.accept",
+        &outsider.cookie,
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 403, "outsider accept forbidden");
+
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "ownershipTransfer.accept",
+        &admin.cookie,
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 200, "accept: {body}");
+    assert_eq!(trpc_data(&body)["organizationsTransferred"], 1);
+
+    let new_org_owner: String =
+        sqlx::query_scalar(r#"SELECT "owner_id" FROM "organization" WHERE "id" = $1"#)
+            .bind(&owner.org_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(new_org_owner, admin_id);
+
+    let old_owner_role: String = sqlx::query_scalar(
+        r#"SELECT "role" FROM "member" WHERE "organization_id" = $1 AND "user_id" = $2"#,
+    )
+    .bind(&owner.org_id)
+    .bind(owner_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(old_owner_role, "admin");
+
+    let new_owner_role: String = sqlx::query_scalar(
+        r#"SELECT "role" FROM "member" WHERE "organization_id" = $1 AND "user_id" = $2"#,
+    )
+    .bind(&owner.org_id)
+    .bind(admin_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(new_owner_role, "owner");
+
+    server.handle.abort();
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}
+
+#[tokio::test]
+async fn project_export_import_roundtrip_rbac_and_validation() {
+    let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping project_export_import test: TEST_DATABASE_URL not set");
+        return;
+    };
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let server = spawn_server(pool.clone()).await;
+
+    let owner_a = seed_user_and_org(&pool, "pei_oa", "owner", None, true).await;
+    let owner_a_id = "usr_pei_oa";
+    let member_a =
+        seed_user_and_org(&pool, "pei_ma", "member", Some(&owner_a.org_id), true).await;
+    let owner_b = seed_user_and_org(&pool, "pei_ob", "owner", None, true).await;
+
+    let now_str = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"INSERT INTO "project" ("projectId", "name", "description", "createdAt", "organizationId", "assignedTo")
+           VALUES ('proj_pei_a', 'Exported App', 'Roundtrip desc', $1, $2, $3)"#,
+    )
+    .bind(&now_str)
+    .bind(&owner_a.org_id)
+    .bind(owner_a_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"INSERT INTO "environment" ("environmentId", "name", "isDefault", "createdAt", "projectId", "assignedTo")
+           VALUES ('env_pei_a', 'production', true, $1, 'proj_pei_a', $2)"#,
+    )
+    .bind(&now_str)
+    .bind(owner_a_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"INSERT INTO "application" ("applicationId", "name", "appName", "sourceType", "buildType", "dockerImage", "createdAt", "environmentId", "assignedTo")
+           VALUES ('app_pei_a', 'Web', 'web-pei', 'docker'::"sourceType", 'nixpacks'::"buildType", 'nginx:alpine', $1, 'env_pei_a', $2)"#,
+    )
+    .bind(&now_str)
+    .bind(owner_a_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let passphrase = "StrongBundlePassphrase123!";
+
+    // 1. Member FORBIDDEN on export
+    let (st, _) = trpc_mutate(
+        server.addr,
+        "projectExportImport.export",
+        &member_a.cookie,
+        json!({ "projectId": "proj_pei_a", "passphrase": passphrase }),
+    )
+    .await;
+    assert_eq!(st, 403, "member export forbidden");
+
+    // 2. Cross-org NOT_FOUND on export
+    let (st, _) = trpc_mutate(
+        server.addr,
+        "projectExportImport.export",
+        &owner_b.cookie,
+        json!({ "projectId": "proj_pei_a", "passphrase": passphrase }),
+    )
+    .await;
+    assert_eq!(st, 404, "cross-org export must be NOT_FOUND");
+
+    // 3. Export succeeds
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "projectExportImport.export",
+        &owner_a.cookie,
+        json!({ "projectId": "proj_pei_a", "passphrase": passphrase }),
+    )
+    .await;
+    assert_eq!(st, 200, "export: {body}");
+    let bundle = trpc_data(&body)["content"].as_str().unwrap().to_owned();
+    assert!(trpc_data(&body)["filename"].as_str().unwrap().ends_with(".dokploy"));
+
+    // 4. Rejects wrong passphrase / invalid bundle
+    let (st, _) = trpc_mutate(
+        server.addr,
+        "projectExportImport.importPreview",
+        &owner_b.cookie,
+        json!({ "bundle": &bundle, "passphrase": "WrongPassphrase999!" }),
+    )
+    .await;
+    assert_eq!(st, 400, "wrong passphrase rejected");
+
+    let (st, _) = trpc_mutate(
+        server.addr,
+        "projectExportImport.import",
+        &owner_b.cookie,
+        json!({ "bundle": "not-json", "passphrase": passphrase }),
+    )
+    .await;
+    assert_eq!(st, 400, "invalid bundle rejected");
+
+    // 5. importPreview succeeds in target org B
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "projectExportImport.importPreview",
+        &owner_b.cookie,
+        json!({ "bundle": &bundle, "passphrase": passphrase }),
+    )
+    .await;
+    assert_eq!(st, 200, "importPreview: {body}");
+    assert_eq!(trpc_data(&body)["projectName"], "Exported App");
+    assert_eq!(
+        trpc_data(&body)["environments"][0]["services"][0]["name"],
+        "Web"
+    );
+
+    // 6. import into org B creates fresh IDs
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "projectExportImport.import",
+        &owner_b.cookie,
+        json!({ "bundle": &bundle, "passphrase": passphrase }),
+    )
+    .await;
+    assert_eq!(st, 200, "import: {body}");
+    let imported_project_id = trpc_data(&body)["projectId"].as_str().unwrap().to_owned();
+    assert_ne!(imported_project_id, "proj_pei_a");
+    assert_eq!(trpc_data(&body)["environmentsCreated"], 1);
+    assert_eq!(trpc_data(&body)["servicesCreated"], 1);
+
+    let imported_org: String =
+        sqlx::query_scalar(r#"SELECT "organizationId" FROM "project" WHERE "projectId" = $1"#)
+            .bind(&imported_project_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(imported_org, owner_b.org_id);
+
+    server.handle.abort();
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}
+
+#[tokio::test]
+async fn transfer_start_rbac_scoping_and_not_implemented() {
+    let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping transfer_start test: TEST_DATABASE_URL not set");
+        return;
+    };
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let server = spawn_server(pool.clone()).await;
+
+    let owner_a = seed_user_and_org(&pool, "tr_oa", "owner", None, true).await;
+    let owner_a_id = "usr_tr_oa";
+    let member_a =
+        seed_user_and_org(&pool, "tr_ma", "member", Some(&owner_a.org_id), true).await;
+    let owner_b = seed_user_and_org(&pool, "tr_ob", "owner", None, true).await;
+
+    let now_str = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"INSERT INTO "project" ("projectId", "name", "createdAt", "organizationId", "assignedTo")
+           VALUES ('proj_tr_a', 'Transfer Proj', $1, $2, $3)"#,
+    )
+    .bind(&now_str)
+    .bind(&owner_a.org_id)
+    .bind(owner_a_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO "environment" ("environmentId", "name", "isDefault", "createdAt", "projectId", "assignedTo")
+           VALUES ('env_tr_a', 'production', true, $1, 'proj_tr_a', $2)"#,
+    )
+    .bind(&now_str)
+    .bind(owner_a_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO "application" ("applicationId", "name", "appName", "sourceType", "buildType", "createdAt", "environmentId", "assignedTo")
+           VALUES ('app_tr_a', 'Svc', 'svc-tr', 'docker'::"sourceType", 'nixpacks'::"buildType", $1, 'env_tr_a', $2)"#,
+    )
+    .bind(&now_str)
+    .bind(owner_a_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 1. Member FORBIDDEN
+    let (st, _) = trpc_mutate(
+        server.addr,
+        "transfer.start",
+        &member_a.cookie,
+        json!({ "serviceId": "app_tr_a", "serviceType": "application" }),
+    )
+    .await;
+    assert_eq!(st, 403, "member transfer forbidden");
+
+    // 2. Cross-org NOT_FOUND
+    let (st, _) = trpc_mutate(
+        server.addr,
+        "transfer.start",
+        &owner_b.cookie,
+        json!({ "serviceId": "app_tr_a", "serviceType": "application" }),
+    )
+    .await;
+    assert_eq!(st, 404, "cross-org transfer must be NOT_FOUND");
+
+    // 3. Authorized owner gets honest NOT_IMPLEMENTED
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "transfer.start",
+        &owner_a.cookie,
+        json!({ "serviceId": "app_tr_a", "serviceType": "application" }),
+    )
+    .await;
+    assert_eq!(st, 501, "transfer.start must return NOT_IMPLEMENTED: {body}");
+
+    server.handle.abort();
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}

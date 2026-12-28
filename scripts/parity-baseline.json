@@ -18,7 +18,7 @@
   "summary": {
     "total_oss_routers": 58,
     "total_oss_procedures": 669,
-    "total_implemented_procedures": 534,
+    "total_implemented_procedures": 613,
     "proprietary_leaks": 0,
     "by_kind": {
       "mutation": 401,
@@ -804,62 +804,62 @@
     "dnsProvider": {
       "file": "dns-provider.ts",
       "procedure_count": 11,
-      "implemented_count": 0,
+      "implemented_count": 11,
       "procedures": {
         "all": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "create": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "createRecord": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "deleteRecord": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "listRecords": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "listZones": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "one": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "remove": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "testConnection": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "update": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "updateRecord": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -1805,7 +1805,7 @@
     "notification": {
       "file": "notification.ts",
       "procedure_count": 40,
-      "implemented_count": 7,
+      "implemented_count": 40,
       "procedures": {
         "all": {
           "kind": "query",
@@ -1815,12 +1815,12 @@
         "createCustom": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "createDiscord": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "createEmail": {
           "kind": "mutation",
@@ -1830,47 +1830,47 @@
         "createGotify": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "createLark": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "createMattermost": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "createNtfy": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "createPushover": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "createResend": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "createSlack": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "createTeams": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "createTelegram": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "getEmailProviders": {
           "kind": "query",
@@ -1890,12 +1890,12 @@
         "testCustomConnection": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "testDiscordConnection": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "testEmailConnection": {
           "kind": "mutation",
@@ -1905,57 +1905,57 @@
         "testGotifyConnection": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "testLarkConnection": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "testMattermostConnection": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "testNtfyConnection": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "testPushoverConnection": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "testResendConnection": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "testSlackConnection": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "testTeamsConnection": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "testTelegramConnection": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "updateCustom": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "updateDiscord": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "updateEmail": {
           "kind": "mutation",
@@ -1965,47 +1965,47 @@
         "updateGotify": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "updateLark": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "updateMattermost": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "updateNtfy": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "updatePushover": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "updateResend": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "updateSlack": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "updateTeams": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "updateTelegram": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -2116,42 +2116,42 @@
     "ownershipTransfer": {
       "file": "ownership-transfer.ts",
       "procedure_count": 7,
-      "implemented_count": 0,
+      "implemented_count": 7,
       "procedures": {
         "accept": {
           "kind": "mutation",
           "builder": "selfHostedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "cancel": {
           "kind": "mutation",
           "builder": "instanceOwnerProcedure",
-          "implemented": false
+          "implemented": true
         },
         "create": {
           "kind": "mutation",
           "builder": "instanceOwnerProcedure",
-          "implemented": false
+          "implemented": true
         },
         "decline": {
           "kind": "mutation",
           "builder": "selfHostedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "incoming": {
           "kind": "query",
           "builder": "selfHostedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "recipients": {
           "kind": "query",
           "builder": "instanceOwnerProcedure",
-          "implemented": false
+          "implemented": true
         },
         "status": {
           "kind": "query",
           "builder": "selfHostedProcedure",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -2344,37 +2344,37 @@
     "previewDeployment": {
       "file": "preview-deployment.ts",
       "procedure_count": 6,
-      "implemented_count": 0,
+      "implemented_count": 6,
       "procedures": {
         "all": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "create": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "delete": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "deploy": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "one": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "redeploy": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -2453,22 +2453,22 @@
     "projectExportImport": {
       "file": "project-export-import.ts",
       "procedure_count": 3,
-      "implemented_count": 0,
+      "implemented_count": 3,
       "procedures": {
         "export": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "import": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "importPreview": {
           "kind": "mutation",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -3468,74 +3468,74 @@
     "telemetryProvider": {
       "file": "telemetry-provider.ts",
       "procedure_count": 11,
-      "implemented_count": 0,
+      "implemented_count": 11,
       "procedures": {
         "all": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "availableTypes": {
           "kind": "query",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         },
         "create": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "deployOnServer": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "one": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "remove": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "removeOnServer": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "serverStatus": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "testConnection": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "testConnectionById": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "update": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         }
       }
     },
     "transfer": {
       "file": "transfer.ts",
       "procedure_count": 1,
-      "implemented_count": 0,
+      "implemented_count": 1,
       "procedures": {
         "start": {
           "kind": "subscription",
           "builder": "protectedProcedure",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -3709,42 +3709,42 @@
     "vaultProvider": {
       "file": "vault-provider.ts",
       "procedure_count": 7,
-      "implemented_count": 0,
+      "implemented_count": 7,
       "procedures": {
         "all": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "create": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "listSecretNames": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "one": {
           "kind": "query",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "remove": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "testConnection": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         },
         "update": {
           "kind": "mutation",
           "builder": "withPermission",
-          "implemented": false
+          "implemented": true
         }
       }
     },

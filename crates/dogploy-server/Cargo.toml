@@ -9,6 +9,7 @@ name = "dogploy"
 path = "src/main.rs"
 
 [dependencies]
+aes-gcm.workspace = true
 axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
@@ -20,6 +21,7 @@ dogploy-queue = { path = "../dogploy-queue" }
 dogploy-runtime = { path = "../dogploy-runtime" }
 dogploy-traefik = { path = "../dogploy-traefik" }
 dogploy-trpc = { path = "../dogploy-trpc" }
+flate2.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 hmac.workspace = true
@@ -29,6 +31,7 @@ rand.workspace = true
 reqwest.workspace = true
 rsa.workspace = true
 rust-embed.workspace = true
+scrypt.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true

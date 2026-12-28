@@ -31,11 +31,13 @@ pub mod notifications_email;
 pub mod notifications_extra;
 pub mod org;
 pub mod overview;
+pub mod ownership_transfer;
 pub mod patch;
 pub mod port;
 pub mod postgres;
 pub mod preview_deployment;
 pub mod project;
+pub mod project_export_import;
 pub mod redirects;
 pub mod redis;
 pub mod registry;
@@ -49,6 +51,7 @@ pub mod settings;
 pub mod ssh_key;
 pub mod tag;
 pub mod telemetry_provider;
+pub mod transfer;
 pub mod user;
 pub mod vault_provider;
 pub mod volume_backups;
@@ -110,6 +113,9 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     dns_provider::register(&mut router, Arc::clone(&services));
     vault_provider::register(&mut router, Arc::clone(&services));
     telemetry_provider::register(&mut router, Arc::clone(&services));
+    ownership_transfer::register(&mut router, Arc::clone(&services));
+    project_export_import::register(&mut router, Arc::clone(&services));
+    transfer::register(&mut router, Arc::clone(&services));
     application::register(&mut router, services);
     router
 }

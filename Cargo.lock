@@ -920,6 +920,7 @@ dependencies = [
 name = "dogploy-server"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm 0.10.3",
  "axum",
  "base64 0.22.1",
  "chrono",
@@ -931,6 +932,7 @@ dependencies = [
  "dogploy-runtime",
  "dogploy-traefik",
  "dogploy-trpc",
+ "flate2",
  "futures-util",
  "hex",
  "hmac 0.12.1",
@@ -941,6 +943,7 @@ dependencies = [
  "rsa 0.9.10",
  "russh",
  "rust-embed",
+ "scrypt",
  "serde",
  "serde_json",
  "serde_yaml_ng",
