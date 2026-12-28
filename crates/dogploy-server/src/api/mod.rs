@@ -19,12 +19,14 @@ pub mod gitea;
 pub mod github;
 pub mod gitlab;
 pub mod mounts;
+pub mod mysql;
 pub mod network;
 pub mod notifications_email;
 pub mod org;
 pub mod overview;
 pub mod patch;
 pub mod port;
+pub mod postgres;
 pub mod project;
 pub mod redirects;
 pub mod registry;
@@ -80,6 +82,8 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     azure_devops::register(&mut router, Arc::clone(&services));
     notifications_email::register(&mut router, Arc::clone(&services));
     compose::register(&mut router, Arc::clone(&services));
+    postgres::register(&mut router, Arc::clone(&services));
+    mysql::register(&mut router, Arc::clone(&services));
     application::register(&mut router, services);
     router
 }
