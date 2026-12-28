@@ -1,4 +1,4 @@
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRouter } from "@tanstack/react-router";
 import { createTRPCQueryUtils } from "@trpc/react-query";
 import type { AppRouter } from "~/compat/trpc-types";
@@ -21,9 +21,11 @@ export function getRouter() {
 		scrollRestoration: true,
 		defaultPreload: "intent",
 		Wrap: ({ children }) => (
-			<api.Provider client={trpcClient} queryClient={queryClient}>
-				{children}
-			</api.Provider>
+			<QueryClientProvider client={queryClient}>
+				<api.Provider client={trpcClient} queryClient={queryClient}>
+					{children}
+				</api.Provider>
+			</QueryClientProvider>
 		),
 	});
 
