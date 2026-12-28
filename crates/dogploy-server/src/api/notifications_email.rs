@@ -196,7 +196,7 @@ async fn validate_smtp_target(raw_host: &str, port: u16) -> Result<String, TrpcE
     Ok(unbracketed.to_owned())
 }
 
-fn validate_addresses(from_raw: &str, to_raw: &[String]) -> Result<(String, Vec<String>), TrpcError> {
+pub(super) fn validate_addresses(from_raw: &str, to_raw: &[String]) -> Result<(String, Vec<String>), TrpcError> {
     let _ = parse_mailbox("fromAddress", from_raw)?;
     let from = from_raw.trim().to_owned();
 

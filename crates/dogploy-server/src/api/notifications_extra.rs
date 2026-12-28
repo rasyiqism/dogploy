@@ -1,8 +1,8 @@
-//! Port of upstream `notification` tRPC router — Batch A extra providers (18 procedures).
+//! Port of upstream `notification` tRPC router — extra providers (33 procedures).
 //!
-//! Brings `notification` parity from 7/40 to 25/40.
+//! Brings `notification` parity from 7/40 to 40/40.
 //!
-//! Procedures ported:
+//! Batch A (18 procedures):
 //! - Slack (3): `createSlack`, `updateSlack`, `testSlackConnection`
 //! - Discord (3): `createDiscord`, `updateDiscord`, `testDiscordConnection`
 //! - Telegram (3): `createTelegram`, `updateTelegram`, `testTelegramConnection`
@@ -10,26 +10,40 @@
 //! - Ntfy (3): `createNtfy`, `updateNtfy`, `testNtfyConnection`
 //! - Pushover (3): `createPushover`, `updatePushover`, `testPushoverConnection`
 //!
+//! Batch B (15 procedures):
+//! - Mattermost (3): `createMattermost`, `updateMattermost`, `testMattermostConnection`
+//! - Teams (3): `createTeams`, `updateTeams`, `testTeamsConnection`
+//! - Lark (3): `createLark`, `updateLark`, `testLarkConnection`
+//! - Resend (3): `createResend`, `updateResend`, `testResendConnection`
+//! - Custom (3): `createCustom`, `updateCustom`, `testCustomConnection`
+//!
 //! Security invariants:
 //! - Secrets (`slack.webhookUrl`, `discord.webhookUrl`, `telegram.botToken`,
-//!   `gotify.appToken`, `ntfy.accessToken`, `pushover.userKey`, `pushover.apiToken`)
+//!   `gotify.appToken`, `ntfy.accessToken`, `pushover.userKey`, `pushover.apiToken`,
+//!   `mattermost.webhookUrl`, `teams.webhookUrl`, `lark.webhookUrl`, `resend.apiKey`,
+//!   `custom.endpoint`, `custom.headers`)
 //!   are encrypted with `FieldCipher` (`enc:v1:`) on write and are NEVER returned
 //!   in any API response (neither plaintext nor ciphertext).
-//! - Outbound URLs (`webhookUrl`, `gotify.serverUrl`, `ntfy.serverUrl`) are validated
-//!   via [`crate::api::git_http::validate_outbound_url`] with `allow_http = true`
+//! - Outbound URLs (`webhookUrl`, `gotify.serverUrl`, `ntfy.serverUrl`, `custom.endpoint`)
+//!   are validated via [`crate::api::git_http::validate_outbound_url`] with `allow_http = true`
 //!   (blocks cloud metadata and non-canonical IPv4 while allowing self-hosted LAN/loopback).
 //! - Outbound HTTP uses [`crate::api::git_http::build_http_client`] (no redirects, 15s timeout).
+//! - Always logs `err.without_url()` on `reqwest::Error` so secrets/URLs are never logged.
+//! - Custom headers reject CR/LF/NUL and disallow overriding `Host` / `Content-Length`.
+//! - Resend email addresses reject CR/LF/NUL and are parsed with `lettre::message::Mailbox`.
 //! - No DB transaction is held across outbound HTTP calls.
-//! - All 18 procedures enforce `notification` RBAC; `create*` and `update*` enforce
+//! - All 33 procedures enforce `notification` RBAC; `create*` and `update*` enforce
 //!   `require_sensitive_verification`.
 //! - Cross-org lookups/mutations return `NOT_FOUND`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
 use dogploy_crypto::FieldCipher;
 use dogploy_trpc::{TrpcError, TrpcErrorCode, TrpcRouter};
+use reqwest::header::{HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{Postgres, Row, Transaction};
@@ -40,7 +54,7 @@ use crate::api::context::{
 };
 use crate::api::git_http::{build_http_client, validate_outbound_url};
 use crate::api::notifications_email::{
-    reject_header_control_chars, validate_non_empty_field, validate_project_ids,
+    reject_header_control_chars, validate_addresses, validate_non_empty_field, validate_project_ids,
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -639,7 +653,12 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
     register_telegram(router, Arc::clone(&services));
     register_gotify(router, Arc::clone(&services));
     register_ntfy(router, Arc::clone(&services));
-    register_pushover(router, services);
+    register_pushover(router, Arc::clone(&services));
+    register_mattermost(router, Arc::clone(&services));
+    register_teams(router, Arc::clone(&services));
+    register_lark(router, Arc::clone(&services));
+    register_resend(router, Arc::clone(&services));
+    register_custom(router, services);
 }
 
 fn register_slack(router: &mut TrpcRouter, services: Arc<AppServices>) {
@@ -1834,6 +1853,1153 @@ fn register_pushover(router: &mut TrpcRouter, services: Arc<AppServices>) {
             if !resp.status().is_success() {
                 return Err(TrpcError::bad_request(format!(
                     "Failed to send Pushover notification: {}",
+                    resp.status()
+                )));
+            }
+            Ok(json!(true))
+        }
+    });
+}
+
+// ============================================================================
+// Batch B: Mattermost, Teams, Lark, Resend, Custom
+// ============================================================================
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateMattermostInput {
+    #[serde(flatten)]
+    flags: CreateFlags,
+    webhook_url: String,
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateMattermostInput {
+    notification_id: String,
+    mattermost_id: String,
+    #[serde(flatten)]
+    flags: UpdateFlags,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    webhook_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    channel: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    username: Option<Option<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TestMattermostInput {
+    webhook_url: String,
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateTeamsInput {
+    #[serde(flatten)]
+    flags: CreateFlags,
+    webhook_url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateTeamsInput {
+    notification_id: String,
+    teams_id: String,
+    #[serde(flatten)]
+    flags: UpdateFlags,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    webhook_url: Option<Option<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TestTeamsInput {
+    webhook_url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateLarkInput {
+    #[serde(flatten)]
+    flags: CreateFlags,
+    webhook_url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateLarkInput {
+    notification_id: String,
+    lark_id: String,
+    #[serde(flatten)]
+    flags: UpdateFlags,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    webhook_url: Option<Option<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TestLarkInput {
+    webhook_url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateResendInput {
+    #[serde(flatten)]
+    flags: CreateFlags,
+    api_key: String,
+    from_address: String,
+    to_addresses: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateResendInput {
+    notification_id: String,
+    resend_id: String,
+    #[serde(flatten)]
+    flags: UpdateFlags,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    api_key: Option<Option<String>>,
+    from_address: Option<String>,
+    to_addresses: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TestResendInput {
+    api_key: String,
+    from_address: String,
+    to_addresses: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateCustomInput {
+    #[serde(flatten)]
+    flags: CreateFlags,
+    endpoint: String,
+    #[serde(default)]
+    headers: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateCustomInput {
+    notification_id: String,
+    custom_id: String,
+    #[serde(flatten)]
+    flags: UpdateFlags,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    endpoint: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    headers: Option<Option<BTreeMap<String, String>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TestCustomInput {
+    endpoint: String,
+    #[serde(default)]
+    headers: Option<BTreeMap<String, String>>,
+}
+
+fn validate_custom_headers(
+    headers: &BTreeMap<String, String>,
+) -> Result<Vec<(HeaderName, HeaderValue)>, TrpcError> {
+    let mut validated = Vec::with_capacity(headers.len());
+    for (name, value) in headers {
+        reject_header_control_chars("headers", name)?;
+        reject_header_control_chars("headers", value)?;
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err(TrpcError::bad_request("Custom header name must not be empty"));
+        }
+        let lower = trimmed_name.to_ascii_lowercase();
+        if lower == "host" || lower == "content-length" {
+            return Err(TrpcError::bad_request(format!(
+                "Custom header '{trimmed_name}' is not allowed"
+            )));
+        }
+        let hdr_name = HeaderName::from_bytes(trimmed_name.as_bytes())
+            .map_err(|_| TrpcError::bad_request("Invalid custom header name"))?;
+        let hdr_val = HeaderValue::from_str(value)
+            .map_err(|_| TrpcError::bad_request("Invalid custom header value"))?;
+        validated.push((hdr_name, hdr_val));
+    }
+    Ok(validated)
+}
+
+fn encrypt_custom_headers(
+    cipher: &FieldCipher,
+    headers: Option<&BTreeMap<String, String>>,
+) -> Result<Option<Value>, TrpcError> {
+    let Some(map) = headers else {
+        return Ok(None);
+    };
+    validate_custom_headers(map)?;
+    if map.is_empty() {
+        return Ok(None);
+    }
+    let json_str = serde_json::to_string(map).map_err(|_| {
+        TrpcError::new(
+            TrpcErrorCode::InternalServerError,
+            "Failed to serialize custom headers",
+        )
+    })?;
+    let encrypted = encrypt_secret(cipher, &json_str, "headers")?;
+    Ok(Some(Value::String(encrypted)))
+}
+
+fn register_mattermost(router: &mut TrpcRouter, services: Arc<AppServices>) {
+    // notification.createMattermost
+    let s = Arc::clone(&services);
+    router.register_mutation("notification.createMattermost", move |input, ctx| {
+        let s = Arc::clone(&s);
+        async move {
+            let (session, org_id, perms) = require_org_ctx(&s, &ctx).await?;
+            require_permission(&perms, "notification", "create")?;
+            require_sensitive_verification(&s, &session.session_id, is_api_key_request(&ctx))
+                .await?;
+
+            let req: CreateMattermostInput = parse_input(input)?;
+            let name = validate_non_empty_field("name", &req.flags.name)?;
+            let webhook_url = validate_http_url("webhookUrl", &req.webhook_url).await?;
+            if let Some(ch) = req.channel.as_deref() {
+                reject_header_control_chars("channel", ch)?;
+            }
+            if let Some(un) = req.username.as_deref() {
+                reject_header_control_chars("username", un)?;
+            }
+            let project_ids = match req.flags.project_ids.as_deref() {
+                Some(ids) => Some(validate_project_ids(&s, &org_id, ids, None).await?),
+                None => None,
+            };
+
+            let enc_webhook = encrypt_secret(&s.cipher, &webhook_url, "webhookUrl")?;
+            let mattermost_id = generate_id();
+            let notification_id = generate_id();
+
+            let mut tx = s.pool.begin().await.map_err(map_db_err)?;
+            sqlx::query(
+                r#"INSERT INTO "mattermost" ("mattermostId", "webhookUrl", "channel", "username") VALUES ($1, $2, $3, $4)"#,
+            )
+            .bind(&mattermost_id)
+            .bind(&enc_webhook)
+            .bind(&req.channel)
+            .bind(&req.username)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_db_err)?;
+
+            insert_notification_row(
+                &mut tx,
+                NewNotificationRow {
+                    notification_id: &notification_id,
+                    org_id: &org_id,
+                    name: &name,
+                    flags: &req.flags,
+                    project_ids: &project_ids,
+                    notification_type: "mattermost",
+                    fk_column: "mattermostId",
+                    fk_value: &mattermost_id,
+                },
+            )
+            .await?;
+            tx.commit().await.map_err(map_db_err)?;
+
+            fetch_notification_with_provider(
+                &s,
+                &notification_id,
+                &org_id,
+                "mattermost",
+                json!({
+                    "mattermostId": mattermost_id,
+                    "channel": req.channel,
+                    "username": req.username,
+                }),
+            )
+            .await
+        }
+    });
+
+    // notification.updateMattermost
+    let s = Arc::clone(&services);
+    router.register_mutation("notification.updateMattermost", move |input, ctx| {
+        let s = Arc::clone(&s);
+        async move {
+            let (session, org_id, perms) = require_org_ctx(&s, &ctx).await?;
+            require_permission(&perms, "notification", "update")?;
+            require_sensitive_verification(&s, &session.session_id, is_api_key_request(&ctx))
+                .await?;
+
+            let req: UpdateMattermostInput = parse_input(input)?;
+            let existing = sqlx::query(
+                r#"
+                SELECT n."notificationId", n."mattermostId", n."name", n."appDeploy", n."appBuildError",
+                       n."databaseBackup", n."volumeBackup", n."dokployRestart", n."dokployBackup",
+                       n."dockerCleanup", n."serverThreshold", n."projectIds",
+                       p."webhookUrl", p."channel", p."username"
+                FROM "notification" n
+                INNER JOIN "mattermost" p ON p."mattermostId" = n."mattermostId"
+                WHERE n."notificationId" = $1 AND n."organizationId" = $2
+                LIMIT 1
+                "#,
+            )
+            .bind(&req.notification_id)
+            .bind(&org_id)
+            .fetch_optional(&s.pool)
+            .await
+            .map_err(map_db_err)?
+            .ok_or_else(|| TrpcError::new(TrpcErrorCode::NotFound, "Notification not found"))?;
+
+            let existing_id: String = existing.get("mattermostId");
+            if existing_id != req.mattermost_id {
+                return Err(TrpcError::new(TrpcErrorCode::NotFound, "Notification not found"));
+            }
+
+            let flags = merge_update_flags(&s, &org_id, &existing, req.flags).await?;
+            let webhook_update = match req.webhook_url {
+                Some(Some(url)) if !url.is_empty() => {
+                    Some(Some(validate_http_url("webhookUrl", &url).await?))
+                }
+                other => other,
+            };
+            let stored_webhook = encrypt_required_update(
+                &s.cipher,
+                webhook_update,
+                existing.get("webhookUrl"),
+                "webhookUrl",
+            )?;
+            let channel: Option<String> = match req.channel {
+                None => existing.get("channel"),
+                Some(None) => None,
+                Some(Some(ch)) => {
+                    reject_header_control_chars("channel", &ch)?;
+                    Some(ch)
+                }
+            };
+            let username: Option<String> = match req.username {
+                None => existing.get("username"),
+                Some(None) => None,
+                Some(Some(un)) => {
+                    reject_header_control_chars("username", &un)?;
+                    Some(un)
+                }
+            };
+
+            let mut tx = s.pool.begin().await.map_err(map_db_err)?;
+            update_notification_row(&mut tx, &req.notification_id, &org_id, &flags).await?;
+            sqlx::query(
+                r#"UPDATE "mattermost" SET "webhookUrl" = $1, "channel" = $2, "username" = $3 WHERE "mattermostId" = $4"#,
+            )
+            .bind(&stored_webhook)
+            .bind(&channel)
+            .bind(&username)
+            .bind(&existing_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_db_err)?;
+            tx.commit().await.map_err(map_db_err)?;
+
+            fetch_notification_with_provider(
+                &s,
+                &req.notification_id,
+                &org_id,
+                "mattermost",
+                json!({
+                    "mattermostId": existing_id,
+                    "channel": channel,
+                    "username": username,
+                }),
+            )
+            .await
+        }
+    });
+
+    // notification.testMattermostConnection
+    let s = Arc::clone(&services);
+    router.register_mutation("notification.testMattermostConnection", move |input, ctx| {
+        let s = Arc::clone(&s);
+        async move {
+            let (_session, _org_id, perms) = require_org_ctx(&s, &ctx).await?;
+            require_permission(&perms, "notification", "create")?;
+
+            let req: TestMattermostInput = parse_input(input)?;
+            let webhook_url = validate_http_url("webhookUrl", &req.webhook_url).await?;
+            if let Some(ch) = req.channel.as_deref() {
+                reject_header_control_chars("channel", ch)?;
+            }
+            if let Some(un) = req.username.as_deref() {
+                reject_header_control_chars("username", un)?;
+            }
+
+            let username = req
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or("Dokploy Bot");
+            let mut payload = json!({
+                "text": "Hi, From Dokploy 👋",
+                "username": username,
+            });
+            if let Some(ch) = req.channel.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                let normalized = ch.strip_prefix('#').unwrap_or(ch);
+                payload["channel"] = Value::String(format!("#{normalized}"));
+            }
+
+            let client = build_http_client(HTTP_TIMEOUT)?;
+            let resp = client
+                .post(&webhook_url)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|err| {
+                    tracing::warn!(error = %err.without_url(), "Mattermost test notification request failed");
+                    TrpcError::bad_request("Failed to send Mattermost notification")
+                })?;
+            if !resp.status().is_success() {
+                return Err(TrpcError::bad_request(format!(
+                    "Failed to send Mattermost notification: {}",
+                    resp.status()
+                )));
+            }
+            Ok(json!(true))
+        }
+    });
+}
+
+fn register_teams(router: &mut TrpcRouter, services: Arc<AppServices>) {
+    // notification.createTeams
+    let s = Arc::clone(&services);
+    router.register_mutation("notification.createTeams", move |input, ctx| {
+        let s = Arc::clone(&s);
+        async move {
+            let (session, org_id, perms) = require_org_ctx(&s, &ctx).await?;
+            require_permission(&perms, "notification", "create")?;
+            require_sensitive_verification(&s, &session.session_id, is_api_key_request(&ctx))
+                .await?;
+
+            let req: CreateTeamsInput = parse_input(input)?;
+            let name = validate_non_empty_field("name", &req.flags.name)?;
+            let webhook_url = validate_http_url("webhookUrl", &req.webhook_url).await?;
+            let project_ids = match req.flags.project_ids.as_deref() {
+                Some(ids) => Some(validate_project_ids(&s, &org_id, ids, None).await?),
+                None => None,
+            };
+
+            let enc_webhook = encrypt_secret(&s.cipher, &webhook_url, "webhookUrl")?;
+            let teams_id = generate_id();
+            let notification_id = generate_id();
+
+            let mut tx = s.pool.begin().await.map_err(map_db_err)?;
+            sqlx::query(r#"INSERT INTO "teams" ("teamsId", "webhookUrl") VALUES ($1, $2)"#)
+                .bind(&teams_id)
+                .bind(&enc_webhook)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_db_err)?;
+
+            insert_notification_row(
+                &mut tx,
+                NewNotificationRow {
+                    notification_id: &notification_id,
+                    org_id: &org_id,
+                    name: &name,
+                    flags: &req.flags,
+                    project_ids: &project_ids,
+                    notification_type: "teams",
+                    fk_column: "teamsId",
+                    fk_value: &teams_id,
+                },
+            )
+            .await?;
+            tx.commit().await.map_err(map_db_err)?;
+
+            fetch_notification_with_provider(
+                &s,
+                &notification_id,
+                &org_id,
+                "teams",
+                json!({ "teamsId": teams_id }),
+            )
+            .await
+        }
+    });
+
+    // notification.updateTeams
+    let s = Arc::clone(&services);
+    router.register_mutation("notification.updateTeams", move |input, ctx| {
+        let s = Arc::clone(&s);
+        async move {
+            let (session, org_id, perms) = require_org_ctx(&s, &ctx).await?;
+            require_permission(&perms, "notification", "update")?;
+            require_sensitive_verification(&s, &session.session_id, is_api_key_request(&ctx))
+                .await?;
+
+            let req: UpdateTeamsInput = parse_input(input)?;
+            let existing = sqlx::query(
+                r#"
+                SELECT n."notificationId", n."teamsId", n."name", n."appDeploy", n."appBuildError",
+                       n."databaseBackup", n."volumeBackup", n."dokployRestart", n."dokployBackup",
+                       n."dockerCleanup", n."serverThreshold", n."projectIds",
+                       p."webhookUrl"
+                FROM "notification" n
+                INNER JOIN "teams" p ON p."teamsId" = n."teamsId"
+                WHERE n."notificationId" = $1 AND n."organizationId" = $2
+                LIMIT 1
+                "#,
+            )
+            .bind(&req.notification_id)
+            .bind(&org_id)
+            .fetch_optional(&s.pool)
+            .await
+            .map_err(map_db_err)?
+            .ok_or_else(|| TrpcError::new(TrpcErrorCode::NotFound, "Notification not found"))?;
+
+            let existing_id: String = existing.get("teamsId");
+            if existing_id != req.teams_id {
+                return Err(TrpcError::new(TrpcErrorCode::NotFound, "Notification not found"));
+            }
+
+            let flags = merge_update_flags(&s, &org_id, &existing, req.flags).await?;
+            let webhook_update = match req.webhook_url {
+                Some(Some(url)) if !url.is_empty() => {
+                    Some(Some(validate_http_url("webhookUrl", &url).await?))
+                }
+                other => other,
+            };
+            let stored_webhook = encrypt_required_update(
+                &s.cipher,
+                webhook_update,
+                existing.get("webhookUrl"),
+                "webhookUrl",
+            )?;
+
+            let mut tx = s.pool.begin().await.map_err(map_db_err)?;
+            update_notification_row(&mut tx, &req.notification_id, &org_id, &flags).await?;
+            sqlx::query(r#"UPDATE "teams" SET "webhookUrl" = $1 WHERE "teamsId" = $2"#)
+                .bind(&stored_webhook)
+                .bind(&existing_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_db_err)?;
+            tx.commit().await.map_err(map_db_err)?;
+
+            fetch_notification_with_provider(
+                &s,
+                &req.notification_id,
+                &org_id,
+                "teams",
+                json!({ "teamsId": existing_id }),
+            )
+            .await
+        }
+    });
+
+    // notification.testTeamsConnection
+    let s = Arc::clone(&services);
+    router.register_mutation("notification.testTeamsConnection", move |input, ctx| {
+        let s = Arc::clone(&s);
+        async move {
+            let (_session, _org_id, perms) = require_org_ctx(&s, &ctx).await?;
+            require_permission(&perms, "notification", "create")?;
+
+            let req: TestTeamsInput = parse_input(input)?;
+            let webhook_url = validate_http_url("webhookUrl", &req.webhook_url).await?;
+
+            let payload = json!({
+                "type": "message",
+                "attachments": [{
+                    "contentType": "application/vnd.microsoft.card.adaptive",
+                    "content": {
+                        "type": "AdaptiveCard",
+                        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                        "version": "1.4",
+                        "body": [
+                            {
+                                "type": "TextBlock",
+                                "text": "🤚 Test Notification",
+                                "size": "Medium",
+                                "weight": "Bolder",
+                                "wrap": true,
+                            },
+                            {
+                                "type": "FactSet",
+                                "facts": [{
+                                    "title": "Message",
+                                    "value": "Hi, From Dokploy 👋",
+                                }],
+                            },
+                        ],
+                    },
+                }],
+            });
+
+            let client = build_http_client(HTTP_TIMEOUT)?;
+            let resp = client
+                .post(&webhook_url)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|err| {
+                    tracing::warn!(error = %err.without_url(), "Teams test notification request failed");
+                    TrpcError::bad_request("Failed to send Teams notification")
+                })?;
+            if !resp.status().is_success() {
+                return Err(TrpcError::bad_request(format!(
+                    "Failed to send Teams notification: {}",
+                    resp.status()
+                )));
+            }
+            Ok(json!(true))
+        }
+    });
+}
+
+fn register_lark(router: &mut TrpcRouter, services: Arc<AppServices>) {
+    // notification.createLark
+    let s = Arc::clone(&services);
+    router.register_mutation("notification.createLark", move |input, ctx| {
+        let s = Arc::clone(&s);
+        async move {
+            let (session, org_id, perms) = require_org_ctx(&s, &ctx).await?;
+            require_permission(&perms, "notification", "create")?;
+            require_sensitive_verification(&s, &session.session_id, is_api_key_request(&ctx))
+                .await?;
+
+            let req: CreateLarkInput = parse_input(input)?;
+            let name = validate_non_empty_field("name", &req.flags.name)?;
+            let webhook_url = validate_http_url("webhookUrl", &req.webhook_url).await?;
+            let project_ids = match req.flags.project_ids.as_deref() {
+                Some(ids) => Some(validate_project_ids(&s, &org_id, ids, None).await?),
+                None => None,
+            };
+
+            let enc_webhook = encrypt_secret(&s.cipher, &webhook_url, "webhookUrl")?;
+            let lark_id = generate_id();
+            let notification_id = generate_id();
+
+            let mut tx = s.pool.begin().await.map_err(map_db_err)?;
+            sqlx::query(r#"INSERT INTO "lark" ("larkId", "webhookUrl") VALUES ($1, $2)"#)
+                .bind(&lark_id)
+                .bind(&enc_webhook)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_db_err)?;
+
+            insert_notification_row(
+                &mut tx,
+                NewNotificationRow {
+                    notification_id: &notification_id,
+                    org_id: &org_id,
+                    name: &name,
+                    flags: &req.flags,
+                    project_ids: &project_ids,
+                    notification_type: "lark",
+                    fk_column: "larkId",
+                    fk_value: &lark_id,
+                },
+            )
+            .await?;
+            tx.commit().await.map_err(map_db_err)?;
+
+            fetch_notification_with_provider(
+                &s,
+                &notification_id,
+                &org_id,
+                "lark",
+                json!({ "larkId": lark_id }),
+            )
+            .await
+        }
+    });
+
+    // notification.updateLark
+    let s = Arc::clone(&services);
+    router.register_mutation("notification.updateLark", move |input, ctx| {
+        let s = Arc::clone(&s);
+        async move {
+            let (session, org_id, perms) = require_org_ctx(&s, &ctx).await?;
+            require_permission(&perms, "notification", "update")?;
+            require_sensitive_verification(&s, &session.session_id, is_api_key_request(&ctx))
+                .await?;
+
+            let req: UpdateLarkInput = parse_input(input)?;
+            let existing = sqlx::query(
+                r#"
+                SELECT n."notificationId", n."larkId", n."name", n."appDeploy", n."appBuildError",
+                       n."databaseBackup", n."volumeBackup", n."dokployRestart", n."dokployBackup",
+                       n."dockerCleanup", n."serverThreshold", n."projectIds",
+                       p."webhookUrl"
+                FROM "notification" n
+                INNER JOIN "lark" p ON p."larkId" = n."larkId"
+                WHERE n."notificationId" = $1 AND n."organizationId" = $2
+                LIMIT 1
+                "#,
+            )
+            .bind(&req.notification_id)
+            .bind(&org_id)
+            .fetch_optional(&s.pool)
+            .await
+            .map_err(map_db_err)?
+            .ok_or_else(|| TrpcError::new(TrpcErrorCode::NotFound, "Notification not found"))?;
+
+            let existing_id: String = existing.get("larkId");
+            if existing_id != req.lark_id {
+                return Err(TrpcError::new(TrpcErrorCode::NotFound, "Notification not found"));
+            }
+
+            let flags = merge_update_flags(&s, &org_id, &existing, req.flags).await?;
+            let webhook_update = match req.webhook_url {
+                Some(Some(url)) if !url.is_empty() => {
+                    Some(Some(validate_http_url("webhookUrl", &url).await?))
+                }
+                other => other,
+            };
+            let stored_webhook = encrypt_required_update(
+                &s.cipher,
+                webhook_update,
+                existing.get("webhookUrl"),
+                "webhookUrl",
+            )?;
+
+            let mut tx = s.pool.begin().await.map_err(map_db_err)?;
+            update_notification_row(&mut tx, &req.notification_id, &org_id, &flags).await?;
+            sqlx::query(r#"UPDATE "lark" SET "webhookUrl" = $1 WHERE "larkId" = $2"#)
+                .bind(&stored_webhook)
+                .bind(&existing_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_db_err)?;
+            tx.commit().await.map_err(map_db_err)?;
+
+            fetch_notification_with_provider(
+                &s,
+                &req.notification_id,
+                &org_id,
+                "lark",
+                json!({ "larkId": existing_id }),
+            )
+            .await
+        }
+    });
+
+    // notification.testLarkConnection
+    let s = Arc::clone(&services);
+    router.register_mutation("notification.testLarkConnection", move |input, ctx| {
+        let s = Arc::clone(&s);
+        async move {
+            let (_session, _org_id, perms) = require_org_ctx(&s, &ctx).await?;
+            require_permission(&perms, "notification", "create")?;
+
+            let req: TestLarkInput = parse_input(input)?;
+            let webhook_url = validate_http_url("webhookUrl", &req.webhook_url).await?;
+
+            let payload = json!({
+                "msg_type": "text",
+                "content": {
+                    "text": "Hi, From Dokploy 👋",
+                },
+            });
+
+            let client = build_http_client(HTTP_TIMEOUT)?;
+            let resp = client
+                .post(&webhook_url)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|err| {
+                    tracing::warn!(error = %err.without_url(), "Lark test notification request failed");
+                    TrpcError::bad_request("Failed to send Lark notification")
+                })?;
+            if !resp.status().is_success() {
+                return Err(TrpcError::bad_request(format!(
+                    "Failed to send Lark notification: {}",
+                    resp.status()
+                )));
+            }
+            Ok(json!(true))
+        }
+    });
+}
+
+fn register_resend(router: &mut TrpcRouter, services: Arc<AppServices>) {
+    // notification.createResend
+    let s = Arc::clone(&services);
+    router.register_mutation("notification.createResend", move |input, ctx| {
+        let s = Arc::clone(&s);
+        async move {
+            let (session, org_id, perms) = require_org_ctx(&s, &ctx).await?;
+            require_permission(&perms, "notification", "create")?;
+            require_sensitive_verification(&s, &session.session_id, is_api_key_request(&ctx))
+                .await?;
+
+            let req: CreateResendInput = parse_input(input)?;
+            let name = validate_non_empty_field("name", &req.flags.name)?;
+            let api_key = validate_non_empty_field("apiKey", &req.api_key)?;
+            let (from_address, to_addresses) =
+                validate_addresses(&req.from_address, &req.to_addresses)?;
+            let project_ids = match req.flags.project_ids.as_deref() {
+                Some(ids) => Some(validate_project_ids(&s, &org_id, ids, None).await?),
+                None => None,
+            };
+
+            let enc_api_key = encrypt_secret(&s.cipher, &api_key, "apiKey")?;
+            let resend_id = generate_id();
+            let notification_id = generate_id();
+
+            let mut tx = s.pool.begin().await.map_err(map_db_err)?;
+            sqlx::query(
+                r#"INSERT INTO "resend" ("resendId", "apiKey", "fromAddress", "toAddress") VALUES ($1, $2, $3, $4)"#,
+            )
+            .bind(&resend_id)
+            .bind(&enc_api_key)
+            .bind(&from_address)
+            .bind(&to_addresses)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_db_err)?;
+
+            insert_notification_row(
+                &mut tx,
+                NewNotificationRow {
+                    notification_id: &notification_id,
+                    org_id: &org_id,
+                    name: &name,
+                    flags: &req.flags,
+                    project_ids: &project_ids,
+                    notification_type: "resend",
+                    fk_column: "resendId",
+                    fk_value: &resend_id,
+                },
+            )
+            .await?;
+            tx.commit().await.map_err(map_db_err)?;
+
+            fetch_notification_with_provider(
+                &s,
+                &notification_id,
+                &org_id,
+                "resend",
+                json!({
+                    "resendId": resend_id,
+                    "fromAddress": from_address,
+                    "toAddresses": to_addresses,
+                }),
+            )
+            .await
+        }
+    });
+
+    // notification.updateResend
+    let s = Arc::clone(&services);
+    router.register_mutation("notification.updateResend", move |input, ctx| {
+        let s = Arc::clone(&s);
+        async move {
+            let (session, org_id, perms) = require_org_ctx(&s, &ctx).await?;
+            require_permission(&perms, "notification", "update")?;
+            require_sensitive_verification(&s, &session.session_id, is_api_key_request(&ctx))
+                .await?;
+
+            let req: UpdateResendInput = parse_input(input)?;
+            let existing = sqlx::query(
+                r#"
+                SELECT n."notificationId", n."resendId", n."name", n."appDeploy", n."appBuildError",
+                       n."databaseBackup", n."volumeBackup", n."dokployRestart", n."dokployBackup",
+                       n."dockerCleanup", n."serverThreshold", n."projectIds",
+                       p."apiKey", p."fromAddress", p."toAddress"
+                FROM "notification" n
+                INNER JOIN "resend" p ON p."resendId" = n."resendId"
+                WHERE n."notificationId" = $1 AND n."organizationId" = $2
+                LIMIT 1
+                "#,
+            )
+            .bind(&req.notification_id)
+            .bind(&org_id)
+            .fetch_optional(&s.pool)
+            .await
+            .map_err(map_db_err)?
+            .ok_or_else(|| TrpcError::new(TrpcErrorCode::NotFound, "Notification not found"))?;
+
+            let existing_id: String = existing.get("resendId");
+            if existing_id != req.resend_id {
+                return Err(TrpcError::new(TrpcErrorCode::NotFound, "Notification not found"));
+            }
+
+            let flags = merge_update_flags(&s, &org_id, &existing, req.flags).await?;
+            let stored_api_key = encrypt_required_update(
+                &s.cipher,
+                req.api_key,
+                existing.get("apiKey"),
+                "apiKey",
+            )?;
+            let raw_from = req
+                .from_address
+                .unwrap_or_else(|| existing.get("fromAddress"));
+            let raw_to = req
+                .to_addresses
+                .unwrap_or_else(|| existing.get("toAddress"));
+            let (from_address, to_addresses) = validate_addresses(&raw_from, &raw_to)?;
+
+            let mut tx = s.pool.begin().await.map_err(map_db_err)?;
+            update_notification_row(&mut tx, &req.notification_id, &org_id, &flags).await?;
+            sqlx::query(
+                r#"UPDATE "resend" SET "apiKey" = $1, "fromAddress" = $2, "toAddress" = $3 WHERE "resendId" = $4"#,
+            )
+            .bind(&stored_api_key)
+            .bind(&from_address)
+            .bind(&to_addresses)
+            .bind(&existing_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_db_err)?;
+            tx.commit().await.map_err(map_db_err)?;
+
+            fetch_notification_with_provider(
+                &s,
+                &req.notification_id,
+                &org_id,
+                "resend",
+                json!({
+                    "resendId": existing_id,
+                    "fromAddress": from_address,
+                    "toAddresses": to_addresses,
+                }),
+            )
+            .await
+        }
+    });
+
+    // notification.testResendConnection
+    let s = Arc::clone(&services);
+    router.register_mutation("notification.testResendConnection", move |input, ctx| {
+        let s = Arc::clone(&s);
+        async move {
+            let (_session, _org_id, perms) = require_org_ctx(&s, &ctx).await?;
+            require_permission(&perms, "notification", "create")?;
+
+            let req: TestResendInput = parse_input(input)?;
+            let api_key = validate_non_empty_field("apiKey", &req.api_key)?;
+            let (from_address, to_addresses) =
+                validate_addresses(&req.from_address, &req.to_addresses)?;
+
+            let payload = json!({
+                "from": from_address,
+                "to": to_addresses,
+                "subject": "Test Email",
+                "html": "<p>Hi, From Dokploy 👋</p>",
+            });
+
+            let client = build_http_client(HTTP_TIMEOUT)?;
+            let resp = client
+                .post("https://api.resend.com/emails")
+                .header("Authorization", format!("Bearer {api_key}"))
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|err| {
+                    tracing::warn!(error = %err.without_url(), "Resend test notification request failed");
+                    TrpcError::bad_request("Failed to send Resend notification")
+                })?;
+            if !resp.status().is_success() {
+                return Err(TrpcError::bad_request(format!(
+                    "Failed to send Resend notification: {}",
+                    resp.status()
+                )));
+            }
+            Ok(json!(true))
+        }
+    });
+}
+
+fn register_custom(router: &mut TrpcRouter, services: Arc<AppServices>) {
+    // notification.createCustom
+    let s = Arc::clone(&services);
+    router.register_mutation("notification.createCustom", move |input, ctx| {
+        let s = Arc::clone(&s);
+        async move {
+            let (session, org_id, perms) = require_org_ctx(&s, &ctx).await?;
+            require_permission(&perms, "notification", "create")?;
+            require_sensitive_verification(&s, &session.session_id, is_api_key_request(&ctx))
+                .await?;
+
+            let req: CreateCustomInput = parse_input(input)?;
+            let name = validate_non_empty_field("name", &req.flags.name)?;
+            let endpoint = validate_http_url("endpoint", &req.endpoint).await?;
+            let enc_headers = encrypt_custom_headers(&s.cipher, req.headers.as_ref())?;
+            let project_ids = match req.flags.project_ids.as_deref() {
+                Some(ids) => Some(validate_project_ids(&s, &org_id, ids, None).await?),
+                None => None,
+            };
+
+            let enc_endpoint = encrypt_secret(&s.cipher, &endpoint, "endpoint")?;
+            let custom_id = generate_id();
+            let notification_id = generate_id();
+
+            let mut tx = s.pool.begin().await.map_err(map_db_err)?;
+            sqlx::query(
+                r#"INSERT INTO "custom" ("customId", "endpoint", "headers") VALUES ($1, $2, $3)"#,
+            )
+            .bind(&custom_id)
+            .bind(&enc_endpoint)
+            .bind(&enc_headers)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_db_err)?;
+
+            insert_notification_row(
+                &mut tx,
+                NewNotificationRow {
+                    notification_id: &notification_id,
+                    org_id: &org_id,
+                    name: &name,
+                    flags: &req.flags,
+                    project_ids: &project_ids,
+                    notification_type: "custom",
+                    fk_column: "customId",
+                    fk_value: &custom_id,
+                },
+            )
+            .await?;
+            tx.commit().await.map_err(map_db_err)?;
+
+            fetch_notification_with_provider(
+                &s,
+                &notification_id,
+                &org_id,
+                "custom",
+                json!({ "customId": custom_id }),
+            )
+            .await
+        }
+    });
+
+    // notification.updateCustom
+    let s = Arc::clone(&services);
+    router.register_mutation("notification.updateCustom", move |input, ctx| {
+        let s = Arc::clone(&s);
+        async move {
+            let (session, org_id, perms) = require_org_ctx(&s, &ctx).await?;
+            require_permission(&perms, "notification", "update")?;
+            require_sensitive_verification(&s, &session.session_id, is_api_key_request(&ctx))
+                .await?;
+
+            let req: UpdateCustomInput = parse_input(input)?;
+            let existing = sqlx::query(
+                r#"
+                SELECT n."notificationId", n."customId", n."name", n."appDeploy", n."appBuildError",
+                       n."databaseBackup", n."volumeBackup", n."dokployRestart", n."dokployBackup",
+                       n."dockerCleanup", n."serverThreshold", n."projectIds",
+                       p."endpoint", p."headers"
+                FROM "notification" n
+                INNER JOIN "custom" p ON p."customId" = n."customId"
+                WHERE n."notificationId" = $1 AND n."organizationId" = $2
+                LIMIT 1
+                "#,
+            )
+            .bind(&req.notification_id)
+            .bind(&org_id)
+            .fetch_optional(&s.pool)
+            .await
+            .map_err(map_db_err)?
+            .ok_or_else(|| TrpcError::new(TrpcErrorCode::NotFound, "Notification not found"))?;
+
+            let existing_id: String = existing.get("customId");
+            if existing_id != req.custom_id {
+                return Err(TrpcError::new(TrpcErrorCode::NotFound, "Notification not found"));
+            }
+
+            let flags = merge_update_flags(&s, &org_id, &existing, req.flags).await?;
+            let endpoint_update = match req.endpoint {
+                Some(Some(url)) if !url.is_empty() => {
+                    Some(Some(validate_http_url("endpoint", &url).await?))
+                }
+                other => other,
+            };
+            let stored_endpoint = encrypt_required_update(
+                &s.cipher,
+                endpoint_update,
+                existing.get("endpoint"),
+                "endpoint",
+            )?;
+            let stored_headers: Option<Value> = match req.headers {
+                None => existing.get("headers"),
+                Some(None) => None,
+                Some(Some(map)) => encrypt_custom_headers(&s.cipher, Some(&map))?,
+            };
+
+            let mut tx = s.pool.begin().await.map_err(map_db_err)?;
+            update_notification_row(&mut tx, &req.notification_id, &org_id, &flags).await?;
+            sqlx::query(
+                r#"UPDATE "custom" SET "endpoint" = $1, "headers" = $2 WHERE "customId" = $3"#,
+            )
+            .bind(&stored_endpoint)
+            .bind(&stored_headers)
+            .bind(&existing_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_db_err)?;
+            tx.commit().await.map_err(map_db_err)?;
+
+            fetch_notification_with_provider(
+                &s,
+                &req.notification_id,
+                &org_id,
+                "custom",
+                json!({ "customId": existing_id }),
+            )
+            .await
+        }
+    });
+
+    // notification.testCustomConnection
+    let s = Arc::clone(&services);
+    router.register_mutation("notification.testCustomConnection", move |input, ctx| {
+        let s = Arc::clone(&s);
+        async move {
+            let (_session, _org_id, perms) = require_org_ctx(&s, &ctx).await?;
+            require_permission(&perms, "notification", "create")?;
+
+            let req: TestCustomInput = parse_input(input)?;
+            let endpoint = validate_http_url("endpoint", &req.endpoint).await?;
+            let validated_headers = match req.headers.as_ref() {
+                Some(map) => validate_custom_headers(map)?,
+                None => Vec::new(),
+            };
+
+            let payload = json!({
+                "title": "Test Notification",
+                "message": "Hi, From Dokploy 👋",
+                "timestamp": Utc::now().to_rfc3339(),
+            });
+
+            let client = build_http_client(HTTP_TIMEOUT)?;
+            let mut builder = client
+                .post(&endpoint)
+                .header("Content-Type", "application/json");
+            for (name, value) in validated_headers {
+                builder = builder.header(name, value);
+            }
+
+            let resp = builder.json(&payload).send().await.map_err(|err| {
+                tracing::warn!(error = %err.without_url(), "Custom test notification request failed");
+                TrpcError::bad_request("Failed to send custom notification")
+            })?;
+            if !resp.status().is_success() {
+                return Err(TrpcError::bad_request(format!(
+                    "Failed to send custom notification: {}",
                     resp.status()
                 )));
             }

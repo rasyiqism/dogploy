@@ -936,3 +936,282 @@ async fn notifications_extra_crud_encryption_ssrf_rbac_and_mock_http() {
     let _ = server.services;
     teardown_temp_db(&admin_url, &db_name, pool).await;
 }
+
+#[tokio::test]
+async fn notifications_batch_b_crud_encryption_ssrf_injection_rbac_and_mock_http() {
+    let admin_url = match std::env::var("TEST_DATABASE_URL") {
+        Ok(u) if !u.is_empty() => u,
+        _ => {
+            eprintln!("skipping notifications_batch_b_crud_encryption_ssrf_injection_rbac_and_mock_http: TEST_DATABASE_URL unset");
+            return;
+        }
+    };
+
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let server = spawn_server(pool.clone()).await;
+
+    let owner_a = seed_org_and_user(&pool, "org-nb-a", "user-nb-a", "nba@example.com", "owner", &[], &[], &[], true).await;
+    let owner_b = seed_org_and_user(&pool, "org-nb-b", "user-nb-b", "nbb@example.com", "owner", &[], &[], &[], true).await;
+    let member_a = seed_org_and_user(&pool, "org-nb-a", "mem-nb-a", "mnba@example.com", "member", &[], &[], &[], false).await;
+
+    type CapturedB = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    let captured: CapturedB = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured);
+    let mock_app = axum::Router::new().fallback(move |req: axum::http::Request<axum::body::Body>| {
+        let cap_clone = Arc::clone(&cap_clone);
+        async move {
+            let path = req.uri().path().to_owned();
+            let custom_hdr = req
+                .headers()
+                .get("x-custom-secret")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            cap_clone.lock().unwrap().push((path, custom_hdr));
+            axum::http::StatusCode::OK
+        }
+    });
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let mock_addr = mock_listener.local_addr().expect("mock addr");
+    let mock_handle = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+    let mock_base = format!("http://{mock_addr}");
+
+    // --- 1. SSRF rejection on Mattermost, Teams, Lark, Custom ---
+    let ssrf_urls = [
+        "http://169.254.169.254/latest/meta-data",
+        "http://100.100.100.200/latest/meta-data",
+        "http://[64:ff9b::169.254.169.254]/",
+        "http://2852039166/",
+    ];
+    for bad in ssrf_urls {
+        let r = trpc_mutate(server.addr, "notification.createMattermost", json!({
+            "name": "bad-mm", "webhookUrl": bad
+        }), &owner_a).await;
+        assert_eq!(error_code(&r), "BAD_REQUEST", "createMattermost SSRF {bad}");
+        let r = trpc_mutate(server.addr, "notification.testMattermostConnection", json!({
+            "webhookUrl": bad
+        }), &owner_a).await;
+        assert_eq!(error_code(&r), "BAD_REQUEST", "testMattermostConnection SSRF {bad}");
+
+        let r = trpc_mutate(server.addr, "notification.createTeams", json!({
+            "name": "bad-teams", "webhookUrl": bad
+        }), &owner_a).await;
+        assert_eq!(error_code(&r), "BAD_REQUEST", "createTeams SSRF {bad}");
+        let r = trpc_mutate(server.addr, "notification.testTeamsConnection", json!({
+            "webhookUrl": bad
+        }), &owner_a).await;
+        assert_eq!(error_code(&r), "BAD_REQUEST", "testTeamsConnection SSRF {bad}");
+
+        let r = trpc_mutate(server.addr, "notification.createLark", json!({
+            "name": "bad-lark", "webhookUrl": bad
+        }), &owner_a).await;
+        assert_eq!(error_code(&r), "BAD_REQUEST", "createLark SSRF {bad}");
+        let r = trpc_mutate(server.addr, "notification.testLarkConnection", json!({
+            "webhookUrl": bad
+        }), &owner_a).await;
+        assert_eq!(error_code(&r), "BAD_REQUEST", "testLarkConnection SSRF {bad}");
+
+        let r = trpc_mutate(server.addr, "notification.createCustom", json!({
+            "name": "bad-custom", "endpoint": bad
+        }), &owner_a).await;
+        assert_eq!(error_code(&r), "BAD_REQUEST", "createCustom SSRF {bad}");
+        let r = trpc_mutate(server.addr, "notification.testCustomConnection", json!({
+            "endpoint": bad
+        }), &owner_a).await;
+        assert_eq!(error_code(&r), "BAD_REQUEST", "testCustomConnection SSRF {bad}");
+    }
+
+    // --- 2. Header injection & forbidden headers on Custom ---
+    for bad_headers in [
+        json!({ "X-Evil\r\nInjected": "1" }),
+        json!({ "X-Evil": "val\r\nInjected: 1" }),
+        json!({ "X-Evil": "val\0nul" }),
+        json!({ "Host": "evil.example.com" }),
+        json!({ "Content-Length": "999" }),
+    ] {
+        let r = trpc_mutate(server.addr, "notification.createCustom", json!({
+            "name": "bad-hdr", "endpoint": format!("{mock_base}/custom"), "headers": bad_headers
+        }), &owner_a).await;
+        assert_eq!(error_code(&r), "BAD_REQUEST", "createCustom bad headers {bad_headers}");
+        let r = trpc_mutate(server.addr, "notification.testCustomConnection", json!({
+            "endpoint": format!("{mock_base}/custom"), "headers": bad_headers
+        }), &owner_a).await;
+        assert_eq!(error_code(&r), "BAD_REQUEST", "testCustomConnection bad headers {bad_headers}");
+    }
+
+    // --- 3. CRLF / invalid email rejection on Resend ---
+    let r = trpc_mutate(server.addr, "notification.createResend", json!({
+        "name": "bad-resend", "apiKey": "re_test_123", "fromAddress": "bad\r\n@example.com", "toAddresses": ["ok@example.com"]
+    }), &owner_a).await;
+    assert_eq!(error_code(&r), "BAD_REQUEST");
+    let r = trpc_mutate(server.addr, "notification.createResend", json!({
+        "name": "bad-resend2", "apiKey": "re_test_123", "fromAddress": "ok@example.com", "toAddresses": ["bad\n@example.com"]
+    }), &owner_a).await;
+    assert_eq!(error_code(&r), "BAD_REQUEST");
+    let r = trpc_mutate(server.addr, "notification.testResendConnection", json!({
+        "apiKey": "re_test_123", "fromAddress": "not-an-email", "toAddresses": ["ok@example.com"]
+    }), &owner_a).await;
+    assert_eq!(error_code(&r), "BAD_REQUEST");
+
+    // --- 4. CRUD & enc:v1: encryption & zero secret leakage ---
+    // Mattermost
+    let mm_secret = format!("{mock_base}/mm/secret-123");
+    let r = trpc_mutate(server.addr, "notification.createMattermost", json!({
+        "name": "Ops MM", "webhookUrl": mm_secret, "channel": "ops", "username": "Dogploy"
+    }), &owner_a).await;
+    let mm_created = unwrap_result(&r);
+    assert!(!r.raw_body.contains(&mm_secret));
+    assert!(!r.raw_body.contains("enc:v1:"));
+    let mm_nid = mm_created["notificationId"].as_str().unwrap().to_owned();
+    let mm_id = mm_created["mattermostId"].as_str().unwrap().to_owned();
+    let db_mm_wh: String = sqlx::query_scalar(r#"SELECT "webhookUrl" FROM "mattermost" WHERE "mattermostId" = $1"#)
+        .bind(&mm_id).fetch_one(&pool).await.unwrap();
+    assert!(db_mm_wh.starts_with("enc:v1:"));
+    let r = trpc_mutate(server.addr, "notification.updateMattermost", json!({
+        "notificationId": mm_nid, "mattermostId": mm_id, "name": "Ops MM 2", "channel": "deploys"
+    }), &owner_a).await;
+    let mm_updated = unwrap_result(&r);
+    assert_eq!(mm_updated["name"].as_str(), Some("Ops MM 2"));
+    assert_eq!(mm_updated["mattermost"]["channel"].as_str(), Some("deploys"));
+    let db_mm_wh2: String = sqlx::query_scalar(r#"SELECT "webhookUrl" FROM "mattermost" WHERE "mattermostId" = $1"#)
+        .bind(&mm_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(db_mm_wh, db_mm_wh2, "omitted mattermost webhookUrl must be preserved");
+
+    // Teams
+    let teams_secret = format!("{mock_base}/teams/secret-456");
+    let r = trpc_mutate(server.addr, "notification.createTeams", json!({
+        "name": "Ops Teams", "webhookUrl": teams_secret
+    }), &owner_a).await;
+    let teams_created = unwrap_result(&r);
+    assert!(!r.raw_body.contains(&teams_secret));
+    assert!(!r.raw_body.contains("enc:v1:"));
+    let teams_nid = teams_created["notificationId"].as_str().unwrap().to_owned();
+    let teams_id = teams_created["teamsId"].as_str().unwrap().to_owned();
+    let db_teams_wh: String = sqlx::query_scalar(r#"SELECT "webhookUrl" FROM "teams" WHERE "teamsId" = $1"#)
+        .bind(&teams_id).fetch_one(&pool).await.unwrap();
+    assert!(db_teams_wh.starts_with("enc:v1:"));
+    let r = trpc_mutate(server.addr, "notification.updateTeams", json!({
+        "notificationId": teams_nid, "teamsId": teams_id, "name": "Ops Teams 2"
+    }), &owner_a).await;
+    assert_eq!(unwrap_result(&r)["name"].as_str(), Some("Ops Teams 2"));
+
+    // Lark
+    let lark_secret = format!("{mock_base}/lark/secret-789");
+    let r = trpc_mutate(server.addr, "notification.createLark", json!({
+        "name": "Ops Lark", "webhookUrl": lark_secret
+    }), &owner_a).await;
+    let lark_created = unwrap_result(&r);
+    assert!(!r.raw_body.contains(&lark_secret));
+    assert!(!r.raw_body.contains("enc:v1:"));
+    let lark_nid = lark_created["notificationId"].as_str().unwrap().to_owned();
+    let lark_id = lark_created["larkId"].as_str().unwrap().to_owned();
+    let db_lark_wh: String = sqlx::query_scalar(r#"SELECT "webhookUrl" FROM "lark" WHERE "larkId" = $1"#)
+        .bind(&lark_id).fetch_one(&pool).await.unwrap();
+    assert!(db_lark_wh.starts_with("enc:v1:"));
+    let r = trpc_mutate(server.addr, "notification.updateLark", json!({
+        "notificationId": lark_nid, "larkId": lark_id, "name": "Ops Lark 2"
+    }), &owner_a).await;
+    assert_eq!(unwrap_result(&r)["name"].as_str(), Some("Ops Lark 2"));
+
+    // Resend
+    let resend_secret = "re_super_secret_api_key_999";
+    let r = trpc_mutate(server.addr, "notification.createResend", json!({
+        "name": "Ops Resend", "apiKey": resend_secret, "fromAddress": "noreply@example.com", "toAddresses": ["ops@example.com"]
+    }), &owner_a).await;
+    let resend_created = unwrap_result(&r);
+    assert!(!r.raw_body.contains(resend_secret));
+    assert!(!r.raw_body.contains("enc:v1:"));
+    let resend_nid = resend_created["notificationId"].as_str().unwrap().to_owned();
+    let resend_id = resend_created["resendId"].as_str().unwrap().to_owned();
+    let db_resend_key: String = sqlx::query_scalar(r#"SELECT "apiKey" FROM "resend" WHERE "resendId" = $1"#)
+        .bind(&resend_id).fetch_one(&pool).await.unwrap();
+    assert!(db_resend_key.starts_with("enc:v1:"));
+    let r = trpc_mutate(server.addr, "notification.updateResend", json!({
+        "notificationId": resend_nid, "resendId": resend_id, "toAddresses": ["ops@example.com", "sec@example.com"]
+    }), &owner_a).await;
+    let resend_updated = unwrap_result(&r);
+    assert!(!r.raw_body.contains("enc:v1:"));
+    assert_eq!(resend_updated["resend"]["toAddresses"].as_array().unwrap().len(), 2);
+
+    // Custom
+    let custom_secret = format!("{mock_base}/custom/secret-000");
+    let custom_hdr_secret = "bearer-custom-token-abc";
+    let r = trpc_mutate(server.addr, "notification.createCustom", json!({
+        "name": "Ops Custom", "endpoint": custom_secret, "headers": { "X-Custom-Secret": custom_hdr_secret }
+    }), &owner_a).await;
+    let custom_created = unwrap_result(&r);
+    assert!(!r.raw_body.contains(&custom_secret));
+    assert!(!r.raw_body.contains(custom_hdr_secret));
+    assert!(!r.raw_body.contains("enc:v1:"));
+    let custom_nid = custom_created["notificationId"].as_str().unwrap().to_owned();
+    let custom_id = custom_created["customId"].as_str().unwrap().to_owned();
+    let (db_custom_ep, db_custom_hdr): (String, Option<Value>) = sqlx::query_as(
+        r#"SELECT "endpoint", "headers" FROM "custom" WHERE "customId" = $1"#,
+    ).bind(&custom_id).fetch_one(&pool).await.unwrap();
+    assert!(db_custom_ep.starts_with("enc:v1:"));
+    assert!(db_custom_hdr.as_ref().and_then(Value::as_str).unwrap().starts_with("enc:v1:"));
+    // Clear custom.headers via explicit null
+    let r = trpc_mutate(server.addr, "notification.updateCustom", json!({
+        "notificationId": custom_nid, "customId": custom_id, "headers": null
+    }), &owner_a).await;
+    assert_eq!(r.status, 200);
+    let db_custom_hdr_cleared: Option<Value> = sqlx::query_scalar(r#"SELECT "headers" FROM "custom" WHERE "customId" = $1"#)
+        .bind(&custom_id).fetch_one(&pool).await.unwrap();
+    assert!(db_custom_hdr_cleared.is_none());
+
+    // --- 5. Cross-org NOT_FOUND on all 5 update* ---
+    for (proc_name, payload) in [
+        ("notification.updateMattermost", json!({ "notificationId": mm_nid, "mattermostId": mm_id })),
+        ("notification.updateTeams", json!({ "notificationId": teams_nid, "teamsId": teams_id })),
+        ("notification.updateLark", json!({ "notificationId": lark_nid, "larkId": lark_id })),
+        ("notification.updateResend", json!({ "notificationId": resend_nid, "resendId": resend_id })),
+        ("notification.updateCustom", json!({ "notificationId": custom_nid, "customId": custom_id })),
+    ] {
+        let r = trpc_mutate(server.addr, proc_name, payload, &owner_b).await;
+        assert_eq!(error_code(&r), "NOT_FOUND", "cross-org {proc_name}");
+    }
+
+    // --- 6. Member RBAC FORBIDDEN ---
+    let r = trpc_mutate(server.addr, "notification.createMattermost", json!({
+        "name": "no", "webhookUrl": mm_secret
+    }), &member_a).await;
+    assert_eq!(error_code(&r), "FORBIDDEN");
+    let r = trpc_mutate(server.addr, "notification.testCustomConnection", json!({
+        "endpoint": format!("{mock_base}/custom/test")
+    }), &member_a).await;
+    assert_eq!(error_code(&r), "FORBIDDEN");
+
+    // --- 7. Live test*Connection against local mock server ---
+    let r = trpc_mutate(server.addr, "notification.testMattermostConnection", json!({
+        "webhookUrl": format!("{mock_base}/mm/test"), "channel": "alerts", "username": "Bot"
+    }), &owner_a).await;
+    assert_eq!(unwrap_result(&r), &json!(true));
+
+    let r = trpc_mutate(server.addr, "notification.testTeamsConnection", json!({
+        "webhookUrl": format!("{mock_base}/teams/test")
+    }), &owner_a).await;
+    assert_eq!(unwrap_result(&r), &json!(true));
+
+    let r = trpc_mutate(server.addr, "notification.testLarkConnection", json!({
+        "webhookUrl": format!("{mock_base}/lark/test")
+    }), &owner_a).await;
+    assert_eq!(unwrap_result(&r), &json!(true));
+
+    let r = trpc_mutate(server.addr, "notification.testCustomConnection", json!({
+        "endpoint": format!("{mock_base}/custom/test"),
+        "headers": { "X-Custom-Secret": "tok-b-123" }
+    }), &owner_a).await;
+    assert_eq!(unwrap_result(&r), &json!(true));
+
+    let paths = captured.lock().unwrap().clone();
+    assert!(paths.iter().any(|(p, _)| p == "/mm/test"));
+    assert!(paths.iter().any(|(p, _)| p == "/teams/test"));
+    assert!(paths.iter().any(|(p, _)| p == "/lark/test"));
+    assert!(paths.iter().any(|(p, h)| p == "/custom/test" && h.as_deref() == Some("tok-b-123")));
+
+    mock_handle.abort();
+    server.handle.abort();
+    let _ = server.services;
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}
