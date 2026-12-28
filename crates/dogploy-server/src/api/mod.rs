@@ -2,6 +2,7 @@
 
 pub mod application;
 pub mod azure_devops;
+pub mod backup;
 pub mod bitbucket;
 pub mod certificates;
 pub mod compose;
@@ -76,6 +77,7 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     domain::register(&mut router, Arc::clone(&services));
     deployment::register(&mut router, Arc::clone(&services));
     destination::register(&mut router, Arc::clone(&services));
+    backup::register(&mut router, Arc::clone(&services));
     rollback::register(&mut router, Arc::clone(&services));
     patch::register(&mut router, Arc::clone(&services));
     settings::register(&mut router, Arc::clone(&services));

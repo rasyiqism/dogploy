@@ -845,3 +845,479 @@ async fn destination_encryption_zero_leaks_ssrf_rbac_and_isolation() {
     server.handle.abort();
     teardown_temp_db(&admin_url, &db_name, pool).await;
 }
+
+async fn seed_project_env_pg_compose(
+    services: &AppServices,
+    org_id: &str,
+    prefix: &str,
+) -> (String, String, String, String) {
+    let project_id = format!("{prefix}-proj");
+    let env_id = format!("{prefix}-env");
+    let pg_id = format!("{prefix}-pg");
+    let compose_id = format!("{prefix}-cmp");
+    let now = Utc::now().to_rfc3339();
+
+    sqlx::query(
+        r#"
+        INSERT INTO "project" ("projectId", "name", "organizationId", "createdAt")
+        VALUES ($1, $2, $3, $4)
+        "#,
+    )
+    .bind(&project_id)
+    .bind(format!("{prefix} Project"))
+    .bind(org_id)
+    .bind(&now)
+    .execute(&services.pool)
+    .await
+    .expect("insert project");
+
+    sqlx::query(
+        r#"
+        INSERT INTO "environment" ("environmentId", "name", "projectId", "createdAt")
+        VALUES ($1, 'production', $2, $3)
+        "#,
+    )
+    .bind(&env_id)
+    .bind(&project_id)
+    .bind(&now)
+    .execute(&services.pool)
+    .await
+    .expect("insert environment");
+
+    sqlx::query(
+        r#"
+        INSERT INTO "postgres" (
+            "postgresId", "name", "appName", "databaseName", "databaseUser",
+            "databasePassword", "dockerImage", "environmentId", "createdAt"
+        )
+        VALUES ($1, $2, $3, 'appdb', 'pguser', 'SecretPass123', 'postgres:16', $4, $5)
+        "#,
+    )
+    .bind(&pg_id)
+    .bind(format!("{prefix} Postgres"))
+    .bind(format!("{prefix}-pg-app"))
+    .bind(&env_id)
+    .bind(&now)
+    .execute(&services.pool)
+    .await
+    .expect("insert postgres");
+
+    sqlx::query(
+        r#"
+        INSERT INTO "compose" (
+            "composeId", "name", "appName", "environmentId", "createdAt"
+        )
+        VALUES ($1, $2, $3, $4, $5)
+        "#,
+    )
+    .bind(&compose_id)
+    .bind(format!("{prefix} Compose"))
+    .bind(format!("{prefix}-cmp-app"))
+    .bind(&env_id)
+    .bind(&now)
+    .execute(&services.pool)
+    .await
+    .expect("insert compose");
+
+    (project_id, env_id, pg_id, compose_id)
+}
+
+#[tokio::test]
+async fn backup_crud_isolation_traversal_sensitive_and_rbac() {
+    let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping backup integration test: TEST_DATABASE_URL not set");
+        return;
+    };
+
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let server = spawn_server(pool.clone()).await;
+
+    seed_user(&server.services, "bak-owner-a", "bak-owner-a@example.com").await;
+    seed_user(&server.services, "bak-owner-b", "bak-owner-b@example.com").await;
+    seed_org(&server.services, "bak-org-a", "Backup Org A", "bak-owner-a", true).await;
+    seed_org(&server.services, "bak-org-b", "Backup Org B", "bak-owner-b", false).await;
+
+    let owner_a = seed_user_and_session(
+        &server.services,
+        "bak-owner-a",
+        "bak-owner-a@example.com",
+        "bak-org-a",
+        "owner",
+        0,
+        true,
+    )
+    .await;
+    let owner_a_stale = seed_user_and_session(
+        &server.services,
+        "bak-owner-a-stale",
+        "bak-owner-a-stale@example.com",
+        "bak-org-a",
+        "owner",
+        600,
+        false,
+    )
+    .await;
+    let member_a = seed_user_and_session(
+        &server.services,
+        "bak-member-a",
+        "bak-member-a@example.com",
+        "bak-org-a",
+        "member",
+        0,
+        true,
+    )
+    .await;
+    let owner_b = seed_user_and_session(
+        &server.services,
+        "bak-owner-b",
+        "bak-owner-b@example.com",
+        "bak-org-b",
+        "owner",
+        0,
+        true,
+    )
+    .await;
+
+    let (_, _, pg_a_id, compose_a_id) =
+        seed_project_env_pg_compose(&server.services, "bak-org-a", "org-a").await;
+    let (_, _, pg_b_id, _) =
+        seed_project_env_pg_compose(&server.services, "bak-org-b", "org-b").await;
+
+    let dest_a_resp = trpc_mutation(
+        server.addr,
+        "destination.create",
+        json!({
+            "name": "Org A Dest",
+            "provider": "Minio",
+            "accessKey": "AKIA_BAK_A",
+            "secretAccessKey": "SECRET_BAK_A",
+            "bucket": "bak-a-bucket",
+            "region": "us-east-1",
+            "endpoint": "http://10.0.0.21:9000"
+        }),
+        &owner_a,
+    )
+    .await;
+    let dest_a_id = ok_data(&dest_a_resp)["destinationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let dest_b_resp = trpc_mutation(
+        server.addr,
+        "destination.create",
+        json!({
+            "name": "Org B Dest",
+            "provider": "Minio",
+            "accessKey": "AKIA_BAK_B",
+            "secretAccessKey": "SECRET_BAK_B",
+            "bucket": "bak-b-bucket",
+            "region": "us-east-1",
+            "endpoint": "http://10.0.0.22:9000"
+        }),
+        &owner_b,
+    )
+    .await;
+    let dest_b_id = ok_data(&dest_b_resp)["destinationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. CRUD for Postgres DB backup
+    let create_pg = trpc_mutation(
+        server.addr,
+        "backup.create",
+        json!({
+            "schedule": "0 2 * * *",
+            "enabled": true,
+            "prefix": "db/pg",
+            "customName": "nightly-pg",
+            "destinationId": dest_a_id,
+            "keepLatestCount": 7,
+            "database": "appdb",
+            "databaseType": "postgres",
+            "backupType": "database",
+            "postgresId": pg_a_id
+        }),
+        &owner_a,
+    )
+    .await;
+    let pg_bak_id = ok_data(&create_pg)["backupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_no_secrets_leaked(&create_pg, &["AKIA_BAK_A", "SECRET_BAK_A"]);
+
+    let one_pg = trpc_query(
+        server.addr,
+        "backup.one",
+        json!({ "backupId": pg_bak_id }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(ok_data(&one_pg)["prefix"], "db/pg");
+    assert_eq!(ok_data(&one_pg)["keepLatestCount"], 7);
+    assert_no_secrets_leaked(&one_pg, &["AKIA_BAK_A", "SECRET_BAK_A"]);
+
+    let upd_pg = trpc_mutation(
+        server.addr,
+        "backup.update",
+        json!({
+            "backupId": pg_bak_id,
+            "schedule": "0 4 * * *",
+            "enabled": false,
+            "prefix": "db/pg-v2",
+            "destinationId": dest_a_id,
+            "database": "appdb",
+            "databaseType": "postgres",
+            "keepLatestCount": 14,
+            "customName": "daily-pg"
+        }),
+        &owner_a,
+    )
+    .await;
+    let upd_data = ok_data(&upd_pg);
+    assert_eq!(upd_data["schedule"], "0 4 * * *");
+    assert_eq!(upd_data["prefix"], "db/pg-v2");
+    assert_eq!(upd_data["keepLatestCount"], 14);
+    assert_eq!(upd_data["enabled"], false);
+
+    // 2. CRUD for Compose backup
+    let create_cmp = trpc_mutation(
+        server.addr,
+        "backup.create",
+        json!({
+            "schedule": "@daily",
+            "enabled": true,
+            "prefix": "compose/app",
+            "destinationId": dest_a_id,
+            "database": "appdb",
+            "databaseType": "postgres",
+            "backupType": "compose",
+            "composeId": compose_a_id,
+            "serviceName": "db",
+            "metadata": { "postgres": { "databaseUser": "postgres" } }
+        }),
+        &owner_a,
+    )
+    .await;
+    let cmp_bak_id = ok_data(&create_cmp)["backupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 3. Cross-org NOT_FOUND checks
+    let x_create_dest = trpc_mutation(
+        server.addr,
+        "backup.create",
+        json!({
+            "schedule": "0 2 * * *",
+            "prefix": "db/pg",
+            "destinationId": dest_b_id,
+            "database": "appdb",
+            "databaseType": "postgres",
+            "backupType": "database",
+            "postgresId": pg_a_id
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(err_code(&x_create_dest), "NOT_FOUND");
+
+    let x_create_pg = trpc_mutation(
+        server.addr,
+        "backup.create",
+        json!({
+            "schedule": "0 2 * * *",
+            "prefix": "db/pg",
+            "destinationId": dest_a_id,
+            "database": "appdb",
+            "databaseType": "postgres",
+            "backupType": "database",
+            "postgresId": pg_b_id
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(err_code(&x_create_pg), "NOT_FOUND");
+
+    let x_one = trpc_query(
+        server.addr,
+        "backup.one",
+        json!({ "backupId": pg_bak_id }),
+        &owner_b,
+    )
+    .await;
+    assert_eq!(err_code(&x_one), "NOT_FOUND");
+
+    let x_update = trpc_mutation(
+        server.addr,
+        "backup.update",
+        json!({
+            "backupId": pg_bak_id,
+            "schedule": "0 2 * * *",
+            "prefix": "db/pg",
+            "destinationId": dest_b_id,
+            "database": "appdb",
+            "databaseType": "postgres"
+        }),
+        &owner_b,
+    )
+    .await;
+    assert_eq!(err_code(&x_update), "NOT_FOUND");
+
+    let x_remove = trpc_mutation(
+        server.addr,
+        "backup.remove",
+        json!({ "backupId": pg_bak_id }),
+        &owner_b,
+    )
+    .await;
+    assert_eq!(err_code(&x_remove), "NOT_FOUND");
+
+    let x_list = trpc_query(
+        server.addr,
+        "backup.listBackupFilesByBackupId",
+        json!({ "backupId": pg_bak_id }),
+        &owner_b,
+    )
+    .await;
+    assert_eq!(err_code(&x_list), "NOT_FOUND");
+
+    let x_dl = trpc_mutation(
+        server.addr,
+        "backup.getDownloadUrl",
+        json!({ "backupId": pg_bak_id, "fileName": "dump.sql.gz" }),
+        &owner_b,
+    )
+    .await;
+    assert_eq!(err_code(&x_dl), "NOT_FOUND");
+
+    // 4. Path traversal & injection rejection
+    for bad in ["../etc/passwd", "foo/../../bar", "a\0b", "a\r\nb"] {
+        let r_prefix = trpc_mutation(
+            server.addr,
+            "backup.create",
+            json!({
+                "schedule": "0 2 * * *",
+                "prefix": bad,
+                "destinationId": dest_a_id,
+                "database": "appdb",
+                "databaseType": "postgres",
+                "backupType": "database",
+                "postgresId": pg_a_id
+            }),
+            &owner_a,
+        )
+        .await;
+        assert_eq!(
+            err_code(&r_prefix),
+            "BAD_REQUEST",
+            "bad prefix {bad:?} must be rejected"
+        );
+
+        let r_custom = trpc_mutation(
+            server.addr,
+            "backup.create",
+            json!({
+                "schedule": "0 2 * * *",
+                "prefix": "db/pg",
+                "customName": bad,
+                "destinationId": dest_a_id,
+                "database": "appdb",
+                "databaseType": "postgres",
+                "backupType": "database",
+                "postgresId": pg_a_id
+            }),
+            &owner_a,
+        )
+        .await;
+        assert_eq!(
+            err_code(&r_custom),
+            "BAD_REQUEST",
+            "bad customName {bad:?} must be rejected"
+        );
+
+        let r_restore = trpc_mutation(
+            server.addr,
+            "backup.restoreBackupWithLogs",
+            json!({
+                "databaseId": pg_a_id,
+                "databaseType": "postgres",
+                "backupType": "database",
+                "databaseName": "appdb",
+                "backupFile": bad,
+                "destinationId": dest_a_id
+            }),
+            &owner_a,
+        )
+        .await;
+        assert_eq!(
+            err_code(&r_restore),
+            "BAD_REQUEST",
+            "bad backupFile {bad:?} must be rejected"
+        );
+    }
+
+    // 5. Web-server backup requires owner/admin
+    let create_ws = trpc_mutation(
+        server.addr,
+        "backup.create",
+        json!({
+            "schedule": "0 3 * * *",
+            "enabled": false,
+            "prefix": "webserver",
+            "destinationId": dest_a_id,
+            "database": "webserver",
+            "databaseType": "web-server",
+            "backupType": "database"
+        }),
+        &owner_a,
+    )
+    .await;
+    let ws_bak_id = ok_data(&create_ws)["backupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let m_ws = trpc_mutation(
+        server.addr,
+        "backup.manualBackupWebServer",
+        json!({ "backupId": ws_bak_id }),
+        &member_a,
+    )
+    .await;
+    assert_eq!(err_code(&m_ws), "FORBIDDEN");
+
+    // 6. Sensitive verification enforced on remove
+    let stale_remove = trpc_mutation(
+        server.addr,
+        "backup.remove",
+        json!({ "backupId": pg_bak_id }),
+        &owner_a_stale,
+    )
+    .await;
+    assert_eq!(err_code(&stale_remove), "FORBIDDEN");
+    assert!(
+        stale_remove
+            .raw_body
+            .contains("SENSITIVE_VERIFICATION_REQUIRED"),
+        "expected SENSITIVE_VERIFICATION_REQUIRED, got: {}",
+        stale_remove.raw_body
+    );
+
+    // Verified owner removes all created backups
+    for id in [&pg_bak_id, &cmp_bak_id, &ws_bak_id] {
+        let rm = trpc_mutation(
+            server.addr,
+            "backup.remove",
+            json!({ "backupId": id }),
+            &owner_a,
+        )
+        .await;
+        assert_eq!(ok_data(&rm)["backupId"], id.as_str());
+    }
+
+    server.handle.abort();
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}

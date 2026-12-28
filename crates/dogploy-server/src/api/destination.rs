@@ -185,7 +185,7 @@ fn destination_option_row_to_json(row: &PgRow) -> Value {
     })
 }
 
-fn validate_no_control_chars(label: &str, value: &str) -> Result<(), TrpcError> {
+pub(super) fn validate_no_control_chars(label: &str, value: &str) -> Result<(), TrpcError> {
     if value.bytes().any(|b| b.is_ascii_control()) {
         return Err(TrpcError::bad_request(format!(
             "{label} must not contain control characters or newlines"
@@ -201,7 +201,7 @@ fn validate_required_no_control(label: &str, value: &str) -> Result<(), TrpcErro
     validate_no_control_chars(label, value)
 }
 
-fn validate_bucket(bucket: &str) -> Result<(), TrpcError> {
+pub(super) fn validate_bucket(bucket: &str) -> Result<(), TrpcError> {
     if bucket.trim().is_empty() {
         return Err(TrpcError::bad_request("bucket is required"));
     }
@@ -215,7 +215,7 @@ fn validate_bucket(bucket: &str) -> Result<(), TrpcError> {
     Ok(())
 }
 
-fn validate_additional_flag(flag: &str) -> Result<(), TrpcError> {
+pub(super) fn validate_additional_flag(flag: &str) -> Result<(), TrpcError> {
     let trimmed = flag.trim();
     if trimmed.is_empty() || trimmed != flag {
         return Err(TrpcError::bad_request(
@@ -265,14 +265,14 @@ fn validate_additional_flag(flag: &str) -> Result<(), TrpcError> {
     Ok(())
 }
 
-fn validate_additional_flags(flags: &[String]) -> Result<(), TrpcError> {
+pub(super) fn validate_additional_flags(flags: &[String]) -> Result<(), TrpcError> {
     for flag in flags {
         validate_additional_flag(flag)?;
     }
     Ok(())
 }
 
-async fn validate_endpoint(endpoint: &str) -> Result<(), TrpcError> {
+pub(super) async fn validate_endpoint(endpoint: &str) -> Result<(), TrpcError> {
     if endpoint.is_empty() {
         return Ok(());
     }
@@ -281,7 +281,7 @@ async fn validate_endpoint(endpoint: &str) -> Result<(), TrpcError> {
     Ok(())
 }
 
-fn validate_key_pair(access_key: &str, secret_access_key: &str) -> Result<(), TrpcError> {
+pub(super) fn validate_key_pair(access_key: &str, secret_access_key: &str) -> Result<(), TrpcError> {
     let has_access = !access_key.trim().is_empty();
     let has_secret = !secret_access_key.trim().is_empty();
     if has_access != has_secret {
@@ -292,7 +292,7 @@ fn validate_key_pair(access_key: &str, secret_access_key: &str) -> Result<(), Tr
     Ok(())
 }
 
-fn assert_env_auth_allowed(
+pub(super) fn assert_env_auth_allowed(
     access_key: &str,
     secret_access_key: &str,
     role: &str,
@@ -307,6 +307,74 @@ fn assert_env_auth_allowed(
         ));
     }
     Ok(())
+}
+
+/// Decrypted destination configuration scoped to a single organization.
+/// Never serialize or log this struct.
+pub(super) struct DestinationSecrets {
+    pub provider: Option<String>,
+    pub access_key: String,
+    pub secret_access_key: String,
+    pub bucket: String,
+    pub region: String,
+    pub endpoint: String,
+    pub additional_flags: Vec<String>,
+    #[allow(dead_code)]
+    pub encryption_enabled: bool,
+    #[allow(dead_code)]
+    pub encryption_key: Option<String>,
+}
+
+/// Loads and decrypts an organization-scoped destination row, returning
+/// `NOT_FOUND` for missing or cross-org IDs.
+pub(super) async fn load_destination_secrets(
+    services: &AppServices,
+    destination_id: &str,
+    org_id: &str,
+) -> Result<DestinationSecrets, TrpcError> {
+    let row = sqlx::query(
+        r#"
+        SELECT
+            "provider", "accessKey", "secretAccessKey",
+            "bucket", "region", "endpoint", "additionalFlags",
+            "encryptionEnabled", "encryptionKey"
+        FROM "destination"
+        WHERE "destinationId" = $1 AND "organizationId" = $2
+        LIMIT 1
+        "#,
+    )
+    .bind(destination_id)
+    .bind(org_id)
+    .fetch_optional(&services.pool)
+    .await
+    .map_err(map_db_err)?
+    .ok_or_else(|| TrpcError::new(TrpcErrorCode::NotFound, "Destination not found"))?;
+
+    let enc_access: String = row.get("accessKey");
+    let enc_secret: String = row.get("secretAccessKey");
+    let enc_key: Option<String> = row.get("encryptionKey");
+
+    let access_key = decrypt_secret_opt(&services.cipher, Some(&enc_access))?.unwrap_or_default();
+    let secret_access_key =
+        decrypt_secret_opt(&services.cipher, Some(&enc_secret))?.unwrap_or_default();
+    let encryption_key = match enc_key {
+        Some(k) if !k.is_empty() => decrypt_secret_opt(&services.cipher, Some(&k))?,
+        _ => None,
+    };
+
+    Ok(DestinationSecrets {
+        provider: row.get("provider"),
+        access_key,
+        secret_access_key,
+        bucket: row.get("bucket"),
+        region: row.get("region"),
+        endpoint: row.get("endpoint"),
+        additional_flags: row
+            .get::<Option<Vec<String>>, _>("additionalFlags")
+            .unwrap_or_default(),
+        encryption_enabled: row.get("encryptionEnabled"),
+        encryption_key,
+    })
 }
 
 fn validate_encryption_key(key: &str) -> Result<(), TrpcError> {
@@ -336,13 +404,14 @@ fn encrypt_optional_secret(
     })
 }
 
-/// Builds a secret-safe `rclone --config "$cfgf" lsd` shell command and its
-/// stdin INI config payload.
+/// Builds a secret-safe rclone INI config payload and shell command using an
+/// arbitrary pre-validated rclone subcommand/arguments list.
 ///
 /// Credentials are NEVER placed on the command argv; they are piped over stdin
 /// into a `mktemp` file created under `umask 077` and removed via `trap` on `EXIT`.
-pub fn build_rclone_config_and_cmd(
+pub(super) fn build_rclone_config_and_custom_cmd(
     params: &RcloneTestParams<'_>,
+    rclone_args: &[String],
 ) -> Result<RcloneCommand, TrpcError> {
     if let Some(p) = params.provider {
         validate_no_control_chars("provider", p)?;
@@ -359,7 +428,8 @@ pub fn build_rclone_config_and_cmd(
     if let Some(provider) = params.provider.filter(|s| !s.is_empty()) {
         cfg.push_str(&format!("provider = {provider}\n"));
     }
-    let has_keys = !params.access_key.trim().is_empty() && !params.secret_access_key.trim().is_empty();
+    let has_keys =
+        !params.access_key.trim().is_empty() && !params.secret_access_key.trim().is_empty();
     if has_keys {
         cfg.push_str(&format!("access_key_id = {}\n", params.access_key));
         cfg.push_str(&format!("secret_access_key = {}\n", params.secret_access_key));
@@ -374,17 +444,8 @@ pub fn build_rclone_config_and_cmd(
     }
     cfg.push_str("no_check_bucket = true\nforce_path_style = true\n");
 
-    let mut parts: Vec<String> = vec![
-        r#"rclone --config "$cfgf" lsd"#.to_owned(),
-        "--retries 1".to_owned(),
-        "--low-level-retries 1".to_owned(),
-        "--timeout 10s".to_owned(),
-        "--contimeout 5s".to_owned(),
-    ];
-    for flag in params.additional_flags {
-        parts.push(sq(flag)?);
-    }
-    parts.push(sq(&format!("dest:{}", params.bucket))?);
+    let mut parts: Vec<String> = vec![r#"rclone --config "$cfgf""#.to_owned()];
+    parts.extend(rclone_args.iter().cloned());
 
     let command = format!(
         r#"umask 077; cfgf="$(mktemp)" || exit 1; trap 'rm -f "$cfgf"' EXIT; cat > "$cfgf" || exit 1; {}"#,
@@ -395,6 +456,28 @@ pub fn build_rclone_config_and_cmd(
         command,
         config_stdin: cfg,
     })
+}
+
+/// Builds a secret-safe `rclone --config "$cfgf" lsd` shell command and its
+/// stdin INI config payload.
+///
+/// Credentials are NEVER placed on the command argv; they are piped over stdin
+/// into a `mktemp` file created under `umask 077` and removed via `trap` on `EXIT`.
+pub fn build_rclone_config_and_cmd(
+    params: &RcloneTestParams<'_>,
+) -> Result<RcloneCommand, TrpcError> {
+    let mut args = vec![
+        "lsd".to_owned(),
+        "--retries 1".to_owned(),
+        "--low-level-retries 1".to_owned(),
+        "--timeout 10s".to_owned(),
+        "--contimeout 5s".to_owned(),
+    ];
+    for flag in params.additional_flags {
+        args.push(sq(flag)?);
+    }
+    args.push(sq(&format!("dest:{}", params.bucket))?);
+    build_rclone_config_and_custom_cmd(params, &args)
 }
 
 /// Registers all 8 `destination.*` tRPC procedures.
