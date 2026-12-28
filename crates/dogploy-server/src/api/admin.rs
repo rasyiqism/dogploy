@@ -251,11 +251,21 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     .unwrap_or(0.0);
 
                 let incoming = parsed.agent_config;
-                let token = incoming
+                let raw_token = incoming
                     .as_ref()
                     .and_then(|c| c.token.clone())
                     .or(existing_token)
                     .unwrap_or_else(|| generate_random_secret(32));
+                let stored_token = if raw_token.starts_with("enc:v1:") {
+                    raw_token
+                } else {
+                    svc.cipher.encrypt(&raw_token).map_err(|e| {
+                        TrpcError::new(
+                            TrpcErrorCode::InternalServerError,
+                            format!("Failed to encrypt agent token: {e}"),
+                        )
+                    })?
+                };
                 let interval = incoming
                     .as_ref()
                     .and_then(|c| c.interval)
@@ -276,7 +286,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     .unwrap_or(existing_mem);
 
                 let next_config = json!({
-                    "token": token,
+                    "token": stored_token,
                     "interval": interval,
                     "retentionDays": retention_days,
                     "thresholds": {

@@ -2367,23 +2367,40 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
 
     // 61. settings.getOpenApiDocument (protected query — returns OpenAPI 3.1 JSON)
     {
+        let svc = Arc::clone(&services);
         router.register_query("settings.getOpenApiDocument", move |_input, ctx| {
+            let svc = Arc::clone(&svc);
             async move {
                 let _session = require_session(&ctx)?;
 
-                let proto = ctx
-                    .request_headers
-                    .get("x-forwarded-proto")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::trim)
-                    .filter(|p| *p == "http" || *p == "https")
-                    .unwrap_or("http");
-                let host = ctx
-                    .request_headers
-                    .get("host")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::trim)
-                    .filter(|h| !h.is_empty() && !h.bytes().any(|b| b < 0x20 || b == 0x7f))
+                let first_val = |name: &str| {
+                    ctx.request_headers
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.split(',').next())
+                        .map(str::trim)
+                };
+
+                let proto = if svc.trust_proxy {
+                    match first_val("x-forwarded-proto")
+                        .map(str::to_ascii_lowercase)
+                        .as_deref()
+                    {
+                        Some("https") => "https",
+                        _ => "http",
+                    }
+                } else {
+                    "http"
+                };
+
+                let candidate_host = if svc.trust_proxy {
+                    first_val("x-forwarded-host").or_else(|| first_val("host"))
+                } else {
+                    first_val("host")
+                };
+
+                let host = candidate_host
+                    .filter(|h| crate::routes::is_safe_host(h))
                     .unwrap_or("localhost:3000");
                 let server_url = format!("{proto}://{host}/api");
 

@@ -502,6 +502,22 @@ async fn phase4_admin_user_settings_and_enterprise_exclusions() {
         r.raw_body
     );
 
+    // Verify stored token in DB is encrypted with enc:v1: and not plaintext
+    let stored_token: String = sqlx::query_scalar(
+        r#"SELECT "agentConfig"->>'token' FROM "webServerSettings" WHERE "id" = 'wss-1'"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read stored agentConfig token");
+    assert!(
+        stored_token.starts_with("enc:v1:"),
+        "stored agentConfig.token must be encrypted with enc:v1:, got: {stored_token}"
+    );
+    assert!(
+        !stored_token.contains("NEW-SUPER-SECRET-TOKEN-XYZ"),
+        "stored agentConfig.token must not contain plaintext secret"
+    );
+
     // ------------------------------------------------------------------
     // 2. user.listPasskeys (strictly scoped, no public_key/credential_id)
     // ------------------------------------------------------------------
@@ -596,6 +612,7 @@ async fn phase4_admin_user_settings_and_enterprise_exclusions() {
     let r = trpc_query(srv.addr, "settings.getOpenApiDocument", None, &[], None).await;
     assert_eq!(r.status, 401, "unauthenticated must be 401: {}", r.raw_body);
 
+    // trust_proxy is false in spawn_server: x-forwarded-proto: https MUST be ignored
     let r = trpc_query(
         srv.addr,
         "settings.getOpenApiDocument",
@@ -608,9 +625,21 @@ async fn phase4_admin_user_settings_and_enterprise_exclusions() {
     let doc = data_of(&r);
     assert_eq!(doc["openapi"], json!("3.1.0"));
     assert_eq!(doc["info"]["title"], json!("Dokploy API"));
-    assert_eq!(doc["servers"][0]["url"], json!("https://panel.example.com/api"));
+    assert_eq!(doc["servers"][0]["url"], json!("http://panel.example.com/api"));
     assert!(doc["paths"].is_object());
     assert!(doc["components"]["securitySchemes"]["apiKey"].is_object());
+
+    // Unsafe Host header MUST fall back to localhost:3000
+    let r = trpc_query(
+        srv.addr,
+        "settings.getOpenApiDocument",
+        Some(&member_cookie),
+        &[("x-forwarded-proto", "https"), ("host", "evil.com/path@foo")],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "getOpenApiDocument unsafe host failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)["servers"][0]["url"], json!("http://localhost:3000/api"));
 
     // ------------------------------------------------------------------
     // 6. settings.pullUpdateImage (RBAC, sensitive verification, tag validation, honest 501)
