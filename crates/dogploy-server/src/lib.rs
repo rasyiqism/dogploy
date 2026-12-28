@@ -5,6 +5,7 @@ pub mod config;
 pub mod deployer;
 pub mod headers;
 pub mod routes;
+pub mod scheduler;
 pub mod spa;
 pub mod ws;
 

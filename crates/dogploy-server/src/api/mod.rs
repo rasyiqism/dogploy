@@ -37,6 +37,7 @@ pub mod redirects;
 pub mod redis;
 pub mod registry;
 pub mod rollback;
+pub mod schedule;
 pub mod security;
 pub mod sensitive_action;
 pub mod server;
@@ -45,6 +46,7 @@ pub mod settings;
 pub mod ssh_key;
 pub mod tag;
 pub mod user;
+pub mod volume_backups;
 pub mod webhooks;
 
 use std::sync::Arc;
@@ -78,6 +80,8 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     deployment::register(&mut router, Arc::clone(&services));
     destination::register(&mut router, Arc::clone(&services));
     backup::register(&mut router, Arc::clone(&services));
+    schedule::register(&mut router, Arc::clone(&services));
+    volume_backups::register(&mut router, Arc::clone(&services));
     rollback::register(&mut router, Arc::clone(&services));
     patch::register(&mut router, Arc::clone(&services));
     settings::register(&mut router, Arc::clone(&services));

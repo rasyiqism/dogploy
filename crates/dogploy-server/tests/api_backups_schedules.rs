@@ -1343,3 +1343,577 @@ async fn backup_crud_isolation_traversal_sensitive_and_rbac() {
     server.handle.abort();
     teardown_temp_db(&admin_url, &db_name, pool).await;
 }
+
+#[tokio::test]
+async fn schedule_crud_isolation_validation_sensitive_and_rbac() {
+    let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping schedule integration test: TEST_DATABASE_URL not set");
+        return;
+    };
+
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let server = spawn_server(pool.clone()).await;
+
+    seed_user(&server.services, "sch-owner-a", "sch-owner-a@example.com").await;
+    seed_user(&server.services, "sch-owner-b", "sch-owner-b@example.com").await;
+    seed_org(&server.services, "sch-org-a", "Schedule Org A", "sch-owner-a", true).await;
+    seed_org(&server.services, "sch-org-b", "Schedule Org B", "sch-owner-b", false).await;
+
+    let owner_a = seed_user_and_session(
+        &server.services,
+        "sch-owner-a",
+        "sch-owner-a@example.com",
+        "sch-org-a",
+        "owner",
+        0,
+        true,
+    )
+    .await;
+    let owner_a_stale = seed_user_and_session(
+        &server.services,
+        "sch-owner-a-stale",
+        "sch-owner-a-stale@example.com",
+        "sch-org-a",
+        "owner",
+        600,
+        false,
+    )
+    .await;
+    let member_a = seed_user_and_session(
+        &server.services,
+        "sch-member-a",
+        "sch-member-a@example.com",
+        "sch-org-a",
+        "member",
+        0,
+        true,
+    )
+    .await;
+    let owner_b = seed_user_and_session(
+        &server.services,
+        "sch-owner-b",
+        "sch-owner-b@example.com",
+        "sch-org-b",
+        "owner",
+        0,
+        true,
+    )
+    .await;
+
+    let (_proj_a, _env_a, pg_a_id, _cmp_a_id) =
+        seed_project_env_pg_compose(&server.services, "sch-org-a", "scha").await;
+    let (_proj_b, _env_b, pg_b_id, _cmp_b_id) =
+        seed_project_env_pg_compose(&server.services, "sch-org-b", "schb").await;
+
+    // 1. Create schedule for Org A postgres
+    let create_a = trpc_mutation(
+        server.addr,
+        "schedule.create",
+        json!({
+            "name": "Nightly Vacuum",
+            "cronExpression": "0 3 * * *",
+            "scheduleType": "postgres",
+            "postgresId": pg_a_id,
+            "command": "echo vacuum",
+            "script": "echo ok",
+            "enabled": true,
+            "timezone": "UTC"
+        }),
+        &owner_a,
+    )
+    .await;
+    let created_a = ok_data(&create_a);
+    let sch_a_id = created_a["scheduleId"].as_str().unwrap().to_owned();
+    assert_eq!(created_a["shellType"], "sh");
+    assert_eq!(created_a["scheduleType"], "postgres");
+
+    // 2. List & One
+    let list_resp = trpc_query(
+        server.addr,
+        "schedule.list",
+        json!({ "id": pg_a_id, "scheduleType": "postgres" }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(ok_data(&list_resp).as_array().unwrap().len(), 1);
+
+    let one_resp = trpc_query(
+        server.addr,
+        "schedule.one",
+        json!({ "scheduleId": sch_a_id }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(ok_data(&one_resp)["name"], "Nightly Vacuum");
+
+    // 3. Update (valid + retargeting rejection)
+    let upd_resp = trpc_mutation(
+        server.addr,
+        "schedule.update",
+        json!({
+            "scheduleId": sch_a_id,
+            "name": "Hourly Check",
+            "cronExpression": "0 * * * *",
+            "enabled": false
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(ok_data(&upd_resp)["name"], "Hourly Check");
+    assert_eq!(ok_data(&upd_resp)["enabled"], false);
+
+    let retarget = trpc_mutation(
+        server.addr,
+        "schedule.update",
+        json!({
+            "scheduleId": sch_a_id,
+            "scheduleType": "application"
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(err_code(&retarget), "BAD_REQUEST");
+
+    // 4. Invalid cron and timezone rejection
+    let bad_cron = trpc_mutation(
+        server.addr,
+        "schedule.create",
+        json!({
+            "name": "Bad Cron",
+            "cronExpression": "99 * * * *",
+            "scheduleType": "postgres",
+            "postgresId": pg_a_id,
+            "command": "echo hi"
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(err_code(&bad_cron), "BAD_REQUEST");
+
+    let bad_tz = trpc_mutation(
+        server.addr,
+        "schedule.create",
+        json!({
+            "name": "Bad TZ",
+            "cronExpression": "0 * * * *",
+            "scheduleType": "postgres",
+            "postgresId": pg_a_id,
+            "command": "echo hi",
+            "timezone": "UTC; rm -rf /"
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(err_code(&bad_tz), "BAD_REQUEST");
+
+    // 5. Cross-org NOT_FOUND
+    let x_one = trpc_query(
+        server.addr,
+        "schedule.one",
+        json!({ "scheduleId": sch_a_id }),
+        &owner_b,
+    )
+    .await;
+    assert_eq!(err_code(&x_one), "NOT_FOUND");
+
+    let x_create = trpc_mutation(
+        server.addr,
+        "schedule.create",
+        json!({
+            "name": "Cross Org",
+            "cronExpression": "0 0 * * *",
+            "scheduleType": "postgres",
+            "postgresId": pg_b_id,
+            "command": "echo nope"
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(err_code(&x_create), "NOT_FOUND");
+
+    let x_delete = trpc_mutation(
+        server.addr,
+        "schedule.delete",
+        json!({ "scheduleId": sch_a_id }),
+        &owner_b,
+    )
+    .await;
+    assert_eq!(err_code(&x_delete), "NOT_FOUND");
+
+    // 6. dokploy-server host schedule: member FORBIDDEN, owner allowed
+    let m_host = trpc_mutation(
+        server.addr,
+        "schedule.create",
+        json!({
+            "name": "Host Cleanup",
+            "cronExpression": "@daily",
+            "scheduleType": "dokploy-server",
+            "command": "echo cleanup"
+        }),
+        &member_a,
+    )
+    .await;
+    assert_eq!(err_code(&m_host), "FORBIDDEN");
+
+    let o_host = trpc_mutation(
+        server.addr,
+        "schedule.create",
+        json!({
+            "name": "Host Cleanup",
+            "cronExpression": "@daily",
+            "scheduleType": "dokploy-server",
+            "command": "echo cleanup"
+        }),
+        &owner_a,
+    )
+    .await;
+    let host_sch_id = ok_data(&o_host)["scheduleId"].as_str().unwrap().to_owned();
+
+    let m_list_host = trpc_query(
+        server.addr,
+        "schedule.list",
+        json!({ "id": "ignored", "scheduleType": "dokploy-server" }),
+        &member_a,
+    )
+    .await;
+    assert_eq!(err_code(&m_list_host), "FORBIDDEN");
+
+    // 7. Sensitive verification enforced on schedule.delete
+    let stale_del = trpc_mutation(
+        server.addr,
+        "schedule.delete",
+        json!({ "scheduleId": sch_a_id }),
+        &owner_a_stale,
+    )
+    .await;
+    assert_eq!(err_code(&stale_del), "FORBIDDEN");
+    assert!(
+        stale_del.raw_body.contains("SENSITIVE_VERIFICATION_REQUIRED"),
+        "expected SENSITIVE_VERIFICATION_REQUIRED, got: {}",
+        stale_del.raw_body
+    );
+
+    for id in [&sch_a_id, &host_sch_id] {
+        let del = trpc_mutation(
+            server.addr,
+            "schedule.delete",
+            json!({ "scheduleId": id }),
+            &owner_a,
+        )
+        .await;
+        assert_eq!(ok_data(&del), &json!(true));
+    }
+
+    server.handle.abort();
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}
+
+#[tokio::test]
+async fn volume_backups_crud_isolation_traversal_and_sensitive() {
+    let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping volumeBackups integration test: TEST_DATABASE_URL not set");
+        return;
+    };
+
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let server = spawn_server(pool.clone()).await;
+
+    seed_user(&server.services, "vb-owner-a", "vb-owner-a@example.com").await;
+    seed_user(&server.services, "vb-owner-b", "vb-owner-b@example.com").await;
+    seed_org(&server.services, "vb-org-a", "VB Org A", "vb-owner-a", true).await;
+    seed_org(&server.services, "vb-org-b", "VB Org B", "vb-owner-b", false).await;
+
+    let owner_a = seed_user_and_session(
+        &server.services,
+        "vb-owner-a",
+        "vb-owner-a@example.com",
+        "vb-org-a",
+        "owner",
+        0,
+        true,
+    )
+    .await;
+    let owner_a_stale = seed_user_and_session(
+        &server.services,
+        "vb-owner-a-stale",
+        "vb-owner-a-stale@example.com",
+        "vb-org-a",
+        "owner",
+        600,
+        false,
+    )
+    .await;
+    let owner_b = seed_user_and_session(
+        &server.services,
+        "vb-owner-b",
+        "vb-owner-b@example.com",
+        "vb-org-b",
+        "owner",
+        0,
+        true,
+    )
+    .await;
+
+    let (_proj_a, _env_a, pg_a_id, cmp_a_id) =
+        seed_project_env_pg_compose(&server.services, "vb-org-a", "vba").await;
+    let (_proj_b, _env_b, pg_b_id, _cmp_b_id) =
+        seed_project_env_pg_compose(&server.services, "vb-org-b", "vbb").await;
+
+    let create_dest_a = trpc_mutation(
+        server.addr,
+        "destination.create",
+        json!({
+            "name": "VB Dest A",
+            "provider": "Minio",
+            "accessKey": "AKIA_VB_A",
+            "secretAccessKey": "SECRET_VB_A",
+            "bucket": "vb-bucket-a",
+            "region": "us-east-1",
+            "endpoint": "http://10.0.0.21:9000"
+        }),
+        &owner_a,
+    )
+    .await;
+    let dest_a_id = ok_data(&create_dest_a)["destinationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let create_dest_b = trpc_mutation(
+        server.addr,
+        "destination.create",
+        json!({
+            "name": "VB Dest B",
+            "provider": "Minio",
+            "accessKey": "AKIA_VB_B",
+            "secretAccessKey": "SECRET_VB_B",
+            "bucket": "vb-bucket-b",
+            "region": "us-east-1",
+            "endpoint": "http://10.0.0.22:9000"
+        }),
+        &owner_b,
+    )
+    .await;
+    let dest_b_id = ok_data(&create_dest_b)["destinationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Valid create
+    let create_vb = trpc_mutation(
+        server.addr,
+        "volumeBackups.create",
+        json!({
+            "name": "PG Data Volume",
+            "volumeName": "vba-pg-app-data",
+            "prefix": "volumes/pg",
+            "serviceType": "postgres",
+            "postgresId": pg_a_id,
+            "cronExpression": "0 2 * * *",
+            "keepLatestCount": 7,
+            "enabled": true,
+            "destinationId": dest_a_id
+        }),
+        &owner_a,
+    )
+    .await;
+    let created_vb = ok_data(&create_vb);
+    let vb_id = created_vb["volumeBackupId"].as_str().unwrap().to_owned();
+
+    // 2. List & One
+    let list_vb = trpc_query(
+        server.addr,
+        "volumeBackups.list",
+        json!({ "id": pg_a_id, "volumeBackupType": "postgres" }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(ok_data(&list_vb).as_array().unwrap().len(), 1);
+
+    let one_vb = trpc_query(
+        server.addr,
+        "volumeBackups.one",
+        json!({ "volumeBackupId": vb_id }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(ok_data(&one_vb)["volumeName"], "vba-pg-app-data");
+
+    // 3. Exact single-parent-ID validation
+    let two_parents = trpc_mutation(
+        server.addr,
+        "volumeBackups.create",
+        json!({
+            "name": "Two Parents",
+            "volumeName": "vol1",
+            "prefix": "p",
+            "serviceType": "postgres",
+            "postgresId": pg_a_id,
+            "composeId": cmp_a_id,
+            "cronExpression": "0 2 * * *",
+            "destinationId": dest_a_id
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(err_code(&two_parents), "BAD_REQUEST");
+
+    let zero_parents = trpc_mutation(
+        server.addr,
+        "volumeBackups.create",
+        json!({
+            "name": "Zero Parents",
+            "volumeName": "vol1",
+            "prefix": "p",
+            "serviceType": "postgres",
+            "cronExpression": "0 2 * * *",
+            "destinationId": dest_a_id
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(err_code(&zero_parents), "BAD_REQUEST");
+
+    let mismatch_type = trpc_mutation(
+        server.addr,
+        "volumeBackups.create",
+        json!({
+            "name": "Mismatch",
+            "volumeName": "vol1",
+            "prefix": "p",
+            "serviceType": "compose",
+            "postgresId": pg_a_id,
+            "cronExpression": "0 2 * * *",
+            "destinationId": dest_a_id
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(err_code(&mismatch_type), "BAD_REQUEST");
+
+    // 4. Cross-org NOT_FOUND on service & destination
+    let x_svc = trpc_mutation(
+        server.addr,
+        "volumeBackups.create",
+        json!({
+            "name": "Cross Svc",
+            "volumeName": "vol1",
+            "prefix": "p",
+            "serviceType": "postgres",
+            "postgresId": pg_b_id,
+            "cronExpression": "0 2 * * *",
+            "destinationId": dest_a_id
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(err_code(&x_svc), "NOT_FOUND");
+
+    let x_dest = trpc_mutation(
+        server.addr,
+        "volumeBackups.create",
+        json!({
+            "name": "Cross Dest",
+            "volumeName": "vol1",
+            "prefix": "p",
+            "serviceType": "postgres",
+            "postgresId": pg_a_id,
+            "cronExpression": "0 2 * * *",
+            "destinationId": dest_b_id
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(err_code(&x_dest), "NOT_FOUND");
+
+    // 5. Path traversal rejection on prefix and volumeName
+    for bad in ["../escape", "/abs/path", "foo\\bar"] {
+        let r_pfx = trpc_mutation(
+            server.addr,
+            "volumeBackups.create",
+            json!({
+                "name": "Bad Pfx",
+                "volumeName": "vol1",
+                "prefix": bad,
+                "serviceType": "postgres",
+                "postgresId": pg_a_id,
+                "cronExpression": "0 2 * * *",
+                "destinationId": dest_a_id
+            }),
+            &owner_a,
+        )
+        .await;
+        assert_eq!(err_code(&r_pfx), "BAD_REQUEST", "bad prefix {bad:?}");
+
+        let r_vol = trpc_mutation(
+            server.addr,
+            "volumeBackups.create",
+            json!({
+                "name": "Bad Vol",
+                "volumeName": bad,
+                "prefix": "ok",
+                "serviceType": "postgres",
+                "postgresId": pg_a_id,
+                "cronExpression": "0 2 * * *",
+                "destinationId": dest_a_id
+            }),
+            &owner_a,
+        )
+        .await;
+        assert_eq!(err_code(&r_vol), "BAD_REQUEST", "bad volumeName {bad:?}");
+    }
+
+    // 6. Update works and forbids cross-org destination
+    let upd_ok = trpc_mutation(
+        server.addr,
+        "volumeBackups.update",
+        json!({
+            "volumeBackupId": vb_id,
+            "name": "PG Data Volume Updated",
+            "turnOff": true
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(ok_data(&upd_ok)["name"], "PG Data Volume Updated");
+    assert_eq!(ok_data(&upd_ok)["turnOff"], true);
+
+    let upd_x_dest = trpc_mutation(
+        server.addr,
+        "volumeBackups.update",
+        json!({
+            "volumeBackupId": vb_id,
+            "destinationId": dest_b_id
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(err_code(&upd_x_dest), "NOT_FOUND");
+
+    // 7. Sensitive verification enforced on delete
+    let stale_del = trpc_mutation(
+        server.addr,
+        "volumeBackups.delete",
+        json!({ "volumeBackupId": vb_id }),
+        &owner_a_stale,
+    )
+    .await;
+    assert_eq!(err_code(&stale_del), "FORBIDDEN");
+    assert!(
+        stale_del.raw_body.contains("SENSITIVE_VERIFICATION_REQUIRED"),
+        "expected SENSITIVE_VERIFICATION_REQUIRED, got: {}",
+        stale_del.raw_body
+    );
+
+    let del = trpc_mutation(
+        server.addr,
+        "volumeBackups.delete",
+        json!({ "volumeBackupId": vb_id }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(ok_data(&del), &json!(true));
+
+    server.handle.abort();
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}
