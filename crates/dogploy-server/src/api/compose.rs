@@ -3199,6 +3199,14 @@ fn extract_template_config(
                     in_env_array = true;
                 }
             }
+        } else if section == "config.env" {
+            if let Some((k, v)) = line.split_once('=') {
+                let key = k.trim();
+                let val = v.trim().trim_matches('"').trim_matches('\'');
+                if !key.is_empty() {
+                    env_lines.push(format!("{key}={val}"));
+                }
+            }
         } else if section == "config.domains" {
             if let Some((k, v)) = line.split_once('=') {
                 if let Some(current) = raw_domains.last_mut() {
@@ -3519,5 +3527,39 @@ host = "${main_domain}"
         assert_eq!(domains[0].port, 20128);
         assert_eq!(domains[0].host, "my-9router-127-0-0-1.traefik.me");
         assert_eq!(domains[0].path, "/");
+    }
+
+    #[test]
+    fn parses_config_env_table_format_like_affinepro() {
+        let toml = r#"
+[variables]
+main_domain = "${domain}"
+postgres_password = "${password:16}"
+redis_password = "${password:16}"
+mailer_port = "587"
+
+[[config.domains]]
+serviceName = "affinepro"
+port = 3010
+host = "${main_domain}"
+
+[config.env]
+DOMAIN = "${main_domain}"
+POSTGRES_PASSWORD = "${postgres_password}"
+REDIS_PASSWORD = "${redis_password}"
+MAILER_PORT = "${mailer_port}"
+"#;
+        let (env, domains) = super::extract_template_config(toml, "my-affinepro", "127.0.0.1");
+        let map: std::collections::BTreeMap<&str, &str> = env
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .collect();
+        assert_eq!(map.get("DOMAIN"), Some(&"my-affinepro-127-0-0-1.traefik.me"));
+        assert_eq!(map["POSTGRES_PASSWORD"].len(), 16);
+        assert_eq!(map["REDIS_PASSWORD"].len(), 16);
+        assert_eq!(map.get("MAILER_PORT"), Some(&"587"));
+        assert_eq!(domains.len(), 1);
+        assert_eq!(domains[0].service_name, "affinepro");
+        assert_eq!(domains[0].port, 3010);
     }
 }
