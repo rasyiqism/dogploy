@@ -2196,7 +2196,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     suffix
                 );
 
-                let env_plain = extract_template_env_lines(
+                let (env_plain, template_domains) = extract_template_config(
                     template_toml.as_deref().unwrap_or(""),
                     &app_name,
                     &server_ip,
@@ -2254,6 +2254,53 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 )
                 .await?;
 
+                let mut skipped_domains: Vec<Value> = Vec::new();
+                for dom in template_domains {
+                    let host = dom.host.trim();
+                    let service_name = dom.service_name.trim();
+                    if host.is_empty()
+                        || service_name.is_empty()
+                        || host.contains("${")
+                        || !(1..=65535).contains(&dom.port)
+                    {
+                        skipped_domains.push(Value::String(host.to_owned()));
+                        continue;
+                    }
+                    let path = if dom.path.trim().starts_with('/') {
+                        dom.path.trim().to_owned()
+                    } else {
+                        "/".to_owned()
+                    };
+                    if let Err(err) = sqlx::query(
+                        r#"
+                        INSERT INTO "domain" (
+                            "domainId", "host", "https", "port", "path",
+                            "serviceName", "domainType", "composeId",
+                            "certificateType", "internalPath", "stripPath",
+                            "middlewares", "forwardAuthEnabled", "enabled", "createdAt"
+                        ) VALUES (
+                            $1, $2, false, $3, $4,
+                            $5, 'compose'::"domainType", $6,
+                            'none'::"certificateType", '/', false,
+                            ARRAY[]::text[], false, true, $7
+                        )
+                        "#,
+                    )
+                    .bind(generate_id())
+                    .bind(host)
+                    .bind(dom.port)
+                    .bind(&path)
+                    .bind(service_name)
+                    .bind(&compose_id)
+                    .bind(&now)
+                    .execute(&svc.pool)
+                    .await
+                    {
+                        tracing::warn!(error = %err, host = %host, "failed to auto-create template domain");
+                        skipped_domains.push(Value::String(host.to_owned()));
+                    }
+                }
+
                 let row = fetch_compose_row(&svc, &compose_id).await?;
                 let mut val = row_to_compose_json(
                     &row,
@@ -2261,7 +2308,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     has_permission(&perms, "deployment", "create"),
                 )?;
                 if let Some(obj) = val.as_object_mut() {
-                    obj.insert("skippedDomains".to_owned(), Value::Array(Vec::new()));
+                    obj.insert("skippedDomains".to_owned(), Value::Array(skipped_domains));
                 }
                 Ok(val)
             }
@@ -3074,10 +3121,28 @@ where
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TemplateDomainSpec {
+    service_name: String,
+    port: i32,
+    host: String,
+    path: String,
+}
+
+#[cfg(test)]
 fn extract_template_env_lines(toml: &str, app_name: &str, server_ip: &str) -> String {
+    extract_template_config(toml, app_name, server_ip).0
+}
+
+fn extract_template_config(
+    toml: &str,
+    app_name: &str,
+    server_ip: &str,
+) -> (String, Vec<TemplateDomainSpec>) {
     let mut vars: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     vars.insert("APP_NAME".to_owned(), app_name.to_owned());
     let mut env_lines: Vec<String> = Vec::new();
+    let mut raw_domains: Vec<std::collections::BTreeMap<String, String>> = Vec::new();
     let mut section = "";
     let mut in_env_array = false;
 
@@ -3089,6 +3154,9 @@ fn extract_template_env_lines(toml: &str, app_name: &str, server_ip: &str) -> St
         if line.starts_with('[') && line.ends_with(']') {
             section = line.trim_matches(|c| c == '[' || c == ']').trim();
             in_env_array = false;
+            if section == "config.domains" && line.starts_with("[[") {
+                raw_domains.push(std::collections::BTreeMap::new());
+            }
             continue;
         }
         if in_env_array {
@@ -3131,6 +3199,16 @@ fn extract_template_env_lines(toml: &str, app_name: &str, server_ip: &str) -> St
                     in_env_array = true;
                 }
             }
+        } else if section == "config.domains" {
+            if let Some((k, v)) = line.split_once('=') {
+                if let Some(current) = raw_domains.last_mut() {
+                    let key = k.trim().to_owned();
+                    let val = v.trim().trim_matches('"').trim_matches('\'').to_owned();
+                    if !key.is_empty() {
+                        current.insert(key, val);
+                    }
+                }
+            }
         }
     }
 
@@ -3166,7 +3244,35 @@ fn extract_template_env_lines(toml: &str, app_name: &str, server_ip: &str) -> St
         });
         out.push(resolved);
     }
-    out.join("\n")
+
+    let mut domains = Vec::new();
+    for d in raw_domains {
+        let service_name = d.get("serviceName").cloned().unwrap_or_default();
+        let port = d
+            .get("port")
+            .and_then(|p| p.parse::<i32>().ok())
+            .unwrap_or(0);
+        let raw_host = d
+            .get("host")
+            .cloned()
+            .unwrap_or_else(|| "${domain}".to_owned());
+        let host = replace_template_placeholders(&raw_host, |expr| {
+            vars.get(expr.trim())
+                .cloned()
+                .or_else(|| expand_template_expr(expr, app_name, server_ip))
+        });
+        let path = d.get("path").cloned().unwrap_or_else(|| "/".to_owned());
+        if !service_name.is_empty() && port > 0 && !host.is_empty() {
+            domains.push(TemplateDomainSpec {
+                service_name,
+                port,
+                host,
+                path,
+            });
+        }
+    }
+
+    (out.join("\n"), domains)
 }
 
 async fn fetch_templates_catalog(base_url: Option<&str>) -> Vec<Value> {
@@ -3388,5 +3494,30 @@ env = [
         assert_eq!(map["MACHINE_ID_SALT"].len(), 16);
         assert_eq!(map["INSTANCE_ID"].len(), 36);
         assert!(!out.contains("${"));
+    }
+
+    #[test]
+    fn extracts_template_domains_matching_env_host() {
+        let toml = r#"
+[variables]
+main_domain = "${domain}"
+
+[config]
+env = [
+  "ROUTER_HOST=${main_domain}",
+]
+
+[[config.domains]]
+serviceName = "9router"
+port = 20128
+host = "${main_domain}"
+"#;
+        let (env, domains) = super::extract_template_config(toml, "my-9router", "127.0.0.1");
+        assert_eq!(env, "ROUTER_HOST=my-9router-127-0-0-1.traefik.me");
+        assert_eq!(domains.len(), 1);
+        assert_eq!(domains[0].service_name, "9router");
+        assert_eq!(domains[0].port, 20128);
+        assert_eq!(domains[0].host, "my-9router-127-0-0-1.traefik.me");
+        assert_eq!(domains[0].path, "/");
     }
 }
