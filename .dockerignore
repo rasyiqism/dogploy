@@ -1,0 +1,13 @@
+.git
+.github
+.superpowers
+.env
+.env.*
+!.env.example
+*.key
+target
+web/node_modules
+web/dist/*
+!web/dist/.gitkeep
+docs
+scripts
