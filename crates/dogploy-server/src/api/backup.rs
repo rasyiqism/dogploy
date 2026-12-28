@@ -107,6 +107,7 @@ struct CreateBackupInput {
     #[serde(default)]
     libsql_id: Option<String>,
     database_type: String,
+    #[allow(dead_code)]
     #[serde(default)]
     user_id: Option<String>,
     #[serde(default = "default_backup_type")]
@@ -1024,12 +1025,26 @@ async fn load_db_credentials_for_backup(
     }
 }
 
+fn build_stdin_secret_preamble(cfg_len: usize, pw_len: usize) -> String {
+    format!(
+        r#"set -eo pipefail; umask 077; cfgf="$(mktemp)" || exit 1; pwf="$(mktemp)" || exit 1; trap 'rm -f "$cfgf" "$pwf"' EXIT; head -c {cfg_len} > "$cfgf" || exit 1; head -c {pw_len} > "$pwf" || exit 1; DB_PASS="$(cat "$pwf")"; export DB_PASS; "#
+    )
+}
+
+fn build_stdin_secret_payload(rclone_cfg: &str, db_pass: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(rclone_cfg.len() + db_pass.len());
+    payload.extend_from_slice(rclone_cfg.as_bytes());
+    payload.extend_from_slice(db_pass.as_bytes());
+    payload
+}
+
+/// Builds a DB dump command where secrets are NEVER placed on `docker exec`
+/// argv. Password-authenticated engines use bare `-e DB_PASS` so Docker
+/// inherits the exported `DB_PASS` loaded from a `umask 077` temp file.
 fn build_dump_command(
     database_type: &str,
     database: &str,
     db_user: &str,
-    db_pass: &str,
-    db_root_pass: &str,
 ) -> Result<String, TrpcError> {
     let q_db = sq(database)?;
     match database_type {
@@ -1038,23 +1053,288 @@ fn build_dump_command(
             sq(db_user)?
         )),
         "mysql" => Ok(format!(
-            "docker exec -e DB_NAME={q_db} -e DB_PASS={} -i \"$CONTAINER_ID\" bash -c 'set -o pipefail; mysqldump --default-character-set=utf8mb4 -u root --password=\"$DB_PASS\" --single-transaction --no-tablespaces --quick --routines --events \"$DB_NAME\" | gzip'",
-            sq(db_root_pass)?
+            "docker exec -e DB_NAME={q_db} -e DB_PASS -i \"$CONTAINER_ID\" bash -c 'set -o pipefail; mysqldump --default-character-set=utf8mb4 -u root --password=\"$DB_PASS\" --single-transaction --no-tablespaces --quick --routines --events \"$DB_NAME\" | gzip'"
         )),
         "mariadb" => Ok(format!(
-            "docker exec -e DB_NAME={q_db} -e DB_USER={} -e DB_PASS={} -i \"$CONTAINER_ID\" bash -c 'set -o pipefail; mariadb-dump --user=\"$DB_USER\" --password=\"$DB_PASS\" --single-transaction --quick --databases \"$DB_NAME\" | gzip'",
-            sq(db_user)?,
-            sq(db_pass)?
+            "docker exec -e DB_NAME={q_db} -e DB_USER={} -e DB_PASS -i \"$CONTAINER_ID\" bash -c 'set -o pipefail; mariadb-dump --user=\"$DB_USER\" --password=\"$DB_PASS\" --single-transaction --quick --databases \"$DB_NAME\" | gzip'",
+            sq(db_user)?
         )),
         "mongo" => Ok(format!(
-            "docker exec -e DB_NAME={q_db} -e DB_USER={} -e DB_PASS={} -i \"$CONTAINER_ID\" bash -c 'set -o pipefail; mongodump -d \"$DB_NAME\" -u \"$DB_USER\" -p \"$DB_PASS\" --archive --authenticationDatabase admin --gzip'",
-            sq(db_user)?,
-            sq(db_pass)?
+            "docker exec -e DB_NAME={q_db} -e DB_USER={} -e DB_PASS -i \"$CONTAINER_ID\" bash -c 'set -o pipefail; mongodump -d \"$DB_NAME\" -u \"$DB_USER\" -p \"$DB_PASS\" --archive --authenticationDatabase admin --gzip'",
+            sq(db_user)?
         )),
         "libsql" => Ok(format!(
             "docker exec -e DB_NAME={q_db} -i \"$CONTAINER_ID\" bash -c 'set -o pipefail; tar cf - -C /var/lib/sqld \"$DB_NAME\" | gzip'"
         )),
         _ => Err(TrpcError::bad_request("Unsupported databaseType")),
+    }
+}
+
+/// Builds a streaming DB restore command where secrets are NEVER placed on
+/// `docker exec` argv. Password-authenticated engines use bare `-e DB_PASS`.
+fn build_restore_command(
+    database_type: &str,
+    database: &str,
+    db_user: &str,
+) -> Result<String, TrpcError> {
+    let q_db = sq(database)?;
+    match database_type {
+        "postgres" => Ok(format!(
+            "docker exec -e DB_NAME={q_db} -e DB_USER={} -i \"$CONTAINER_ID\" bash -c 'set -o pipefail; gunzip -c | pg_restore --clean --if-exists --no-acl --no-owner -h localhost -U \"$DB_USER\" -d \"$DB_NAME\"'",
+            sq(db_user)?
+        )),
+        "mysql" => Ok(format!(
+            "docker exec -e DB_NAME={q_db} -e DB_PASS -i \"$CONTAINER_ID\" bash -c 'set -o pipefail; gunzip -c | mysql --default-character-set=utf8mb4 -u root --password=\"$DB_PASS\" \"$DB_NAME\"'"
+        )),
+        "mariadb" => Ok(format!(
+            "docker exec -e DB_NAME={q_db} -e DB_USER={} -e DB_PASS -i \"$CONTAINER_ID\" bash -c 'set -o pipefail; gunzip -c | mariadb --user=\"$DB_USER\" --password=\"$DB_PASS\" \"$DB_NAME\"'",
+            sq(db_user)?
+        )),
+        "mongo" => Ok(format!(
+            "docker exec -e DB_NAME={q_db} -e DB_USER={} -e DB_PASS -i \"$CONTAINER_ID\" bash -c 'set -o pipefail; mongorestore --archive --gzip --drop --nsInclude=\"$DB_NAME.*\" -u \"$DB_USER\" -p \"$DB_PASS\" --authenticationDatabase admin'",
+            sq(db_user)?
+        )),
+        "libsql" => Ok(format!(
+            "docker exec -e DB_NAME={q_db} -i \"$CONTAINER_ID\" bash -c 'set -o pipefail; gunzip -c | tar xf - -C /var/lib/sqld'"
+        )),
+        _ => Err(TrpcError::bad_request("Unsupported databaseType for restore")),
+    }
+}
+
+fn build_restore_pipeline_cmd(
+    database_type: &str,
+    database: &str,
+    db_user: &str,
+    container_search: &str,
+    rclone_cat_args: &[String],
+    rclone_cfg_len: usize,
+    db_pass_len: usize,
+) -> Result<String, TrpcError> {
+    let restore_cmd = build_restore_command(database_type, database, db_user)?;
+    let preamble = build_stdin_secret_preamble(rclone_cfg_len, db_pass_len);
+    Ok(format!(
+        r#"{preamble}CONTAINER_ID=$({container_search}); [ -n "$CONTAINER_ID" ] || exit 1; rclone --config "$cfgf" {} | {restore_cmd}"#,
+        rclone_cat_args.join(" ")
+    ))
+}
+
+async fn load_db_credentials_for_service(
+    services: &AppServices,
+    backup_type: &str,
+    database_type: &str,
+    service_id: &str,
+    metadata: Option<&Value>,
+) -> Result<(String, String), TrpcError> {
+    // Returns (db_user, db_pass) decrypted in memory only.
+    if backup_type == "compose" {
+        let (user, pass) = match database_type {
+            "postgres" => (
+                metadata
+                    .and_then(|m| m.get("postgres"))
+                    .and_then(|p| p.get("databaseUser"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("postgres")
+                    .to_owned(),
+                String::new(),
+            ),
+            "mysql" => (
+                "root".to_owned(),
+                metadata
+                    .and_then(|m| m.get("mysql"))
+                    .and_then(|p| p.get("databaseRootPassword"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+            ),
+            "mariadb" => (
+                metadata
+                    .and_then(|m| m.get("mariadb"))
+                    .and_then(|p| p.get("databaseUser"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                metadata
+                    .and_then(|m| m.get("mariadb"))
+                    .and_then(|p| p.get("databasePassword"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+            ),
+            "mongo" => (
+                metadata
+                    .and_then(|m| m.get("mongo"))
+                    .and_then(|p| p.get("databaseUser"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                metadata
+                    .and_then(|m| m.get("mongo"))
+                    .and_then(|p| p.get("databasePassword"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+            ),
+            _ => (String::new(), String::new()),
+        };
+        return Ok((user, pass));
+    }
+
+    match database_type {
+        "postgres" => {
+            let user: String = sqlx::query_scalar(
+                r#"SELECT "databaseUser" FROM "postgres" WHERE "postgresId" = $1 LIMIT 1"#,
+            )
+            .bind(service_id)
+            .fetch_optional(&services.pool)
+            .await
+            .map_err(map_db_err)?
+            .ok_or_else(|| TrpcError::new(TrpcErrorCode::NotFound, "Postgres database not found"))?;
+            Ok((user, String::new()))
+        }
+        "mysql" => {
+            let raw_root: String = sqlx::query_scalar(
+                r#"SELECT "databaseRootPassword" FROM "mysql" WHERE "mysqlId" = $1 LIMIT 1"#,
+            )
+            .bind(service_id)
+            .fetch_optional(&services.pool)
+            .await
+            .map_err(map_db_err)?
+            .ok_or_else(|| TrpcError::new(TrpcErrorCode::NotFound, "MySQL database not found"))?;
+            let root = decrypt_secret_opt(&services.cipher, Some(&raw_root))?.unwrap_or_default();
+            Ok(("root".to_owned(), root))
+        }
+        "mariadb" => {
+            let row = sqlx::query(
+                r#"SELECT "databaseUser", "databasePassword" FROM "mariadb" WHERE "mariadbId" = $1 LIMIT 1"#,
+            )
+            .bind(service_id)
+            .fetch_optional(&services.pool)
+            .await
+            .map_err(map_db_err)?
+            .ok_or_else(|| TrpcError::new(TrpcErrorCode::NotFound, "MariaDB database not found"))?;
+            let user: String = row.get("databaseUser");
+            let raw_pass: String = row.get("databasePassword");
+            let pass = decrypt_secret_opt(&services.cipher, Some(&raw_pass))?.unwrap_or_default();
+            Ok((user, pass))
+        }
+        "mongo" => {
+            let row = sqlx::query(
+                r#"SELECT "databaseUser", "databasePassword" FROM "mongo" WHERE "mongoId" = $1 LIMIT 1"#,
+            )
+            .bind(service_id)
+            .fetch_optional(&services.pool)
+            .await
+            .map_err(map_db_err)?
+            .ok_or_else(|| TrpcError::new(TrpcErrorCode::NotFound, "MongoDB database not found"))?;
+            let user: String = row.get("databaseUser");
+            let raw_pass: String = row.get("databasePassword");
+            let pass = decrypt_secret_opt(&services.cipher, Some(&raw_pass))?.unwrap_or_default();
+            Ok((user, pass))
+        }
+        "libsql" => Ok((String::new(), String::new())),
+        _ => Err(TrpcError::bad_request("Unsupported databaseType")),
+    }
+}
+
+fn build_container_search_cmd_for_params(
+    backup_type: &str,
+    parent: &ParentAccessInfo,
+    service_name: Option<&str>,
+) -> Result<String, TrpcError> {
+    if backup_type == "compose" {
+        let svc_name = service_name.unwrap_or("");
+        if svc_name.is_empty() {
+            return Err(TrpcError::bad_request(
+                "Compose backup is missing serviceName",
+            ));
+        }
+        validate_safe_name("serviceName", svc_name)?;
+        if parent.compose_type.as_deref() == Some("stack") {
+            Ok(format!(
+                "docker ps -q --filter status=running --filter {} --filter {} | head -n 1",
+                sq(&format!("label=com.docker.stack.namespace={}", parent.app_name))?,
+                sq(&format!(
+                    "label=com.docker.swarm.service.name={}_{}",
+                    parent.app_name, svc_name
+                ))?
+            ))
+        } else {
+            Ok(format!(
+                "docker ps -q --filter status=running --filter {} --filter {} | head -n 1",
+                sq(&format!("label=com.docker.compose.project={}", parent.app_name))?,
+                sq(&format!("label=com.docker.compose.service={svc_name}"))?
+            ))
+        }
+    } else {
+        Ok(format!(
+            "docker ps -q --filter status=running --filter {} | head -n 1",
+            sq(&format!("label=com.docker.swarm.service.name={}", parent.app_name))?
+        ))
+    }
+}
+
+fn resolve_and_validate_create_parent(
+    input: &CreateBackupInput,
+) -> Result<BackupParent<'_>, TrpcError> {
+    let mut provided: Vec<(&str, &str)> = Vec::new();
+    if let Some(ref id) = input.postgres_id {
+        provided.push(("postgres", id.as_str()));
+    }
+    if let Some(ref id) = input.mysql_id {
+        provided.push(("mysql", id.as_str()));
+    }
+    if let Some(ref id) = input.mariadb_id {
+        provided.push(("mariadb", id.as_str()));
+    }
+    if let Some(ref id) = input.mongo_id {
+        provided.push(("mongo", id.as_str()));
+    }
+    if let Some(ref id) = input.libsql_id {
+        provided.push(("libsql", id.as_str()));
+    }
+    if let Some(ref id) = input.compose_id {
+        provided.push(("compose", id.as_str()));
+    }
+
+    if input.backup_type == "database" && input.database_type == "web-server" {
+        if !provided.is_empty() {
+            return Err(TrpcError::bad_request(
+                "Web-server backups must not specify any service parent ID",
+            ));
+        }
+        return Ok(BackupParent::WebServer);
+    }
+
+    if provided.len() != 1 {
+        return Err(TrpcError::bad_request(
+            "Exactly one parent service ID must be provided",
+        ));
+    }
+
+    let (kind, id) = provided[0];
+    if input.backup_type == "compose" {
+        if kind != "compose" {
+            return Err(TrpcError::bad_request(
+                "Compose backups must specify composeId",
+            ));
+        }
+        return Ok(BackupParent::Compose(id));
+    }
+
+    if kind != input.database_type {
+        return Err(TrpcError::bad_request(format!(
+            "Parent ID '{kind}Id' does not match databaseType '{}'",
+            input.database_type
+        )));
+    }
+
+    match kind {
+        "postgres" => Ok(BackupParent::Db(DbEngine::Postgres, id)),
+        "mysql" => Ok(BackupParent::Db(DbEngine::Mysql, id)),
+        "mariadb" => Ok(BackupParent::Db(DbEngine::MariaDb, id)),
+        "mongo" => Ok(BackupParent::Db(DbEngine::Mongo, id)),
+        "libsql" => Ok(BackupParent::Db(DbEngine::LibSql, id)),
+        _ => Err(TrpcError::bad_request("Invalid parent service ID")),
     }
 }
 
@@ -1069,14 +1349,13 @@ async fn execute_manual_db_backup(
     validate_dest_for_rclone(&dest, role).await?;
 
     let (db_user, db_pass, db_root_pass) = load_db_credentials_for_backup(services, backup).await?;
+    let effective_pass = if backup.database_type == "mysql" {
+        db_root_pass
+    } else {
+        db_pass
+    };
     let container_search = build_container_search_cmd(backup, parent)?;
-    let dump_cmd = build_dump_command(
-        &backup.database_type,
-        &backup.database,
-        &db_user,
-        &db_pass,
-        &db_root_pass,
-    )?;
+    let dump_cmd = build_dump_command(&backup.database_type, &backup.database, &db_user)?;
 
     let ext = if backup.database_type == "mongo" {
         "bson.gz"
@@ -1099,19 +1378,16 @@ async fn execute_manual_db_backup(
     rclone_rcat_args.push(sq(&remote)?);
 
     let rclone_base = build_backup_rclone_cmd(&dest, &rclone_rcat_args)?;
+    let preamble = build_stdin_secret_preamble(rclone_base.config_stdin.len(), effective_pass.len());
+    let payload = build_stdin_secret_payload(&rclone_base.config_stdin, &effective_pass);
     let full_cmd = format!(
-        r#"set -eo pipefail; umask 077; cfgf="$(mktemp)" || exit 1; trap 'rm -f "$cfgf"' EXIT; cat > "$cfgf" || exit 1; CONTAINER_ID=$({container_search}); [ -n "$CONTAINER_ID" ] || exit 1; {dump_cmd} | rclone --config "$cfgf" {}"#,
+        r#"{preamble}CONTAINER_ID=$({container_search}); [ -n "$CONTAINER_ID" ] || exit 1; {dump_cmd} | rclone --config "$cfgf" {}"#,
         rclone_rcat_args.join(" ")
     );
 
-    run_db_shell_with_stdin(
-        services,
-        parent.server_id.as_deref(),
-        &full_cmd,
-        rclone_base.config_stdin.as_bytes(),
-    )
-    .await
-    .map_err(|_| TrpcError::bad_request("Error running manual backup"))?;
+    run_db_shell_with_stdin(services, parent.server_id.as_deref(), &full_cmd, &payload)
+        .await
+        .map_err(|_| TrpcError::bad_request("Error running manual backup"))?;
 
     Ok(())
 }
@@ -1162,21 +1438,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     _ => None,
                 };
 
-                let parent = if let Some(ref id) = input.postgres_id {
-                    BackupParent::Db(DbEngine::Postgres, id)
-                } else if let Some(ref id) = input.mysql_id {
-                    BackupParent::Db(DbEngine::Mysql, id)
-                } else if let Some(ref id) = input.mariadb_id {
-                    BackupParent::Db(DbEngine::MariaDb, id)
-                } else if let Some(ref id) = input.mongo_id {
-                    BackupParent::Db(DbEngine::Mongo, id)
-                } else if let Some(ref id) = input.libsql_id {
-                    BackupParent::Db(DbEngine::LibSql, id)
-                } else if let Some(ref id) = input.compose_id {
-                    BackupParent::Compose(id)
-                } else {
-                    BackupParent::WebServer
-                };
+                let parent = resolve_and_validate_create_parent(&input)?;
 
                 let _ = assert_parent_access(&svc, parent, &org_id, &perms, "create").await?;
                 assert_destination_in_org(&svc, &input.destination_id, &org_id).await?;
@@ -1184,7 +1446,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 let backup_id = generate_id();
                 let app_name = generate_backup_app_name();
                 let include_enc_key = input.include_encryption_key.unwrap_or(true);
-                let user_id = input.user_id.unwrap_or_else(|| session.user_id.clone());
+                let user_id = session.user_id.clone();
 
                 let sql = format!(
                     r#"
@@ -1513,10 +1775,10 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 let input: BackupIdInput = parse_input(input)?;
 
                 let backup = load_backup_row(&svc, &input.backup_id).await?;
+                let dest = load_destination_secrets(&svc, &backup.destination_id, &org_id).await?;
                 if backup.database_type != "web-server" {
                     return Err(TrpcError::bad_request("Backup is not a web-server backup"));
                 }
-                let dest = load_destination_secrets(&svc, &backup.destination_id, &org_id).await?;
                 validate_dest_for_rclone(&dest, &perms.role).await?;
 
                 let ts = Utc::now().format("%Y-%m-%dT%H-%M-%S-%3fZ");
@@ -1718,7 +1980,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 validate_backup_type(&input.backup_type)?;
                 validate_database_type(&input.database_type)?;
                 let backup_file = validate_backup_file_path("backupFile", &input.backup_file)?;
-                let _database_name = validate_safe_name("databaseName", &input.database_name)?;
+                let database_name = validate_safe_name("databaseName", &input.database_name)?;
 
                 let parent = if input.database_type == "web-server" {
                     assert_web_server_role(&perms)?;
@@ -1746,47 +2008,66 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 let dest = load_destination_secrets(&svc, &input.destination_id, &org_id).await?;
                 validate_dest_for_rclone(&dest, &perms.role).await?;
 
-                if input.database_type != "web-server" {
-                    let col = if input.backup_type == "compose" {
-                        "composeId"
-                    } else {
-                        match input.database_type.as_str() {
-                            "postgres" => "postgresId",
-                            "mysql" => "mysqlId",
-                            "mariadb" => "mariadbId",
-                            "mongo" => "mongoId",
-                            "libsql" => "libsqlId",
-                            _ => "postgresId",
-                        }
-                    };
-                    let app_names: Vec<String> = sqlx::query_scalar(&format!(
-                        r#"SELECT "appName" FROM "backup" WHERE "{col}" = $1"#
-                    ))
-                    .bind(&input.database_id)
-                    .fetch_all(&svc.pool)
-                    .await
-                    .map_err(map_db_err)?;
-
-                    let mut folders = vec![parent_info.app_name.clone()];
-                    if input.backup_type == "compose" {
-                        if let Some(svc_name) = input
-                            .metadata
-                            .as_ref()
-                            .and_then(|m| m.get("serviceName"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            validate_safe_name("serviceName", svc_name)?;
-                            folders.push(format!("{}_{svc_name}", parent_info.app_name));
-                        }
-                    }
-                    assert_backup_file_in_service(
-                        &backup_file,
-                        &app_names,
-                        &folders,
-                        &input.backup_type,
-                    )?;
+                if input.database_type == "web-server" {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::NotImplemented,
+                        "Web-server backup restore is not yet implemented",
+                    ));
                 }
+
+                let col = if input.backup_type == "compose" {
+                    "composeId"
+                } else {
+                    match input.database_type.as_str() {
+                        "postgres" => "postgresId",
+                        "mysql" => "mysqlId",
+                        "mariadb" => "mariadbId",
+                        "mongo" => "mongoId",
+                        "libsql" => "libsqlId",
+                        _ => "postgresId",
+                    }
+                };
+                let app_names: Vec<String> = sqlx::query_scalar(&format!(
+                    r#"SELECT "appName" FROM "backup" WHERE "{col}" = $1"#
+                ))
+                .bind(&input.database_id)
+                .fetch_all(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let service_name_opt = input
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("serviceName"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let mut folders = vec![parent_info.app_name.clone()];
+                if input.backup_type == "compose" {
+                    if let Some(svc_name) = service_name_opt {
+                        validate_safe_name("serviceName", svc_name)?;
+                        folders.push(format!("{}_{svc_name}", parent_info.app_name));
+                    }
+                }
+                assert_backup_file_in_service(
+                    &backup_file,
+                    &app_names,
+                    &folders,
+                    &input.backup_type,
+                )?;
+
+                let (db_user, db_pass) = load_db_credentials_for_service(
+                    &svc,
+                    &input.backup_type,
+                    &input.database_type,
+                    &input.database_id,
+                    input.metadata.as_ref(),
+                )
+                .await?;
+                let container_search = build_container_search_cmd_for_params(
+                    &input.backup_type,
+                    &parent_info,
+                    service_name_opt,
+                )?;
 
                 let remote = format!("dest:{}/{}", dest.bucket, backup_file);
                 let mut rclone_args = vec!["cat".to_owned()];
@@ -1794,13 +2075,23 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     rclone_args.push(sq(flag)?);
                 }
                 rclone_args.push(sq(&remote)?);
-                let rclone_cmd = build_backup_rclone_cmd(&dest, &rclone_args)?;
+                let rclone_base = build_backup_rclone_cmd(&dest, &rclone_args)?;
+                let full_cmd = build_restore_pipeline_cmd(
+                    &input.database_type,
+                    &database_name,
+                    &db_user,
+                    &container_search,
+                    &rclone_args,
+                    rclone_base.config_stdin.len(),
+                    db_pass.len(),
+                )?;
+                let payload = build_stdin_secret_payload(&rclone_base.config_stdin, &db_pass);
 
-                let _ = run_db_shell_with_stdin(
+                run_db_shell_with_stdin(
                     &svc,
                     parent_info.server_id.as_deref(),
-                    &rclone_cmd.command,
-                    rclone_cmd.config_stdin.as_bytes(),
+                    &full_cmd,
+                    &payload,
                 )
                 .await
                 .map_err(|_| TrpcError::bad_request("Error restoring backup"))?;
@@ -1809,6 +2100,7 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     "ok": true,
                     "logs": [
                         "Starting backup restore...",
+                        "Streaming backup archive into database restore pipeline...",
                         "Backup restored successfully"
                     ]
                 }))
@@ -1947,14 +2239,50 @@ mod tests {
             .config_stdin
             .contains("secret_access_key = SECRET_BACKUP_TEST_VALUE_XYZ"));
 
-        let pg_dump = build_dump_command("postgres", "mydb", "pguser", "", "").unwrap();
+        let pg_dump = build_dump_command("postgres", "mydb", "pguser").unwrap();
         assert!(pg_dump.contains(r#"-e DB_NAME='mydb'"#));
         assert!(pg_dump.contains(r#"-e DB_USER='pguser'"#));
         assert!(pg_dump.contains(r#""$DB_NAME""#));
+        assert!(pg_dump.contains("set -o pipefail"));
 
-        let mysql_dump = build_dump_command("mysql", "mydb", "root", "", "s3cr3t!").unwrap();
-        assert!(mysql_dump.contains(r#"-e DB_PASS='s3cr3t!'"#));
+        let mysql_dump = build_dump_command("mysql", "mydb", "root").unwrap();
+        assert!(mysql_dump.contains(r#"-e DB_PASS -i"#));
+        assert!(!mysql_dump.contains(r#"-e DB_PASS="#));
         assert!(mysql_dump.contains(r#"--password="$DB_PASS""#));
+        assert!(mysql_dump.contains("set -o pipefail"));
+
+        let maria_dump = build_dump_command("mariadb", "mydb", "muser").unwrap();
+        assert!(maria_dump.contains(r#"-e DB_PASS -i"#));
+        assert!(!maria_dump.contains(r#"-e DB_PASS="#));
+
+        let mongo_dump = build_dump_command("mongo", "mydb", "ouser").unwrap();
+        assert!(mongo_dump.contains(r#"-e DB_PASS -i"#));
+        assert!(!mongo_dump.contains(r#"-e DB_PASS="#));
+
+        let restore_pipeline = build_restore_pipeline_cmd(
+            "mysql",
+            "mydb",
+            "root",
+            "docker ps -q",
+            &["cat".to_owned(), "'dest:backups-bucket/pg-main/a.sql.gz'".to_owned()],
+            cmd.config_stdin.len(),
+            "SUPER_SECRET_DB_PASS".len(),
+        )
+        .unwrap();
+        assert!(!restore_pipeline.contains("SUPER_SECRET_DB_PASS"));
+        assert!(!restore_pipeline.contains("AKIA_BACKUP_TEST_KEY"));
+        assert!(!restore_pipeline.contains("SECRET_BACKUP_TEST_VALUE_XYZ"));
+        assert!(restore_pipeline.contains("set -eo pipefail;"));
+        assert!(restore_pipeline.contains("umask 077;"));
+        assert!(restore_pipeline.contains(r#"trap 'rm -f "$cfgf" "$pwf"' EXIT;"#));
+        assert!(restore_pipeline.contains(r#"rclone --config "$cfgf" cat"#));
+        assert!(restore_pipeline.contains(r#"| docker exec -e DB_NAME='mydb' -e DB_PASS -i"#));
+        assert!(restore_pipeline.contains("set -o pipefail; gunzip -c | mysql"));
+
+        let payload = build_stdin_secret_payload(&cmd.config_stdin, "SUPER_SECRET_DB_PASS");
+        assert_eq!(payload.len(), cmd.config_stdin.len() + "SUPER_SECRET_DB_PASS".len());
+        assert_eq!(&payload[..cmd.config_stdin.len()], cmd.config_stdin.as_bytes());
+        assert_eq!(&payload[cmd.config_stdin.len()..], b"SUPER_SECRET_DB_PASS");
     }
 
     #[test]

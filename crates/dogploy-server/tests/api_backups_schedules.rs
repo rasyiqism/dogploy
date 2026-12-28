@@ -1023,7 +1023,7 @@ async fn backup_crud_isolation_traversal_sensitive_and_rbac() {
         .unwrap()
         .to_owned();
 
-    // 1. CRUD for Postgres DB backup
+    // 1. CRUD for Postgres DB backup (also verify server forces userId = session.user_id)
     let create_pg = trpc_mutation(
         server.addr,
         "backup.create",
@@ -1037,16 +1037,38 @@ async fn backup_crud_isolation_traversal_sensitive_and_rbac() {
             "database": "appdb",
             "databaseType": "postgres",
             "backupType": "database",
-            "postgresId": pg_a_id
+            "postgresId": pg_a_id,
+            "userId": "spoofed-other-user-id"
         }),
         &owner_a,
     )
     .await;
-    let pg_bak_id = ok_data(&create_pg)["backupId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let create_pg_data = ok_data(&create_pg);
+    assert_eq!(
+        create_pg_data["userId"], "bak-owner-a",
+        "backup.create must force session userId"
+    );
+    let pg_bak_id = create_pg_data["backupId"].as_str().unwrap().to_owned();
     assert_no_secrets_leaked(&create_pg, &["AKIA_BAK_A", "SECRET_BAK_A"]);
+
+    // Reject multiple parent IDs on backup.create
+    let multi_parent = trpc_mutation(
+        server.addr,
+        "backup.create",
+        json!({
+            "schedule": "0 2 * * *",
+            "prefix": "db/pg",
+            "destinationId": dest_a_id,
+            "database": "appdb",
+            "databaseType": "postgres",
+            "backupType": "database",
+            "postgresId": pg_a_id,
+            "composeId": compose_a_id
+        }),
+        &owner_a,
+    )
+    .await;
+    assert_eq!(err_code(&multi_parent), "BAD_REQUEST");
 
     let one_pg = trpc_query(
         server.addr,
