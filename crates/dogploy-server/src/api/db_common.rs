@@ -382,12 +382,21 @@ pub fn escape_like(term: &str) -> String {
     out
 }
 
-/// Escapes a value for use inside a single-quoted SQL string literal (`'...'`).
+/// Escapes a value for use inside a single-quoted standard SQL string literal
+/// (`'...'`, e.g., PostgreSQL where backslashes are literal by default).
 pub fn escape_sql_single_quoted(s: &str) -> String {
     s.replace('\'', "''")
 }
 
-/// Escapes an identifier for use inside a double-quoted SQL identifier (`"..."`).
+/// Escapes a value for use inside a single-quoted MySQL/MariaDB SQL string
+/// literal (`'...'`). Under default SQL mode (without `NO_BACKSLASH_ESCAPES`),
+/// `\` is an escape character, so `\` must be doubled before doubling `'`.
+pub fn escape_sql_single_quoted_mysql(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "''")
+}
+
+/// Escapes an identifier for use inside a double-quoted SQL identifier (`"..."`,
+/// standard/PostgreSQL style).
 pub fn escape_sql_double_quoted(s: &str) -> String {
     s.replace('"', "\"\"")
 }
@@ -398,9 +407,11 @@ pub fn sq(s: &str) -> Result<String, TrpcError> {
 }
 
 /// Builds a safe `docker exec <container_id> <args...>` command string with
-/// every argument POSIX shell-quoted.
+/// every argument POSIX shell-quoted. Rejects leading `-` in `container_id`
+/// so Docker cannot interpret it as a CLI flag.
 pub fn build_db_exec_command(container_id: &str, args: &[&str]) -> Result<String, TrpcError> {
     if container_id.is_empty()
+        || container_id.starts_with('-')
         || !container_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -504,7 +515,10 @@ pub async fn assert_server_accessible(
     let Some(srv_org_id) = srv_org else {
         return Err(TrpcError::new(TrpcErrorCode::NotFound, "Server not found"));
     };
-    if srv_org_id != org_id || !can_access_server(perms, server_id) {
+    if srv_org_id != org_id {
+        return Err(TrpcError::new(TrpcErrorCode::NotFound, "Server not found"));
+    }
+    if !can_access_server(perms, server_id) {
         return Err(TrpcError::new(
             TrpcErrorCode::Forbidden,
             "You are not authorized to access this server",
@@ -1010,15 +1024,15 @@ pub async fn read_db_logs(
     Ok(logs)
 }
 
-/// Checks if a host TCP port is already bound by an existing Docker container
-/// or host listener. Returns `CONFLICT` if in use.
+/// Checks if a host TCP port is already mapped by an existing Docker container
+/// (excluding `dokploy-traefik`). Returns `CONFLICT` if in use.
 pub async fn check_db_port_available(
     services: &AppServices,
     port: u16,
     server_id: Option<&str>,
 ) -> Result<(), TrpcError> {
     let docker_cmd = format!(
-        "docker ps -a --format '{{{{.Names}}}}' | grep -v '^dokploy-traefik$' | while read name; do docker port \"$name\" 2>/dev/null | grep -q ':{port}' && echo \"$name\" && break; done || true"
+        "docker ps -a --format '{{{{.Names}}}}' | grep -v '^dokploy-traefik$' | while read name; do docker port \"$name\" 2>/dev/null | grep -qE ':{port}($|[^0-9])' && echo \"$name\" && break; done || true"
     );
     let docker_out = run_db_shell(services, server_id, &docker_cmd)
         .await
@@ -1371,6 +1385,9 @@ mod tests {
     #[test]
     fn sql_and_shell_escaping_neutralize_injections() {
         assert_eq!(escape_sql_single_quoted("o'reilly"), "o''reilly");
+        assert_eq!(escape_sql_single_quoted_mysql("o'reilly"), "o''reilly");
+        assert_eq!(escape_sql_single_quoted_mysql(r"\' OR 1=1 --"), r"\\'' OR 1=1 --");
+        assert_eq!(escape_sql_single_quoted_mysql(r"foo\\bar"), r"foo\\\\bar");
         assert_eq!(escape_sql_double_quoted("my\"db"), "my\"\"db");
 
         let cmd = build_db_exec_command(
@@ -1382,6 +1399,8 @@ mod tests {
         assert!(cmd.contains("'SELECT 1; rm -rf /'"));
 
         assert!(build_db_exec_command("abc;id", &["psql"]).is_err());
+        assert!(build_db_exec_command("-flag", &["psql"]).is_err());
+        assert!(build_db_exec_command("--privileged", &["psql"]).is_err());
     }
 
     #[test]
