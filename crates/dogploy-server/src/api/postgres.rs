@@ -30,13 +30,13 @@ use crate::api::context::{
     require_org_ctx, require_permission, require_sensitive_verification, AppServices,
 };
 use crate::api::db_common::{
-    append_member_service, assert_move_target_env_same_org, assert_no_traefik_labels_json,
-    assert_server_accessible, build_db_exec_command, build_db_swarm_service_spec,
+    append_member_service, assert_no_traefik_labels_json, assert_server_accessible,
+    build_db_exec_command, build_db_swarm_service_spec, build_remote_service_create_cmd,
     check_db_port_available, create_default_volume_mount, escape_sql_double_quoted,
     escape_sql_single_quoted, find_db_container_id, load_db_service_access, load_env_info_checked,
-    read_db_logs, remove_db_service, run_db_shell, search_databases, sq, start_db_service,
-    stop_db_service, validate_database_password, validate_db_identifier, validate_port,
-    DbEngine, DbMountSpec, DbPortMapping, DbSearchParams, DbSwarmConfig,
+    read_db_logs, remove_db_service, run_db_shell, run_db_shell_with_stdin, search_databases, sq,
+    start_db_service, stop_db_service, validate_database_password, validate_db_identifier,
+    validate_port, DbEngine, DbMountSpec, DbPortMapping, DbSearchParams, DbSwarmConfig,
 };
 use crate::deployer::validate_safe_segment;
 
@@ -305,7 +305,7 @@ async fn deploy_postgres_service(
         }
     }
 
-    let spec = build_db_swarm_service_spec(&DbSwarmConfig {
+    let swarm_cfg = DbSwarmConfig {
         app_name: app_name.clone(),
         docker_image: docker_image.clone(),
         env,
@@ -325,7 +325,7 @@ async fn deploy_postgres_service(
         network_ids,
         detach_dokploy_network,
         ..Default::default()
-    });
+    };
 
     logs.push(format!("Deploying Postgres service {app_name} ({docker_image})..."));
 
@@ -338,13 +338,23 @@ async fn deploy_postgres_service(
     .map_err(map_db_err)?;
 
     let deploy_result: Result<(), TrpcError> = if server_id.is_some() {
-        let q_name = sq(&app_name)?;
-        let q_img = sq(&docker_image)?;
-        let cmd = format!("docker service inspect {q_name} >/dev/null 2>&1 && docker service update --force --image {q_img} {q_name} || docker service create --name {q_name} {q_img}");
-        run_db_shell(services, server_id.as_deref(), &cmd)
+        let remote = build_remote_service_create_cmd(&swarm_cfg)?;
+        if let Some(ref stdin_env) = remote.env_stdin {
+            run_db_shell_with_stdin(
+                services,
+                server_id.as_deref(),
+                &remote.command,
+                stdin_env.as_bytes(),
+            )
             .await
             .map(|_| ())
+        } else {
+            run_db_shell(services, server_id.as_deref(), &remote.command)
+                .await
+                .map(|_| ())
+        }
     } else if let Some(ref docker) = services.docker {
+        let spec = build_db_swarm_service_spec(&swarm_cfg);
         match docker.inspect_service(&app_name).await {
             Ok(Some(existing)) => {
                 let version = existing.version.and_then(|v| v.index).unwrap_or(0);
@@ -1211,8 +1221,6 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
             async move {
                 let (_session, org_id, perms) = require_org_ctx(&s, &ctx).await?;
                 let req: MoveInput = parse_input(input)?;
-                assert_move_target_env_same_org(&s.pool, &req.target_environment_id, &org_id)
-                    .await?;
                 let target_env =
                     load_env_info_checked(&s.pool, &req.target_environment_id, &org_id).await?;
                 if perms.role == "member"

@@ -908,6 +908,58 @@ async fn load_ssh_target(services: &AppServices, server_id: &str) -> Result<SshT
     })
 }
 
+/// Runs a shell command on either a remote server (via SSH) or locally with timeout,
+/// feeding `stdin_data` to the command's stdin.
+pub async fn run_db_shell_with_stdin(
+    services: &AppServices,
+    server_id: Option<&str>,
+    cmd: &str,
+    stdin_data: &[u8],
+) -> Result<String, TrpcError> {
+    if let Some(sid) = server_id {
+        let target = load_ssh_target(services, sid).await?;
+        let out = services
+            .ssh
+            .exec_with_stdin(&target, cmd, stdin_data)
+            .await
+            .map_err(|e| TrpcError::new(TrpcErrorCode::InternalServerError, e.to_string()))?;
+        if out.exit_code == 0 {
+            Ok(out.stdout)
+        } else {
+            Err(TrpcError::new(
+                TrpcErrorCode::InternalServerError,
+                "Remote command failed",
+            ))
+        }
+    } else {
+        use tokio::io::AsyncWriteExt;
+        let mut child = Command::new("sh")
+            .args(["-c", cmd])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| TrpcError::new(TrpcErrorCode::InternalServerError, "Command failed"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(stdin_data).await;
+            drop(stdin);
+        }
+        let out = tokio::time::timeout(LOCAL_CMD_TIMEOUT, child.wait_with_output())
+            .await
+            .map_err(|_| TrpcError::new(TrpcErrorCode::InternalServerError, "Command timed out"))?
+            .map_err(|_| TrpcError::new(TrpcErrorCode::InternalServerError, "Command failed"))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(TrpcError::new(
+                TrpcErrorCode::InternalServerError,
+                "Local command failed",
+            ))
+        }
+    }
+}
+
 /// Runs a shell command on either a remote server (via SSH) or locally with timeout.
 pub async fn run_db_shell(
     services: &AppServices,
@@ -1265,6 +1317,147 @@ pub fn build_db_swarm_service_spec(cfg: &DbSwarmConfig) -> ServiceSpec {
     }
 }
 
+/// Command and optional stdin env-file payload for creating/replacing a remote
+/// Swarm service without leaking secrets onto `ps` argv.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteServiceCmd {
+    pub command: String,
+    pub env_stdin: Option<String>,
+}
+
+fn format_nano_cpus(nano: i64) -> String {
+    let whole = nano / 1_000_000_000;
+    let frac = (nano % 1_000_000_000).unsigned_abs();
+    if frac == 0 {
+        format!("{whole}")
+    } else {
+        let s = format!("{frac:09}");
+        format!("{whole}.{}", s.trim_end_matches('0'))
+    }
+}
+
+/// Builds a shell-quoted `docker service rm ... || true; docker service create ...`
+/// command for remote SSH deployment, preserving env vars (via `umask 077` temp
+/// `--env-file` fed from stdin), mounts, published ports, networks, labels,
+/// replicas, resource limits, restart policy, stop grace period, entrypoint,
+/// image, and args.
+pub fn build_remote_service_create_cmd(cfg: &DbSwarmConfig) -> Result<RemoteServiceCmd, TrpcError> {
+    validate_safe_segment(&cfg.app_name, "appName").map_err(TrpcError::bad_request)?;
+    let q_name = sq(&cfg.app_name)?;
+
+    let mut script = String::new();
+    let env_stdin = if !cfg.env.is_empty() {
+        script.push_str(
+            r#"umask 077; envf="$(mktemp)" || exit 1; trap 'rm -f "$envf"' EXIT; cat > "$envf" || exit 1; "#,
+        );
+        let mut body = cfg.env.join("\n");
+        body.push('\n');
+        Some(body)
+    } else {
+        None
+    };
+
+    script.push_str(&format!("docker service rm {q_name} >/dev/null 2>&1 || true; "));
+
+    let mut args: Vec<String> = vec![
+        "docker service create".to_owned(),
+        format!("--name {q_name}"),
+        format!("--replicas {}", cfg.replicas),
+    ];
+
+    for m in &cfg.mounts {
+        let typ = match m.mount_type {
+            MountType::VOLUME => "volume",
+            MountType::BIND => "bind",
+            MountType::TMPFS => "tmpfs",
+            MountType::NPIPE => "npipe",
+            MountType::CLUSTER => "cluster",
+            MountType::IMAGE => "image",
+        };
+        let mount_spec = format!("type={typ},source={},target={}", m.source, m.target);
+        args.push(format!("--mount {}", sq(&mount_spec)?));
+    }
+
+    for p in &cfg.ports {
+        let pub_spec = format!(
+            "published={},target={},protocol=tcp,mode=host",
+            p.published_port, p.target_port
+        );
+        args.push(format!("--publish {}", sq(&pub_spec)?));
+    }
+
+    if !cfg.detach_dokploy_network {
+        args.push(format!("--network {}", sq(DOKPLOY_NETWORK_NAME)?));
+    }
+    for net_id in &cfg.network_ids {
+        if !net_id.is_empty() && (cfg.detach_dokploy_network || net_id != DOKPLOY_NETWORK_NAME) {
+            args.push(format!("--network {}", sq(net_id)?));
+        }
+    }
+
+    let mut sorted_labels: Vec<(&String, &String)> = cfg.labels.iter().collect();
+    sorted_labels.sort_by_key(|(k, _)| *k);
+    for (k, v) in sorted_labels {
+        args.push(format!("--label {}", sq(&format!("{k}={v}"))?));
+    }
+
+    if let Some(mem) = cfg.memory_reservation {
+        args.push(format!("--reserve-memory {mem}"));
+    }
+    if let Some(mem) = cfg.memory_limit {
+        args.push(format!("--limit-memory {mem}"));
+    }
+    if let Some(cpu) = cfg.cpu_reservation {
+        args.push(format!("--reserve-cpu {}", format_nano_cpus(cpu)));
+    }
+    if let Some(cpu) = cfg.cpu_limit {
+        args.push(format!("--limit-cpu {}", format_nano_cpus(cpu)));
+    }
+    if let Some(ns) = cfg.stop_grace_period_ns {
+        args.push(format!("--stop-grace-period {ns}ns"));
+    }
+    if let Some(cond) = cfg.restart_condition {
+        let cond_str = match cond {
+            TaskSpecRestartPolicyConditionEnum::NONE => "none",
+            TaskSpecRestartPolicyConditionEnum::ON_FAILURE => "on-failure",
+            TaskSpecRestartPolicyConditionEnum::ANY => "any",
+            TaskSpecRestartPolicyConditionEnum::EMPTY => "",
+        };
+        if !cond_str.is_empty() {
+            args.push(format!("--restart-condition {cond_str}"));
+        }
+    }
+
+    if env_stdin.is_some() {
+        args.push(r#"--env-file "$envf""#.to_owned());
+    }
+
+    let mut cmd_args_tail: Vec<String> = Vec::new();
+    if let Some(ref cmd) = cfg.command {
+        if let Some(first) = cmd.first() {
+            args.push(format!("--entrypoint {}", sq(first)?));
+            for rest in &cmd[1..] {
+                cmd_args_tail.push(sq(rest)?);
+            }
+        }
+    }
+    if let Some(ref extra) = cfg.args {
+        for a in extra {
+            cmd_args_tail.push(sq(a)?);
+        }
+    }
+
+    args.push(sq(&cfg.docker_image)?);
+    args.extend(cmd_args_tail);
+
+    script.push_str(&args.join(" "));
+
+    Ok(RemoteServiceCmd {
+        command: script,
+        env_stdin,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1464,5 +1657,71 @@ mod tests {
             .filter_map(|n| n.target)
             .collect();
         assert_eq!(detached_nets, vec!["isolated-net"]);
+    }
+
+    #[test]
+    fn remote_service_create_cmd_preserves_spec_and_hides_secrets() {
+        let mut labels = HashMap::new();
+        labels.insert("com.example.role".to_owned(), "primary db".to_owned());
+        let cfg = DbSwarmConfig {
+            app_name: "pg-prod-1".to_owned(),
+            docker_image: "postgres:18".to_owned(),
+            env: vec![
+                "POSTGRES_USER=app_user".to_owned(),
+                "POSTGRES_PASSWORD=SuperSecretPassword99".to_owned(),
+            ],
+            mounts: vec![DbMountSpec {
+                mount_type: MountType::VOLUME,
+                source: "pg-prod-1-data".to_owned(),
+                target: "/var/lib/postgresql/18/docker".to_owned(),
+            }],
+            ports: vec![DbPortMapping {
+                target_port: 5432,
+                published_port: 15432,
+            }],
+            memory_limit: Some(536_870_912),
+            memory_reservation: Some(268_435_456),
+            cpu_limit: Some(1_500_000_000),
+            cpu_reservation: Some(500_000_000),
+            replicas: 2,
+            stop_grace_period_ns: Some(30_000_000_000),
+            labels,
+            network_ids: vec!["custom-net".to_owned()],
+            detach_dokploy_network: false,
+            command: Some(vec!["postgres".to_owned()]),
+            args: Some(vec!["-c".to_owned(), "max_connections=200".to_owned()]),
+            ..Default::default()
+        };
+
+        let remote = build_remote_service_create_cmd(&cfg).unwrap();
+        let cmd = &remote.command;
+
+        // Secrets must go through stdin + umask 077 temp env file, NEVER in command argv.
+        assert!(!cmd.contains("SuperSecretPassword99"));
+        assert!(cmd.contains("umask 077"));
+        assert!(cmd.contains("mktemp"));
+        assert!(cmd.contains(r#"trap 'rm -f "$envf"' EXIT"#));
+        assert!(cmd.contains(r#"--env-file "$envf""#));
+        assert!(remote
+            .env_stdin
+            .as_deref()
+            .unwrap()
+            .contains("POSTGRES_PASSWORD=SuperSecretPassword99"));
+
+        assert!(cmd.contains("docker service rm 'pg-prod-1' >/dev/null 2>&1 || true"));
+        assert!(cmd.contains("docker service create --name 'pg-prod-1' --replicas 2"));
+        assert!(cmd.contains("--mount 'type=volume,source=pg-prod-1-data,target=/var/lib/postgresql/18/docker'"));
+        assert!(cmd.contains("--publish 'published=15432,target=5432,protocol=tcp,mode=host'"));
+        assert!(cmd.contains("--network 'dokploy-network'"));
+        assert!(cmd.contains("--network 'custom-net'"));
+        assert!(cmd.contains("--label 'com.example.role=primary db'"));
+        assert!(cmd.contains("--reserve-memory 268435456"));
+        assert!(cmd.contains("--limit-memory 536870912"));
+        assert!(cmd.contains("--reserve-cpu 0.5"));
+        assert!(cmd.contains("--limit-cpu 1.5"));
+        assert!(cmd.contains("--stop-grace-period 30000000000ns"));
+        assert!(cmd.contains("--restart-condition any"));
+        assert!(cmd.contains("--entrypoint 'postgres'"));
+        assert!(cmd.contains("'postgres:18' '-c' 'max_connections=200'"));
     }
 }
