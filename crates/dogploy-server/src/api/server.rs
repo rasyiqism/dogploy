@@ -1,38 +1,31 @@
-//! Port of core OSS procedures in upstream `server` tRPC router (21 of 29 procedures).
-//!
-//! Deferred (unregistered → HTTP 501 `NOT_IMPLEMENTED`):
-//! - `server.allForPermissions` (enterprise-only: upstream gates behind `hasValidLicense`)
-//! - `server.setupWithLogs` (tRPC subscription / Phase 1a-2 streaming)
-//! - `server.setupMonitoring` (Phase 3 agent monitoring)
-//! - `server.getAgentSettings` (Phase 3 agent monitoring)
-//! - `server.getAgentMetrics` (Phase 3 agent monitoring)
-//! - `server.getAgentLatestContainers` (Phase 3 agent monitoring)
-//! - `server.getAgentSendError` (Phase 3 agent monitoring)
-//! - `server.getAgentContainerMetrics` (Phase 3 agent monitoring)
+//! Port of all 29 OSS procedures in upstream `server` tRPC router (29 of 29 registered).
 //!
 //! Security invariants:
-//! - `"ssh-key"."privateKey"` and `"server"."agentConfig"` are NEVER returned in any response.
+//! - `"ssh-key"."privateKey"` and `"server"."agentConfig"."token"` are NEVER returned in any response.
+//! - `agentConfig.token` is encrypted at rest with `FieldCipher` (`enc:v1:`).
 //! - Private keys are decrypted strictly in memory to construct `SshTarget` for `SshPool`.
 //! - Every query/mutation enforces `organizationId == active_organization_id` and `MemberPermissions`.
-//! - `server.remove` enforces `require_sensitive_verification`.
+//! - Cross-org `serverId` lookups on new procedures return `NOT_FOUND`.
+//! - `server.remove`, `server.setupMonitoring`, and `server.setupWithLogs` enforce `require_sensitive_verification`.
+//! - `server.setupWithLogs` returns honest `NOT_IMPLEMENTED` (streaming subscription not yet wired).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{NaiveDateTime, Utc};
 use dogploy_auth::{can_access_server, is_admin_or_owner, MemberPermissions};
 use dogploy_runtime::{generate_ed25519_keypair, shell_quote, SshTarget};
 use dogploy_trpc::{TrpcError, TrpcErrorCode, TrpcRouter};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sqlx::postgres::PgRow;
 use sqlx::Row;
 
 use crate::api::connect::{create_connect_token, ConnectTokenPayload, CONNECT_TOKEN_TTL_SECONDS};
 use crate::api::context::{
-    generate_id, is_api_key_request, map_db_err, parse_input, require_org_ctx, require_permission,
-    require_sensitive_verification, AppServices,
+    generate_id, generate_random_secret, is_api_key_request, map_db_err, parse_input,
+    require_org_ctx, require_permission, require_sensitive_verification, AppServices,
 };
 
 const SERVER_COLS_NO_AGENT: &str = r#"
@@ -46,6 +39,66 @@ const SERVER_COLS_NO_AGENT: &str = r#"
 
 const SETUP_LOG_TAIL_BYTES: usize = 64 * 1024;
 const DEFAULT_SSH_COMMENT: &str = "dokploy";
+const DEFAULT_AGENT_INTERVAL_SECS: i64 = 60;
+const DEFAULT_AGENT_RETENTION_DAYS: i64 = 30;
+const MAX_AGENT_TOKEN_LEN: usize = 512;
+const AGENT_SERVICE_NAME: &str = "dokploy-agent";
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AgentThresholdsInput {
+    #[serde(default)]
+    cpu: Option<f64>,
+    #[serde(default)]
+    memory: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AgentConfigInput {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    interval: Option<i64>,
+    #[serde(default)]
+    retention_days: Option<i64>,
+    #[serde(default)]
+    thresholds: Option<AgentThresholdsInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetupMonitoringInput {
+    server_id: String,
+    #[serde(default)]
+    agent_config: Option<AgentConfigInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentMetricsInput {
+    #[serde(default)]
+    server_id: Option<String>,
+    range: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AgentLatestInput {
+    #[serde(default)]
+    server_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentContainerMetricsInput {
+    #[serde(default)]
+    server_id: Option<String>,
+    #[serde(default)]
+    service_id: Option<String>,
+    app_name: String,
+    range: String,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -229,6 +282,368 @@ async fn assert_ssh_key_in_org(
         ));
     }
     Ok(())
+}
+
+fn validate_agent_token(token: &str) -> Result<(), TrpcError> {
+    if token.is_empty() {
+        return Err(TrpcError::bad_request("agentConfig.token must not be empty"));
+    }
+    if token.len() > MAX_AGENT_TOKEN_LEN {
+        return Err(TrpcError::bad_request(
+            "agentConfig.token exceeds maximum length of 512 bytes",
+        ));
+    }
+    if token.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(TrpcError::bad_request(
+            "agentConfig.token must not contain control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn redact_agent_config(config: &Value) -> Value {
+    let has_token = config
+        .get("token")
+        .and_then(Value::as_str)
+        .is_some_and(|t| !t.is_empty());
+    let interval = config
+        .get("interval")
+        .and_then(Value::as_i64)
+        .unwrap_or(DEFAULT_AGENT_INTERVAL_SECS);
+    let retention_days = config
+        .get("retentionDays")
+        .and_then(Value::as_i64)
+        .unwrap_or(DEFAULT_AGENT_RETENTION_DAYS);
+    let cpu = config
+        .get("thresholds")
+        .and_then(|t| t.get("cpu"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let memory = config
+        .get("thresholds")
+        .and_then(|t| t.get("memory"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+
+    json!({
+        "hasToken": has_token,
+        "interval": interval,
+        "retentionDays": retention_days,
+        "thresholds": {
+            "cpu": cpu,
+            "memory": memory,
+        },
+    })
+}
+
+fn parse_metric_range(raw: &str) -> Result<(&'static str, i64, i64), TrpcError> {
+    match raw {
+        "1h" => Ok(("1m", 3600, 60_000)),
+        "12h" => Ok(("10m", 12 * 3600, 600_000)),
+        "24h" => Ok(("20m", 24 * 3600, 1_200_000)),
+        "7d" => Ok(("120m", 7 * 86_400, 7_200_000)),
+        "30d" => Ok(("480m", 30 * 86_400, 28_800_000)),
+        _ => Err(TrpcError::bad_request(
+            "Invalid range: expected '1h', '12h', '24h', '7d', or '30d'",
+        )),
+    }
+}
+
+fn round2(value: f64) -> f64 {
+    if value.is_finite() {
+        (value * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
+}
+
+fn bucket_average(points: Vec<Map<String, Value>>, bucket_ms: i64) -> Vec<Value> {
+    let mut buckets: BTreeMap<i64, Vec<Map<String, Value>>> = BTreeMap::new();
+    for point in points {
+        let Some(ts) = point.get("timestamp").and_then(Value::as_i64) else {
+            continue;
+        };
+        let key = (ts / bucket_ms) * bucket_ms;
+        buckets.entry(key).or_default().push(point);
+    }
+
+    buckets
+        .into_iter()
+        .map(|(key, items)| {
+            let count = items.len() as f64;
+            let mut result = items.last().cloned().unwrap_or_default();
+            let keys: Vec<String> = result.keys().cloned().collect();
+            for k in keys {
+                if k == "timestamp" {
+                    continue;
+                }
+                match result.get(&k) {
+                    Some(Value::Number(orig)) => {
+                        let sum: f64 = items
+                            .iter()
+                            .filter_map(|item| item.get(&k).and_then(Value::as_f64))
+                            .sum();
+                        let avg = round2(sum / count);
+                        if (orig.is_i64() || orig.is_u64()) && avg.fract() == 0.0 && avg >= 0.0 {
+                            result.insert(k, json!(avg as u64));
+                        } else {
+                            result.insert(k, json!(avg));
+                        }
+                    }
+                    Some(Value::Array(arr)) if arr.iter().all(Value::is_number) => {
+                        let len = arr.len();
+                        let averaged: Vec<Value> = (0..len)
+                            .map(|idx| {
+                                let sum: f64 = items
+                                    .iter()
+                                    .filter_map(|item| {
+                                        item.get(&k)
+                                            .and_then(Value::as_array)
+                                            .and_then(|a| a.get(idx))
+                                            .and_then(Value::as_f64)
+                                    })
+                                    .sum();
+                                json!(round2(sum / count))
+                            })
+                            .collect();
+                        result.insert(k, Value::Array(averaged));
+                    }
+                    _ => {}
+                }
+            }
+            result.insert("timestamp".to_owned(), json!(key));
+            Value::Object(result)
+        })
+        .collect()
+}
+
+fn docker_series(rows: &[(i64, Value)], bucket_ms: i64, metric: &str) -> Vec<Value> {
+    let mut names: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (_, containers) in rows {
+        if let Some(arr) = containers.as_array() {
+            for c in arr {
+                if let Some(name) = c.get("name").and_then(Value::as_str) {
+                    if seen.insert(name.to_owned()) {
+                        names.push(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let points: Vec<Map<String, Value>> = rows
+        .iter()
+        .map(|(ts, containers)| {
+            let mut pt = Map::new();
+            pt.insert("timestamp".to_owned(), json!(*ts));
+            for name in &names {
+                pt.insert(name.clone(), json!(0.0));
+            }
+            if let Some(arr) = containers.as_array() {
+                for c in arr {
+                    let Some(name) = c.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let val = match metric {
+                        "cpu" => c.get("cpu").and_then(Value::as_f64).unwrap_or(0.0),
+                        "memory" => c.get("memUsed").and_then(Value::as_f64).unwrap_or(0.0),
+                        "network" => {
+                            c.get("netRx").and_then(Value::as_f64).unwrap_or(0.0)
+                                + c.get("netTx").and_then(Value::as_f64).unwrap_or(0.0)
+                        }
+                        _ => 0.0,
+                    };
+                    pt.insert(name.to_owned(), json!(round2(val)));
+                }
+            }
+            pt
+        })
+        .collect();
+
+    bucket_average(points, bucket_ms)
+}
+
+fn matches_app(container: &Value, app_name: &str) -> bool {
+    let name = container.get("name").and_then(Value::as_str).unwrap_or("");
+    let service = container.get("service").and_then(Value::as_str);
+    name == app_name
+        || service == Some(app_name)
+        || service.is_some_and(|s| app_name.starts_with(&format!("{s}.")))
+}
+
+fn belongs_to_service(container: &Value, service_app_name: &str) -> bool {
+    let service = container.get("service").and_then(Value::as_str);
+    let project = container.get("project").and_then(Value::as_str);
+    service == Some(service_app_name)
+        || project == Some(service_app_name)
+        || service.is_some_and(|s| s.starts_with(&format!("{service_app_name}_")))
+}
+
+fn extract_agent_send_error(stdout: &str) -> Option<String> {
+    let mut lines: Vec<&str> = stdout.trim().lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+    lines.sort_unstable();
+    let last = lines.last()?;
+    let idx = last.find("send: ")?;
+    let msg = &last[idx + "send: ".len()..];
+    let trimmed = if let Some(paren_idx) = msg.rfind(" (") {
+        let suffix = &msg[paren_idx + 2..];
+        if suffix.ends_with(" pending)")
+            && suffix[..suffix.len() - " pending)".len()]
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+        {
+            &msg[..paren_idx]
+        } else {
+            msg
+        }
+    } else {
+        msg
+    };
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+async fn find_server_strict(
+    services: &AppServices,
+    server_id: &str,
+    org_id: &str,
+    perms: &MemberPermissions,
+) -> Result<PgRow, TrpcError> {
+    let row = sqlx::query(&format!(
+        r#"
+        SELECT {SERVER_COLS_NO_AGENT}
+        FROM "server"
+        WHERE "serverId" = $1 AND "organizationId" = $2
+        LIMIT 1
+        "#
+    ))
+    .bind(server_id)
+    .bind(org_id)
+    .fetch_optional(&services.pool)
+    .await
+    .map_err(map_db_err)?
+    .ok_or_else(|| TrpcError::new(TrpcErrorCode::NotFound, "Server not found"))?;
+
+    if !is_admin_or_owner(perms) && !can_access_server(perms, server_id) {
+        return Err(TrpcError::new(
+            TrpcErrorCode::Forbidden,
+            "You are not authorized to access this server",
+        ));
+    }
+
+    Ok(row)
+}
+
+async fn resolve_agent_metrics_target(
+    services: &AppServices,
+    org_id: &str,
+    perms: &MemberPermissions,
+    server_id: Option<&str>,
+    service_id: Option<&str>,
+) -> Result<(Option<String>, Option<String>), TrpcError> {
+    if let Some(sid) = service_id.filter(|s| !s.is_empty()) {
+        let row = sqlx::query(
+            r#"
+            SELECT s."serverId", s."appName"
+            FROM (
+                SELECT a."applicationId" AS id, a."serverId", a."appName", a."environmentId" FROM "application" a
+                UNION ALL
+                SELECT c."composeId", c."serverId", c."appName", c."environmentId" FROM "compose" c
+                UNION ALL
+                SELECT p."postgresId", p."serverId", p."appName", p."environmentId" FROM "postgres" p
+                UNION ALL
+                SELECT m."mysqlId", m."serverId", m."appName", m."environmentId" FROM "mysql" m
+                UNION ALL
+                SELECT ma."mariadbId", ma."serverId", ma."appName", ma."environmentId" FROM "mariadb" ma
+                UNION ALL
+                SELECT mo."mongoId", mo."serverId", mo."appName", mo."environmentId" FROM "mongo" mo
+                UNION ALL
+                SELECT r."redisId", r."serverId", r."appName", r."environmentId" FROM "redis" r
+                UNION ALL
+                SELECT l."libsqlId", l."serverId", l."appName", l."environmentId" FROM "libsql" l
+            ) s
+            JOIN "environment" e ON e."environmentId" = s."environmentId"
+            JOIN "project" pr ON pr."projectId" = e."projectId"
+            WHERE s.id = $1 AND pr."organizationId" = $2
+            LIMIT 1
+            "#,
+        )
+        .bind(sid)
+        .bind(org_id)
+        .fetch_optional(&services.pool)
+        .await
+        .map_err(map_db_err)?
+        .ok_or_else(|| TrpcError::new(TrpcErrorCode::NotFound, "Service not found"))?;
+
+        if !is_admin_or_owner(perms) && !perms.accessed_services.iter().any(|id| id == sid) {
+            return Err(TrpcError::new(
+                TrpcErrorCode::Forbidden,
+                "You are not authorized to access this service",
+            ));
+        }
+
+        let svc_server_id: Option<String> = row.get("serverId");
+        let svc_app_name: String = row.get("appName");
+        return Ok((svc_server_id, Some(svc_app_name)));
+    }
+
+    if let Some(sid) = server_id.filter(|s| !s.is_empty()) {
+        find_server_strict(services, sid, org_id, perms).await?;
+        return Ok((Some(sid.to_owned()), None));
+    }
+
+    Ok((None, None))
+}
+
+async fn load_agent_enabled(
+    services: &AppServices,
+    server_id: Option<&str>,
+) -> Result<bool, TrpcError> {
+    let has_token: Option<bool> = match server_id {
+        Some(sid) => sqlx::query_scalar(
+            r#"SELECT COALESCE("agentConfig"->>'token', '') <> '' FROM "server" WHERE "serverId" = $1 LIMIT 1"#,
+        )
+        .bind(sid)
+        .fetch_optional(&services.pool)
+        .await
+        .map_err(map_db_err)?,
+        None => sqlx::query_scalar(
+            r#"SELECT COALESCE("agentConfig"->>'token', '') <> '' FROM "webServerSettings" ORDER BY "created_at" ASC NULLS LAST LIMIT 1"#,
+        )
+        .fetch_optional(&services.pool)
+        .await
+        .map_err(map_db_err)?,
+    };
+    Ok(has_token.unwrap_or(false))
+}
+
+async fn load_server_ip(
+    services: &AppServices,
+    server_id: Option<&str>,
+) -> Result<Option<String>, TrpcError> {
+    let ip: Option<Option<String>> = match server_id {
+        Some(sid) => sqlx::query_scalar(
+            r#"SELECT "ipAddress" FROM "server" WHERE "serverId" = $1 LIMIT 1"#,
+        )
+        .bind(sid)
+        .fetch_optional(&services.pool)
+        .await
+        .map_err(map_db_err)?,
+        None => sqlx::query_scalar(
+            r#"SELECT "serverIp" FROM "webServerSettings" ORDER BY "created_at" ASC NULLS LAST LIMIT 1"#,
+        )
+        .fetch_optional(&services.pool)
+        .await
+        .map_err(map_db_err)?,
+    };
+    Ok(ip.flatten())
 }
 
 async fn find_server_in_org(
@@ -1375,6 +1790,546 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 Ok(json!({
                     "time": Utc::now().to_rfc3339(),
                     "timezone": "UTC",
+                }))
+            }
+        });
+    }
+
+    // 22. server.allForPermissions
+    {
+        let svc = Arc::clone(&services);
+        router.register_query("server.allForPermissions", move |_input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (_session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                require_permission(&perms, "member", "update")?;
+
+                let rows = sqlx::query(
+                    r#"
+                    SELECT "serverId", "name", "ipAddress", "serverType"::text AS "serverType"
+                    FROM "server"
+                    WHERE "organizationId" = $1
+                    ORDER BY "createdAt" DESC
+                    "#,
+                )
+                .bind(&org_id)
+                .fetch_all(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let out: Vec<Value> = rows
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "serverId": r.get::<String, _>("serverId"),
+                            "name": r.get::<String, _>("name"),
+                            "ipAddress": r.get::<String, _>("ipAddress"),
+                            "serverType": r.get::<String, _>("serverType"),
+                        })
+                    })
+                    .collect();
+                Ok(Value::Array(out))
+            }
+        });
+    }
+
+    // 23. server.setupMonitoring
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("server.setupMonitoring", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                require_permission(&perms, "server", "create")?;
+                require_sensitive_verification(&svc, &session.session_id, is_api_key_request(&ctx))
+                    .await?;
+
+                let parsed: SetupMonitoringInput = parse_input(input)?;
+                if parsed.server_id.trim().is_empty() {
+                    return Err(TrpcError::bad_request("serverId is required"));
+                }
+
+                if let Some(cfg) = parsed.agent_config.as_ref() {
+                    if let Some(token) = cfg.token.as_deref() {
+                        validate_agent_token(token)?;
+                    }
+                    if let Some(interval) = cfg.interval {
+                        if interval < 10 {
+                            return Err(TrpcError::bad_request(
+                                "agentConfig.interval must be at least 10 seconds",
+                            ));
+                        }
+                    }
+                    if let Some(retention_days) = cfg.retention_days {
+                        if retention_days < 1 {
+                            return Err(TrpcError::bad_request(
+                                "agentConfig.retentionDays must be at least 1",
+                            ));
+                        }
+                    }
+                    if let Some(thresholds) = cfg.thresholds.as_ref() {
+                        if let Some(cpu) = thresholds.cpu {
+                            if !cpu.is_finite() || !(0.0..=100.0).contains(&cpu) {
+                                return Err(TrpcError::bad_request(
+                                    "agentConfig.thresholds.cpu must be between 0 and 100",
+                                ));
+                            }
+                        }
+                        if let Some(memory) = thresholds.memory {
+                            if !memory.is_finite() || !(0.0..=100.0).contains(&memory) {
+                                return Err(TrpcError::bad_request(
+                                    "agentConfig.thresholds.memory must be between 0 and 100",
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                let mut tx = svc.pool.begin().await.map_err(map_db_err)?;
+                let row = sqlx::query(
+                    r#"
+                    SELECT "serverId", "agentConfig"
+                    FROM "server"
+                    WHERE "serverId" = $1 AND "organizationId" = $2
+                    LIMIT 1
+                    FOR UPDATE
+                    "#,
+                )
+                .bind(&parsed.server_id)
+                .bind(&org_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_db_err)?
+                .ok_or_else(|| TrpcError::new(TrpcErrorCode::NotFound, "Server not found"))?;
+
+                if !is_admin_or_owner(&perms) && !can_access_server(&perms, &parsed.server_id) {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::Forbidden,
+                        "You are not authorized to configure monitoring for this server",
+                    ));
+                }
+
+                let existing: Value = row.get("agentConfig");
+                let existing_token = existing
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned);
+                let existing_interval = existing
+                    .get("interval")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(DEFAULT_AGENT_INTERVAL_SECS);
+                let existing_retention = existing
+                    .get("retentionDays")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(DEFAULT_AGENT_RETENTION_DAYS);
+                let existing_cpu = existing
+                    .get("thresholds")
+                    .and_then(|t| t.get("cpu"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let existing_mem = existing
+                    .get("thresholds")
+                    .and_then(|t| t.get("memory"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+
+                let incoming = parsed.agent_config;
+                let raw_token = incoming
+                    .as_ref()
+                    .and_then(|c| c.token.clone())
+                    .or(existing_token)
+                    .unwrap_or_else(|| generate_random_secret(32));
+                let stored_token = if raw_token.starts_with("enc:v1:") {
+                    raw_token
+                } else {
+                    svc.cipher.encrypt(&raw_token).map_err(|_| {
+                        TrpcError::new(
+                            TrpcErrorCode::InternalServerError,
+                            "Failed to encrypt agent token",
+                        )
+                    })?
+                };
+                let interval = incoming
+                    .as_ref()
+                    .and_then(|c| c.interval)
+                    .unwrap_or(existing_interval);
+                let retention_days = incoming
+                    .as_ref()
+                    .and_then(|c| c.retention_days)
+                    .unwrap_or(existing_retention);
+                let cpu = incoming
+                    .as_ref()
+                    .and_then(|c| c.thresholds.as_ref())
+                    .and_then(|t| t.cpu)
+                    .unwrap_or(existing_cpu);
+                let memory = incoming
+                    .as_ref()
+                    .and_then(|c| c.thresholds.as_ref())
+                    .and_then(|t| t.memory)
+                    .unwrap_or(existing_mem);
+
+                let next_config = json!({
+                    "token": stored_token,
+                    "interval": interval,
+                    "retentionDays": retention_days,
+                    "thresholds": {
+                        "cpu": cpu,
+                        "memory": memory,
+                    },
+                });
+
+                sqlx::query(
+                    r#"UPDATE "server" SET "agentConfig" = $1 WHERE "serverId" = $2 AND "organizationId" = $3"#,
+                )
+                .bind(&next_config)
+                .bind(&parsed.server_id)
+                .bind(&org_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_db_err)?;
+
+                tx.commit().await.map_err(map_db_err)?;
+
+                let mut result = redact_agent_config(&next_config);
+                if let Some(obj) = result.as_object_mut() {
+                    obj.insert("updated".to_owned(), json!(true));
+                    obj.insert("agentDeployed".to_owned(), json!(false));
+                    obj.insert(
+                        "message".to_owned(),
+                        json!("Agent configuration saved. Automatic monitoring agent container deployment is not yet implemented in this runtime."),
+                    );
+                }
+                Ok(result)
+            }
+        });
+    }
+
+    // 24. server.getAgentSettings
+    {
+        let svc = Arc::clone(&services);
+        router.register_query("server.getAgentSettings", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (_session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                require_permission(&perms, "server", "create")?;
+                let parsed: ServerIdInput = parse_input(input)?;
+
+                let row = sqlx::query(
+                    r#"
+                    SELECT "agentConfig"
+                    FROM "server"
+                    WHERE "serverId" = $1 AND "organizationId" = $2
+                    LIMIT 1
+                    "#,
+                )
+                .bind(&parsed.server_id)
+                .bind(&org_id)
+                .fetch_optional(&svc.pool)
+                .await
+                .map_err(map_db_err)?
+                .ok_or_else(|| TrpcError::new(TrpcErrorCode::NotFound, "Server not found"))?;
+
+                if !is_admin_or_owner(&perms) && !can_access_server(&perms, &parsed.server_id) {
+                    return Err(TrpcError::new(
+                        TrpcErrorCode::Forbidden,
+                        "You are not authorized to access this server",
+                    ));
+                }
+
+                let agent_config: Value = row.get("agentConfig");
+                Ok(redact_agent_config(&agent_config))
+            }
+        });
+    }
+
+    // 25. server.setupWithLogs (honest 501: streaming subscription not yet wired)
+    {
+        let svc = Arc::clone(&services);
+        router.register_mutation("server.setupWithLogs", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                require_permission(&perms, "server", "create")?;
+                require_sensitive_verification(&svc, &session.session_id, is_api_key_request(&ctx))
+                    .await?;
+                let parsed: ServerIdInput = parse_input(input)?;
+                find_server_strict(&svc, &parsed.server_id, &org_id, &perms).await?;
+
+                Err(TrpcError::new(
+                    TrpcErrorCode::NotImplemented,
+                    "Streaming server setup logs subscription is not yet implemented in this runtime. Use server.setup and poll server.setupLog instead.",
+                ))
+            }
+        });
+    }
+
+    // 26. server.getAgentMetrics
+    {
+        let svc = Arc::clone(&services);
+        router.register_query("server.getAgentMetrics", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (_session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                require_permission(&perms, "monitoring", "read")?;
+                let parsed: AgentMetricsInput = parse_input(input)?;
+                let (metric_type, duration_secs, bucket_ms) = parse_metric_range(&parsed.range)?;
+                let (target_server_id, _) = resolve_agent_metrics_target(
+                    &svc,
+                    &org_id,
+                    &perms,
+                    parsed.server_id.as_deref(),
+                    None,
+                )
+                .await?;
+
+                let rows = sqlx::query(
+                    r#"
+                    SELECT "createdAt", "host", "info", "containers"
+                    FROM "agent_metric"
+                    WHERE (
+                        ($1::text IS NULL AND "serverId" IS NULL)
+                        OR "serverId" = $1
+                    )
+                      AND "type" = $2::"agentMetricType"
+                      AND "createdAt" >= NOW() - ($3 * INTERVAL '1 second')
+                    ORDER BY "createdAt" ASC
+                    "#,
+                )
+                .bind(&target_server_id)
+                .bind(metric_type)
+                .bind(duration_secs)
+                .fetch_all(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let enabled = load_agent_enabled(&svc, target_server_id.as_deref()).await?;
+                let ip = load_server_ip(&svc, target_server_id.as_deref()).await?;
+                let info = rows.last().map(|r| r.get::<Value, _>("info"));
+
+                let mut host_points: Vec<Map<String, Value>> = Vec::with_capacity(rows.len());
+                let mut container_rows: Vec<(i64, Value)> = Vec::with_capacity(rows.len());
+                for r in &rows {
+                    let created_at: NaiveDateTime = r.get("createdAt");
+                    let ts_ms = created_at.and_utc().timestamp_millis();
+                    let host: Value = r.get("host");
+                    let mut pt = host.as_object().cloned().unwrap_or_default();
+                    pt.insert("timestamp".to_owned(), json!(ts_ms));
+                    host_points.push(pt);
+                    container_rows.push((ts_ms, r.get::<Value, _>("containers")));
+                }
+
+                Ok(json!({
+                    "enabled": enabled,
+                    "ip": ip,
+                    "info": info,
+                    "points": bucket_average(host_points, bucket_ms),
+                    "docker": {
+                        "cpu": docker_series(&container_rows, bucket_ms, "cpu"),
+                        "memory": docker_series(&container_rows, bucket_ms, "memory"),
+                        "network": docker_series(&container_rows, bucket_ms, "network"),
+                    },
+                }))
+            }
+        });
+    }
+
+    // 27. server.getAgentLatestContainers
+    {
+        let svc = Arc::clone(&services);
+        router.register_query("server.getAgentLatestContainers", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (_session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                require_permission(&perms, "monitoring", "read")?;
+                let parsed: AgentLatestInput = if input.is_null() {
+                    AgentLatestInput::default()
+                } else {
+                    parse_input(input)?
+                };
+                let (target_server_id, _) = resolve_agent_metrics_target(
+                    &svc,
+                    &org_id,
+                    &perms,
+                    parsed.server_id.as_deref(),
+                    None,
+                )
+                .await?;
+
+                let row = sqlx::query(
+                    r#"
+                    SELECT "createdAt", "containers"
+                    FROM "agent_metric"
+                    WHERE (
+                        ($1::text IS NULL AND "serverId" IS NULL)
+                        OR "serverId" = $1
+                    )
+                      AND "type" = '1m'::"agentMetricType"
+                    ORDER BY "createdAt" DESC
+                    LIMIT 1
+                    "#,
+                )
+                .bind(&target_server_id)
+                .fetch_optional(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let Some(row) = row else {
+                    return Ok(json!({
+                        "timestamp": Value::Null,
+                        "containers": [],
+                    }));
+                };
+
+                let created_at: NaiveDateTime = row.get("createdAt");
+                let mut containers: Vec<Value> = row
+                    .get::<Value, _>("containers")
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                containers.sort_by(|a, b| {
+                    let ac = a.get("cpu").and_then(Value::as_f64).unwrap_or(0.0);
+                    let bc = b.get("cpu").and_then(Value::as_f64).unwrap_or(0.0);
+                    bc.partial_cmp(&ac).unwrap_or(std::cmp::Ordering::Equal)
+                });
+
+                Ok(json!({
+                    "timestamp": created_at.and_utc().timestamp_millis(),
+                    "containers": containers,
+                }))
+            }
+        });
+    }
+
+    // 28. server.getAgentSendError
+    {
+        let svc = Arc::clone(&services);
+        router.register_query("server.getAgentSendError", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (_session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                require_permission(&perms, "monitoring", "read")?;
+                let parsed: AgentLatestInput = if input.is_null() {
+                    AgentLatestInput::default()
+                } else {
+                    parse_input(input)?
+                };
+                let (target_server_id, _) = resolve_agent_metrics_target(
+                    &svc,
+                    &org_id,
+                    &perms,
+                    parsed.server_id.as_deref(),
+                    None,
+                )
+                .await?;
+
+                let Some(sid) = target_server_id else {
+                    return Ok(Value::Null);
+                };
+
+                let Ok(target) = load_ssh_target(&svc, &sid).await else {
+                    return Ok(Value::Null);
+                };
+                let cmd = format!("docker service logs --raw --tail 1 {AGENT_SERVICE_NAME} 2>&1");
+                let Ok(out) = svc.ssh.exec(&target, &cmd).await else {
+                    return Ok(Value::Null);
+                };
+                Ok(match extract_agent_send_error(&out.stdout) {
+                    Some(err) => Value::String(err),
+                    None => Value::Null,
+                })
+            }
+        });
+    }
+
+    // 29. server.getAgentContainerMetrics
+    {
+        let svc = Arc::clone(&services);
+        router.register_query("server.getAgentContainerMetrics", move |input, ctx| {
+            let svc = Arc::clone(&svc);
+            async move {
+                let (_session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                require_permission(&perms, "monitoring", "read")?;
+                let parsed: AgentContainerMetricsInput = parse_input(input)?;
+                if parsed.app_name.trim().is_empty() {
+                    return Err(TrpcError::bad_request("appName is required"));
+                }
+                let (metric_type, duration_secs, bucket_ms) = parse_metric_range(&parsed.range)?;
+                let (target_server_id, service_app_name) = resolve_agent_metrics_target(
+                    &svc,
+                    &org_id,
+                    &perms,
+                    parsed.server_id.as_deref(),
+                    parsed.service_id.as_deref(),
+                )
+                .await?;
+
+                let rows = sqlx::query(
+                    r#"
+                    SELECT "createdAt", "containers"
+                    FROM "agent_metric"
+                    WHERE (
+                        ($1::text IS NULL AND "serverId" IS NULL)
+                        OR "serverId" = $1
+                    )
+                      AND "type" = $2::"agentMetricType"
+                      AND "createdAt" >= NOW() - ($3 * INTERVAL '1 second')
+                    ORDER BY "createdAt" ASC
+                    "#,
+                )
+                .bind(&target_server_id)
+                .bind(metric_type)
+                .bind(duration_secs)
+                .fetch_all(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                let enabled = load_agent_enabled(&svc, target_server_id.as_deref()).await?;
+                let mut points: Vec<Map<String, Value>> = Vec::new();
+
+                for r in &rows {
+                    let created_at: NaiveDateTime = r.get("createdAt");
+                    let ts_ms = created_at.and_utc().timestamp_millis();
+                    let containers: Value = r.get("containers");
+                    let Some(arr) = containers.as_array() else {
+                        continue;
+                    };
+                    let matching: Vec<&Value> = arr
+                        .iter()
+                        .filter(|c| {
+                            matches_app(c, &parsed.app_name)
+                                && service_app_name
+                                    .as_deref()
+                                    .is_none_or(|svc_app| belongs_to_service(c, svc_app))
+                        })
+                        .collect();
+                    if matching.is_empty() {
+                        continue;
+                    }
+                    let sum = |key: &str| {
+                        round2(
+                            matching
+                                .iter()
+                                .filter_map(|c| c.get(key).and_then(Value::as_f64))
+                                .sum(),
+                        )
+                    };
+                    let mut pt = Map::new();
+                    pt.insert("timestamp".to_owned(), json!(ts_ms));
+                    pt.insert("replicas".to_owned(), json!(matching.len()));
+                    pt.insert("cpu".to_owned(), json!(sum("cpu")));
+                    pt.insert("memUsed".to_owned(), json!(sum("memUsed")));
+                    pt.insert("memLimit".to_owned(), json!(sum("memLimit")));
+                    pt.insert("netRx".to_owned(), json!(sum("netRx")));
+                    pt.insert("netTx".to_owned(), json!(sum("netTx")));
+                    pt.insert("diskRead".to_owned(), json!(sum("diskRead")));
+                    pt.insert("diskWrite".to_owned(), json!(sum("diskWrite")));
+                    points.push(pt);
+                }
+
+                Ok(json!({
+                    "enabled": enabled,
+                    "points": bucket_average(points, bucket_ms),
                 }))
             }
         });

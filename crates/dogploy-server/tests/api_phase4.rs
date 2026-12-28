@@ -683,6 +683,356 @@ async fn phase4_admin_user_settings_and_enterprise_exclusions() {
         assert_eq!(err_code_of(&r), Some("NOT_IMPLEMENTED"));
     }
 
+    // ------------------------------------------------------------------
+    // 8. Server agent, monitoring, permissions, and setupWithLogs (29/29)
+    // ------------------------------------------------------------------
+    sqlx::query(
+        r#"
+        INSERT INTO "server" (
+            "serverId", "name", "ipAddress", "port", "username",
+            "appName", "enableDockerCleanup", "createdAt", "organizationId",
+            "serverStatus", "serverType", "command", "agentConfig"
+        )
+        VALUES
+            (
+                'srv-1', 'Org1 Server', '10.0.0.10', 22, 'root',
+                'srv-app-1', true, '2026-01-01T00:00:00Z', 'org-1',
+                'active'::"serverStatus", 'deploy'::"serverType", 'SECRET-CMD-1',
+                '{"token":"","interval":60,"retentionDays":30,"thresholds":{"cpu":0,"memory":0}}'::jsonb
+            ),
+            (
+                'srv-2', 'Org2 Server', '10.0.0.20', 22, 'root',
+                'srv-app-2', true, '2026-01-02T00:00:00Z', 'org-2',
+                'active'::"serverStatus", 'build'::"serverType", 'SECRET-CMD-2',
+                '{"token":"OTHER-ORG-AGENT-TOKEN-999","interval":60,"retentionDays":30,"thresholds":{"cpu":80,"memory":80}}'::jsonb
+            )
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert servers");
+
+    // 8a. server.allForPermissions (org-scoped, member FORBIDDEN, no secret fields)
+    let r = trpc_query(srv.addr, "server.allForPermissions", Some(&member_cookie), &[], None).await;
+    assert_eq!(r.status, 403, "member must be forbidden on allForPermissions: {}", r.raw_body);
+    assert_eq!(err_code_of(&r), Some("FORBIDDEN"));
+
+    let r = trpc_query(srv.addr, "server.allForPermissions", Some(&owner_verified), &[], None).await;
+    assert_eq!(r.status, 200, "allForPermissions failed: {}", r.raw_body);
+    let srvs = data_of(&r).as_array().expect("servers array");
+    assert_eq!(srvs.len(), 1, "must only return org-1 servers");
+    assert_eq!(srvs[0]["serverId"], json!("srv-1"));
+    assert_eq!(srvs[0]["name"], json!("Org1 Server"));
+    assert_eq!(srvs[0]["ipAddress"], json!("10.0.0.10"));
+    assert_eq!(srvs[0]["serverType"], json!("deploy"));
+    assert!(!r.raw_body.contains("SECRET-CMD-1"));
+    assert!(!r.raw_body.contains("agentConfig"));
+    assert!(!r.raw_body.contains("OTHER-ORG-AGENT-TOKEN-999"));
+    assert!(!r.raw_body.contains("srv-2"));
+
+    // 8b. server.getAgentSettings before configuration (hasToken: false, cross-org NOT_FOUND)
+    let r = trpc_query(
+        srv.addr,
+        "server.getAgentSettings",
+        Some(&member_cookie),
+        &[],
+        Some(json!({ "serverId": "srv-1" })),
+    )
+    .await;
+    assert_eq!(r.status, 403, "member must be forbidden on getAgentSettings: {}", r.raw_body);
+
+    let r = trpc_query(
+        srv.addr,
+        "server.getAgentSettings",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "serverId": "srv-2" })),
+    )
+    .await;
+    assert_eq!(r.status, 404, "cross-org getAgentSettings must be 404: {}", r.raw_body);
+    assert_eq!(err_code_of(&r), Some("NOT_FOUND"));
+    assert!(!r.raw_body.contains("OTHER-ORG-AGENT-TOKEN-999"));
+
+    let r = trpc_query(
+        srv.addr,
+        "server.getAgentSettings",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "serverId": "srv-1" })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "getAgentSettings failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)["hasToken"], json!(false));
+
+    // 8c. server.getAgentMetrics / LatestContainers / ContainerMetrics / SendError (unconfigured & cross-org)
+    let r = trpc_query(
+        srv.addr,
+        "server.getAgentMetrics",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "serverId": "srv-2", "range": "1h" })),
+    )
+    .await;
+    assert_eq!(r.status, 404, "cross-org getAgentMetrics must be 404: {}", r.raw_body);
+    assert_eq!(err_code_of(&r), Some("NOT_FOUND"));
+
+    let r = trpc_query(
+        srv.addr,
+        "server.getAgentMetrics",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "serverId": "srv-1", "range": "1h" })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "unconfigured getAgentMetrics failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)["enabled"], json!(false));
+    assert_eq!(data_of(&r)["ip"], json!("10.0.0.10"));
+    assert_eq!(data_of(&r)["info"], Value::Null);
+    assert_eq!(data_of(&r)["points"], json!([]));
+
+    let r = trpc_query(
+        srv.addr,
+        "server.getAgentLatestContainers",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "serverId": "srv-2" })),
+    )
+    .await;
+    assert_eq!(r.status, 404, "cross-org getAgentLatestContainers must be 404: {}", r.raw_body);
+
+    let r = trpc_query(
+        srv.addr,
+        "server.getAgentLatestContainers",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "serverId": "srv-1" })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "unconfigured getAgentLatestContainers failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)["timestamp"], Value::Null);
+    assert_eq!(data_of(&r)["containers"], json!([]));
+
+    let r = trpc_query(
+        srv.addr,
+        "server.getAgentSendError",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "serverId": "srv-2" })),
+    )
+    .await;
+    assert_eq!(r.status, 404, "cross-org getAgentSendError must be 404: {}", r.raw_body);
+
+    let r = trpc_query(
+        srv.addr,
+        "server.getAgentSendError",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "serverId": "srv-1" })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "unconfigured getAgentSendError failed: {}", r.raw_body);
+    assert_eq!(data_of(&r), &Value::Null);
+
+    let r = trpc_query(
+        srv.addr,
+        "server.getAgentContainerMetrics",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "serverId": "srv-2", "appName": "web", "range": "1h" })),
+    )
+    .await;
+    assert_eq!(r.status, 404, "cross-org getAgentContainerMetrics must be 404: {}", r.raw_body);
+
+    let r = trpc_query(
+        srv.addr,
+        "server.getAgentContainerMetrics",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "serverId": "srv-1", "appName": "web", "range": "1h" })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "unconfigured getAgentContainerMetrics failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)["enabled"], json!(false));
+    assert_eq!(data_of(&r)["points"], json!([]));
+
+    // 8d. server.setupMonitoring (RBAC, sensitive verification, cross-org NOT_FOUND, enc:v1: encryption)
+    let r = trpc_mutate(
+        srv.addr,
+        "server.setupMonitoring",
+        Some(&member_cookie),
+        json!({ "serverId": "srv-1" }),
+    )
+    .await;
+    assert_eq!(r.status, 403, "member must be forbidden on setupMonitoring: {}", r.raw_body);
+
+    let r = trpc_mutate(
+        srv.addr,
+        "server.setupMonitoring",
+        Some(&owner_unverified),
+        json!({ "serverId": "srv-1" }),
+    )
+    .await;
+    assert_eq!(r.status, 403, "unverified owner must be forbidden on setupMonitoring: {}", r.raw_body);
+    assert_eq!(err_message_of(&r), Some("SENSITIVE_VERIFICATION_REQUIRED"));
+
+    let r = trpc_mutate(
+        srv.addr,
+        "server.setupMonitoring",
+        Some(&owner_verified),
+        json!({ "serverId": "srv-2", "agentConfig": { "token": "TRY-OVERWRITE" } }),
+    )
+    .await;
+    assert_eq!(r.status, 404, "cross-org setupMonitoring must be 404: {}", r.raw_body);
+
+    let r = trpc_mutate(
+        srv.addr,
+        "server.setupMonitoring",
+        Some(&owner_verified),
+        json!({
+            "serverId": "srv-1",
+            "agentConfig": {
+                "token": "SERVER-AGENT-SECRET-TOKEN-12345",
+                "interval": 30,
+                "retentionDays": 14,
+                "thresholds": { "cpu": 80, "memory": 90 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "server.setupMonitoring failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)["updated"], json!(true));
+    assert_eq!(data_of(&r)["hasToken"], json!(true));
+    assert_eq!(data_of(&r)["interval"], json!(30));
+    assert_eq!(data_of(&r)["retentionDays"], json!(14));
+    assert_eq!(data_of(&r)["agentDeployed"], json!(false));
+    assert!(!r.raw_body.contains("SERVER-AGENT-SECRET-TOKEN-12345"));
+    assert!(!r.raw_body.contains("enc:v1:"));
+
+    let stored_srv_token: String = sqlx::query_scalar(
+        r#"SELECT "agentConfig"->>'token' FROM "server" WHERE "serverId" = 'srv-1'"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read server agentConfig token");
+    assert!(
+        stored_srv_token.starts_with("enc:v1:"),
+        "server agentConfig.token must be encrypted with enc:v1:, got: {stored_srv_token}"
+    );
+    assert!(!stored_srv_token.contains("SERVER-AGENT-SECRET-TOKEN-12345"));
+
+    // Confirm getAgentSettings is still redacted after encryption
+    let r = trpc_query(
+        srv.addr,
+        "server.getAgentSettings",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "serverId": "srv-1" })),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(data_of(&r)["hasToken"], json!(true));
+    assert!(!r.raw_body.contains("SERVER-AGENT-SECRET-TOKEN-12345"));
+    assert!(!r.raw_body.contains("enc:v1:"));
+
+    // 8e. Seed real agent_metric row and verify metrics endpoints return real DB data
+    sqlx::query(
+        r#"
+        INSERT INTO "agent_metric" ("serverId", "type", "info", "host", "containers", "createdAt")
+        VALUES (
+            'srv-1',
+            '1m'::"agentMetricType",
+            '{"hostname":"node-1","os":"linux","kernel":"6.8","arch":"amd64","cpuModel":"EPYC","cpuCores":4}'::jsonb,
+            '{"cpu":23.5,"load":[0.4,0.3,0.2],"memUsed":1024,"memTotal":4096,"swapUsed":0,"swapTotal":0,"diskUsed":100,"diskTotal":500,"diskRead":10,"diskWrite":20,"netRx":50,"netTx":60,"uptime":3600}'::jsonb,
+            '[{"id":"c1","name":"low-cpu","cpu":2.0,"memUsed":128,"memLimit":512,"netRx":1,"netTx":2,"diskRead":0,"diskWrite":0},{"id":"c2","name":"web-app","service":"web-app","cpu":18.5,"memUsed":512,"memLimit":1024,"netRx":10,"netTx":20,"diskRead":5,"diskWrite":6}]'::jsonb,
+            NOW()
+        )
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert agent_metric");
+
+    let r = trpc_query(
+        srv.addr,
+        "server.getAgentMetrics",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "serverId": "srv-1", "range": "1h" })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "seeded getAgentMetrics failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)["enabled"], json!(true));
+    assert_eq!(data_of(&r)["info"]["hostname"], json!("node-1"));
+    assert_eq!(data_of(&r)["points"].as_array().unwrap().len(), 1);
+    assert_eq!(data_of(&r)["points"][0]["cpu"], json!(23.5));
+
+    let r = trpc_query(
+        srv.addr,
+        "server.getAgentLatestContainers",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "serverId": "srv-1" })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "seeded getAgentLatestContainers failed: {}", r.raw_body);
+    let containers = data_of(&r)["containers"].as_array().unwrap();
+    assert_eq!(containers.len(), 2);
+    assert_eq!(containers[0]["name"], json!("web-app"), "must sort by cpu descending");
+    assert_eq!(containers[1]["name"], json!("low-cpu"));
+
+    let r = trpc_query(
+        srv.addr,
+        "server.getAgentContainerMetrics",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "serverId": "srv-1", "appName": "web-app", "range": "1h" })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "seeded getAgentContainerMetrics failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)["enabled"], json!(true));
+    assert_eq!(data_of(&r)["points"].as_array().unwrap().len(), 1);
+    assert_eq!(data_of(&r)["points"][0]["cpu"], json!(18.5));
+    assert_eq!(data_of(&r)["points"][0]["replicas"], json!(1));
+
+    // 8f. server.setupWithLogs (RBAC, sensitive verification, cross-org NOT_FOUND, honest 501)
+    let r = trpc_mutate(
+        srv.addr,
+        "server.setupWithLogs",
+        Some(&member_cookie),
+        json!({ "serverId": "srv-1" }),
+    )
+    .await;
+    assert_eq!(r.status, 403, "member must be forbidden on setupWithLogs: {}", r.raw_body);
+
+    let r = trpc_mutate(
+        srv.addr,
+        "server.setupWithLogs",
+        Some(&owner_unverified),
+        json!({ "serverId": "srv-1" }),
+    )
+    .await;
+    assert_eq!(r.status, 403, "unverified owner must be forbidden on setupWithLogs: {}", r.raw_body);
+    assert_eq!(err_message_of(&r), Some("SENSITIVE_VERIFICATION_REQUIRED"));
+
+    let r = trpc_mutate(
+        srv.addr,
+        "server.setupWithLogs",
+        Some(&owner_verified),
+        json!({ "serverId": "srv-2" }),
+    )
+    .await;
+    assert_eq!(r.status, 404, "cross-org setupWithLogs must be 404: {}", r.raw_body);
+
+    let r = trpc_mutate(
+        srv.addr,
+        "server.setupWithLogs",
+        Some(&owner_verified),
+        json!({ "serverId": "srv-1" }),
+    )
+    .await;
+    assert_eq!(r.status, 501, "setupWithLogs must return honest 501: {}", r.raw_body);
+    assert_eq!(err_code_of(&r), Some("NOT_IMPLEMENTED"));
+
     srv.handle.abort();
     teardown_temp_db(&admin_url, &db_name, pool).await;
 }
