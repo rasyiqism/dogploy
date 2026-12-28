@@ -30,7 +30,7 @@ const setMetaProperty = (property: string, content: string) => {
 };
 
 const applyDocumentHead = (props: DocumentProps | undefined) => {
-	const title = props?.appName || "Dokploy";
+	const title = props?.appName || "Dogploy";
 	const description = props?.appDescription || DEFAULT_DESCRIPTION;
 	let ogImage = props?.ogImageUrl || "/og.png";
 	if (ogImage.startsWith("/") && props?.baseUrl) {

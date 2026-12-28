@@ -120,7 +120,7 @@ function McpConsent() {
 
 	return (
 		<OnboardingLayout
-			title={`Connect ${client?.name || "an app"} to Dokploy?`}
+			title={`Connect ${client?.name || "an app"} to Dogploy?`}
 			description="It will be able to view, change and deploy what you can in the organization you choose."
 		>
 			<div className="flex flex-col gap-5">

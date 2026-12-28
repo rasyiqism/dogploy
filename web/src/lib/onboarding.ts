@@ -23,7 +23,7 @@ interface ConnectFailure {
 export const CONNECT_FAILURES: Record<ConnectFailKind, ConnectFailure> = {
 	ssh: {
 		step: 0,
-		title: "Dokploy couldn't open an SSH connection to the server",
+		title: "Dogploy couldn't open an SSH connection to the server",
 		body: "The command reached Dokploy, but Dokploy couldn't sign in back as root on port 22. A firewall is blocking that port, or SSH doesn't allow root to sign in with a key.",
 		fix: [
 			"In your provider's firewall or security group, allow inbound TCP on ports 22, 80 and 443.",

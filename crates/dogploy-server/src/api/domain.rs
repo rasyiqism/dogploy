@@ -761,7 +761,12 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                 require_permission(&perms, "domain", "create")?;
                 let parsed: GenerateDomainInput = parse_input(input)?;
 
-                let ip = if let Some(ref sid) = parsed.server_id {
+                let ip = if let Some(sid) = parsed
+                    .server_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     let (srv_ip, _) = load_server_in_org(&svc, &org_id, &perms, sid).await?;
                     srv_ip
                 } else {

@@ -546,7 +546,7 @@ export const AddDomain = ({ id, type, domainId = "", children }: Props) => {
 									<FormLabel>Host</FormLabel>
 									<div className="flex gap-2">
 										<FormControl>
-											<Input placeholder="api.dokploy.com" {...field} />
+											<Input placeholder="app.example.com" {...field} />
 										</FormControl>
 										{!restrictionPending && !domainRestriction && (
 											<TooltipProvider delayDuration={0}>
