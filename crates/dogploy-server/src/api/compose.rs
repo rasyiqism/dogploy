@@ -2109,20 +2109,161 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
         router.register_mutation("compose.deployTemplate", move |input, ctx| {
             let svc = Arc::clone(&svc);
             async move {
-                let (_session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
+                let (session, org_id, perms) = require_org_ctx(&svc, &ctx).await?;
                 require_permission(&perms, "service", "create")?;
                 let parsed: DeployTemplateInput = parse_input(input)?;
-                if parsed.id.trim().is_empty() {
-                    return Err(TrpcError::bad_request("Template id must not be empty"));
+                let template_id = parsed.id.trim().to_owned();
+                if template_id.is_empty()
+                    || template_id == "."
+                    || template_id == ".."
+                    || template_id.contains("..")
+                    || !template_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+                {
+                    return Err(TrpcError::bad_request("Invalid template id"));
                 }
-                let _ = &parsed.base_url;
 
                 check_env_access(&svc, &org_id, &perms, &parsed.environment_id).await?;
                 if let Some(ref sid) = parsed.server_id {
                     check_server_access(&svc, &org_id, &perms, sid).await?;
                 }
 
-                Err(TrpcError::not_implemented("compose.deployTemplate"))
+                let project_name: String = sqlx::query_scalar(
+                    r#"
+                    SELECT p."name"
+                    FROM "environment" e
+                    INNER JOIN "project" p ON p."projectId" = e."projectId"
+                    WHERE e."environmentId" = $1 AND p."organizationId" = $2
+                    LIMIT 1
+                    "#,
+                )
+                .bind(&parsed.environment_id)
+                .bind(&org_id)
+                .fetch_optional(&svc.pool)
+                .await
+                .map_err(map_db_err)?
+                .ok_or_else(|| TrpcError::new(TrpcErrorCode::NotFound, "Environment not found"))?;
+
+                let server_ip = if let Some(ref sid) = parsed.server_id {
+                    sqlx::query_scalar::<_, String>(
+                        r#"SELECT "ipAddress" FROM "server" WHERE "serverId" = $1 AND "organizationId" = $2 LIMIT 1"#,
+                    )
+                    .bind(sid)
+                    .bind(&org_id)
+                    .fetch_optional(&svc.pool)
+                    .await
+                    .map_err(map_db_err)?
+                    .unwrap_or_else(|| "127.0.0.1".to_owned())
+                } else {
+                    sqlx::query_scalar::<_, Option<String>>(
+                        r#"SELECT "serverIp" FROM "webServerSettings" LIMIT 1"#,
+                    )
+                    .fetch_optional(&svc.pool)
+                    .await
+                    .map_err(map_db_err)?
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "127.0.0.1".to_owned())
+                };
+
+                let (compose_file, template_toml, logo_data_url) =
+                    fetch_template_bundle(&template_id, parsed.base_url.as_deref()).await?;
+
+                let slug_base = format!("{project_name}-{template_id}")
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect::<String>()
+                    .split('-')
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("-");
+                let slug_trimmed: String = slug_base.chars().take(48).collect();
+                let suffix: String = generate_id()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .take(6)
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                let app_name = format!(
+                    "{}-{}",
+                    if slug_trimmed.is_empty() {
+                        "template"
+                    } else {
+                        &slug_trimmed
+                    },
+                    suffix
+                );
+
+                let env_plain = extract_template_env_lines(
+                    template_toml.as_deref().unwrap_or(""),
+                    &app_name,
+                    &server_ip,
+                );
+                let env_encrypted = if env_plain.is_empty() {
+                    None
+                } else {
+                    Some(
+                        svc.cipher
+                            .encrypt(&env_plain)
+                            .map_err(|_| TrpcError::new(TrpcErrorCode::InternalServerError, "Failed to encrypt template env"))?,
+                    )
+                };
+
+                let compose_id = generate_id();
+                let now = chrono::Utc::now().to_rfc3339();
+                sqlx::query(
+                    r#"
+                    INSERT INTO "compose" (
+                        "composeId", "name", "appName", "env", "composeFile",
+                        "composeType", "sourceType", "composePath", "composeStatus",
+                        "environmentId", "serverId", "createdAt", "refreshToken",
+                        "icon"
+                    ) VALUES (
+                        $1, $2, $3, $4, $5,
+                        'docker-compose'::"composeType",
+                        'raw'::"sourceTypeCompose",
+                        './docker-compose.yml',
+                        'idle'::"applicationStatus",
+                        $6, $7, $8, $9,
+                        $10
+                    )
+                    "#,
+                )
+                .bind(&compose_id)
+                .bind(&template_id)
+                .bind(&app_name)
+                .bind(env_encrypted.as_deref())
+                .bind(&compose_file)
+                .bind(&parsed.environment_id)
+                .bind(parsed.server_id.as_deref())
+                .bind(&now)
+                .bind(generate_id())
+                .bind(logo_data_url.as_deref())
+                .execute(&svc.pool)
+                .await
+                .map_err(map_db_err)?;
+
+                crate::api::db_common::append_member_service(
+                    &svc.pool,
+                    &org_id,
+                    &session.user_id,
+                    &perms.role,
+                    &compose_id,
+                )
+                .await?;
+
+                let row = fetch_compose_row(&svc, &compose_id).await?;
+                let mut val = row_to_compose_json(
+                    &row,
+                    Some(&svc.cipher),
+                    has_permission(&perms, "deployment", "create"),
+                )?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("skippedDomains".to_owned(), Value::Array(Vec::new()));
+                }
+                Ok(val)
             }
         });
     }
@@ -2712,6 +2853,171 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
             }
         });
     }
+}
+
+async fn fetch_template_bundle(
+    template_id: &str,
+    base_url: Option<&str>,
+) -> Result<(String, Option<String>, Option<String>), TrpcError> {
+    let base = base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://templates.dokploy.com")
+        .trim_end_matches('/');
+
+    let compose_url = format!("{base}/blueprints/{template_id}/docker-compose.yml");
+    let toml_url = format!("{base}/blueprints/{template_id}/template.toml");
+
+    let validated_compose = crate::api::git_http::validate_outbound_url(&compose_url, true).await?;
+    let validated_toml = crate::api::git_http::validate_outbound_url(&toml_url, true).await?;
+    let client = crate::api::git_http::build_http_client(std::time::Duration::from_secs(15))?;
+
+    let compose_resp = client.get(validated_compose).send().await.map_err(|err| {
+        tracing::warn!(error = %err.without_url(), "failed to fetch template docker-compose.yml");
+        TrpcError::bad_request("Failed to fetch template docker-compose.yml")
+    })?;
+    if !compose_resp.status().is_success() {
+        return Err(TrpcError::new(TrpcErrorCode::NotFound, "Template files not found"));
+    }
+    let compose_file = compose_resp.text().await.map_err(|_| {
+        TrpcError::bad_request("Failed to read template docker-compose.yml")
+    })?;
+
+    let template_toml = match client.get(validated_toml).send().await {
+        Ok(r) if r.status().is_success() => r.text().await.ok(),
+        _ => None,
+    };
+
+    let mut logo_data_url = None;
+    let catalog = fetch_templates_catalog(base_url).await;
+    if let Some(logo_name) = catalog
+        .iter()
+        .find(|t| t.get("id").and_then(Value::as_str) == Some(template_id))
+        .and_then(|t| t.get("logo").and_then(Value::as_str))
+        .filter(|name| {
+            !name.is_empty()
+                && !name.contains("..")
+                && !name.contains('/')
+                && !name.contains('\\')
+        })
+    {
+        let logo_url = format!("{base}/blueprints/{template_id}/{logo_name}");
+        if let Ok(validated_logo) =
+            crate::api::git_http::validate_outbound_url(&logo_url, true).await
+        {
+            if let Ok(resp) = client.get(validated_logo).send().await {
+                if resp.status().is_success() {
+                    let ct = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.split(';').next().unwrap_or(s).trim().to_owned());
+                    if let Ok(bytes) = resp.bytes().await {
+                        if !bytes.is_empty() && bytes.len() <= 2 * 1024 * 1024 {
+                            let ext = logo_name
+                                .rsplit('.')
+                                .next()
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            let mime = ct
+                                .filter(|m| m.starts_with("image/"))
+                                .or_else(|| match ext.as_str() {
+                                    "png" => Some("image/png".to_owned()),
+                                    "jpg" | "jpeg" => Some("image/jpeg".to_owned()),
+                                    "svg" => Some("image/svg+xml".to_owned()),
+                                    "webp" => Some("image/webp".to_owned()),
+                                    "gif" => Some("image/gif".to_owned()),
+                                    _ => None,
+                                });
+                            if let Some(m) = mime {
+                                use base64::Engine as _;
+                                logo_data_url = Some(format!(
+                                    "data:{m};base64,{}",
+                                    base64::engine::general_purpose::STANDARD.encode(&bytes)
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((compose_file, template_toml, logo_data_url))
+}
+
+fn extract_template_env_lines(toml: &str, app_name: &str, server_ip: &str) -> String {
+    let mut vars: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    vars.insert("APP_NAME".to_owned(), app_name.to_owned());
+    let mut env_lines: Vec<String> = Vec::new();
+    let mut section = "";
+    let mut in_env_array = false;
+
+    for raw_line in toml.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line.trim_matches(|c| c == '[' || c == ']').trim();
+            in_env_array = false;
+            continue;
+        }
+        if in_env_array {
+            if let Some(before_end) = line.strip_suffix(']') {
+                let item = before_end.trim().trim_end_matches(',').trim_matches('"').trim_matches('\'');
+                if !item.is_empty() {
+                    env_lines.push(item.to_owned());
+                }
+                in_env_array = false;
+            } else {
+                let item = line.trim_end_matches(',').trim_matches('"').trim_matches('\'');
+                if !item.is_empty() {
+                    env_lines.push(item.to_owned());
+                }
+            }
+            continue;
+        }
+        if section == "variables" {
+            if let Some((k, v)) = line.split_once('=') {
+                let key = k.trim();
+                let mut val = v.trim().trim_matches('"').trim_matches('\'').to_owned();
+                if val.contains("${domain}") {
+                    val = val.replace(
+                        "${domain}",
+                        &format!("{app_name}-{}.traefik.me", server_ip.replace('.', "-")),
+                    );
+                }
+                if !key.is_empty() && !val.starts_with("${") {
+                    vars.insert(key.to_owned(), val);
+                }
+            }
+        } else if section == "config" && line.starts_with("env") {
+            if let Some((_, rhs)) = line.split_once('=') {
+                let rhs = rhs.trim();
+                if let Some(inner) = rhs.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    for part in inner.split(',') {
+                        let item = part.trim().trim_matches('"').trim_matches('\'');
+                        if !item.is_empty() {
+                            env_lines.push(item.to_owned());
+                        }
+                    }
+                } else if rhs == "[" {
+                    in_env_array = true;
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for line in env_lines {
+        let mut resolved = line;
+        for (k, v) in &vars {
+            resolved = resolved.replace(&format!("${{{k}}}"), v);
+        }
+        out.push(resolved);
+    }
+    out.join("\n")
 }
 
 async fn fetch_templates_catalog(base_url: Option<&str>) -> Vec<Value> {
