@@ -1702,12 +1702,38 @@ async fn run_compose_job(
         };
 
         if cmp.source_type == "raw" {
+            let compose_domains = load_compose_domains(&deps.pool, &cmp.compose_id).await;
+            let compose_yaml = if compose_domains.is_empty() {
+                cmp.compose_file.clone()
+            } else {
+                match inject_compose_traefik_labels(
+                    &cmp.compose_file,
+                    &cmp.app_name,
+                    &cmp.compose_type,
+                    &compose_domains,
+                ) {
+                    Ok((updated, injected_count)) => {
+                        if injected_count > 0 {
+                            log.write_line(&format!(
+                                "Injected Traefik labels for {injected_count} domain(s)..."
+                            ));
+                        }
+                        updated
+                    }
+                    Err(err) => {
+                        log.write_line(&format!(
+                            "WARNING: skipped Traefik label injection: {err}"
+                        ));
+                        cmp.compose_file.clone()
+                    }
+                }
+            };
             log.write_line("Writing docker-compose.yml...");
             write_file_target(
                 deps,
                 target.as_ref(),
                 &compose_file_path,
-                cmp.compose_file.as_bytes(),
+                compose_yaml.as_bytes(),
                 false,
                 &log,
             )
@@ -1850,5 +1876,345 @@ pub async fn process_job(deps: &DeployerDeps, job: &QueueJobSnapshot) -> Result<
             run_application_job(deps, application_id, job).await
         }
         DeploymentTarget::Compose { compose_id } => run_compose_job(deps, compose_id, job).await,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ComposeDomainRow {
+    host: String,
+    https: bool,
+    port: Option<i32>,
+    path: String,
+    service_name: String,
+    certificate_type: String,
+    custom_cert_resolver: Option<String>,
+    custom_entrypoint: Option<String>,
+    middlewares: Vec<String>,
+    unique_config_key: i32,
+}
+
+async fn load_compose_domains(pool: &PgPool, compose_id: &str) -> Vec<ComposeDomainRow> {
+    let rows = sqlx::query(
+        r#"
+        SELECT
+            "host", "https", "port", COALESCE("path", '/') AS "path",
+            COALESCE("serviceName", '') AS "serviceName",
+            COALESCE("certificateType"::text, 'none') AS "certificateType",
+            "customCertResolver", "customEntrypoint",
+            COALESCE("middlewares", ARRAY[]::text[]) AS "middlewares",
+            "uniqueConfigKey"
+        FROM "domain"
+        WHERE "composeId" = $1 AND "enabled" = true
+        ORDER BY "uniqueConfigKey" ASC
+        "#,
+    )
+    .bind(compose_id)
+    .fetch_all(pool)
+    .await;
+
+    match rows {
+        Ok(list) => list
+            .into_iter()
+            .filter_map(|r| {
+                let host: String = r.try_get("host").ok()?;
+                let service_name: String = r.try_get("serviceName").ok()?;
+                if host.trim().is_empty() || service_name.trim().is_empty() {
+                    return None;
+                }
+                Some(ComposeDomainRow {
+                    host: host.trim().to_owned(),
+                    https: r.try_get("https").unwrap_or(false),
+                    port: r.try_get("port").ok().flatten(),
+                    path: r
+                        .try_get::<String, _>("path")
+                        .ok()
+                        .filter(|p| p.starts_with('/'))
+                        .unwrap_or_else(|| "/".to_owned()),
+                    service_name: service_name.trim().to_owned(),
+                    certificate_type: r
+                        .try_get("certificateType")
+                        .unwrap_or_else(|_| "none".to_owned()),
+                    custom_cert_resolver: r
+                        .try_get::<Option<String>, _>("customCertResolver")
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty()),
+                    custom_entrypoint: r
+                        .try_get::<Option<String>, _>("customEntrypoint")
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty()),
+                    middlewares: r
+                        .try_get::<Vec<String>, _>("middlewares")
+                        .unwrap_or_default(),
+                    unique_config_key: r.try_get("uniqueConfigKey").unwrap_or(0),
+                })
+            })
+            .collect(),
+        Err(err) => {
+            tracing::warn!(error = %err, compose_id = %compose_id, "failed to load compose domains");
+            Vec::new()
+        }
+    }
+}
+
+fn sanitize_traefik_key(raw: &str) -> String {
+    raw.to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn insert_service_labels(
+    svc_map: &mut serde_yaml_ng::Mapping,
+    is_stack: bool,
+    new_labels: Vec<(String, String)>,
+) {
+    use serde_yaml_ng::{Mapping, Value};
+
+    let target_map = if is_stack {
+        let deploy_key = Value::String("deploy".to_owned());
+        if !svc_map.contains_key(&deploy_key) {
+            svc_map.insert(deploy_key.clone(), Value::Mapping(Mapping::new()));
+        }
+        match svc_map.get_mut(&deploy_key) {
+            Some(Value::Mapping(m)) => m,
+            _ => return,
+        }
+    } else {
+        svc_map
+    };
+
+    let labels_key = Value::String("labels".to_owned());
+    match target_map.get_mut(&labels_key) {
+        Some(Value::Mapping(map)) => {
+            for (k, v) in new_labels {
+                map.insert(Value::String(k), Value::String(v));
+            }
+        }
+        Some(Value::Sequence(seq)) => {
+            for (k, v) in new_labels {
+                let prefix = format!("{k}=");
+                seq.retain(|item| {
+                    item.as_str()
+                        .map(|s| !s.starts_with(&prefix))
+                        .unwrap_or(true)
+                });
+                seq.push(Value::String(format!("{k}={v}")));
+            }
+        }
+        _ => {
+            let mut seq = Vec::with_capacity(new_labels.len());
+            for (k, v) in new_labels {
+                seq.push(Value::String(format!("{k}={v}")));
+            }
+            target_map.insert(labels_key, Value::Sequence(seq));
+        }
+    }
+}
+
+fn inject_compose_traefik_labels(
+    yaml_str: &str,
+    app_name: &str,
+    compose_type: &str,
+    domains: &[ComposeDomainRow],
+) -> Result<(String, usize), String> {
+    use serde_yaml_ng::Value;
+
+    if domains.is_empty() {
+        return Ok((yaml_str.to_owned(), 0));
+    }
+
+    let mut doc: Value =
+        serde_yaml_ng::from_str(yaml_str).map_err(|e| format!("invalid compose YAML: {e}"))?;
+    let Some(services) = doc
+        .as_mapping_mut()
+        .and_then(|root| root.get_mut(Value::String("services".to_owned())))
+        .and_then(Value::as_mapping_mut)
+    else {
+        return Ok((yaml_str.to_owned(), 0));
+    };
+
+    let is_stack = compose_type == "stack";
+    let mut grouped: std::collections::BTreeMap<String, Vec<(String, String)>> =
+        std::collections::BTreeMap::new();
+    let mut injected_count = 0usize;
+
+    for dom in domains {
+        let svc_key = Value::String(dom.service_name.clone());
+        if !services.contains_key(&svc_key) {
+            continue;
+        }
+        let router = format!(
+            "{}-{}-{}",
+            sanitize_traefik_key(app_name),
+            dom.unique_config_key,
+            sanitize_traefik_key(&dom.service_name)
+        );
+        let rule = if dom.path == "/" {
+            format!("Host(`{}`)", dom.host)
+        } else {
+            format!("Host(`{}`) && PathPrefix(`{}`)", dom.host, dom.path)
+        };
+        let http_ep = dom.custom_entrypoint.as_deref().unwrap_or("web");
+        let https_ep = dom.custom_entrypoint.as_deref().unwrap_or("websecure");
+        let mw_joined = if dom.middlewares.is_empty() {
+            None
+        } else {
+            Some(dom.middlewares.join(","))
+        };
+
+        let entry = grouped.entry(dom.service_name.clone()).or_default();
+        if entry.is_empty() {
+            entry.push(("traefik.enable".to_owned(), "true".to_owned()));
+        }
+
+        if dom.https {
+            let secure_router = format!("{router}-secure");
+            entry.push((
+                format!("traefik.http.routers.{secure_router}.rule"),
+                rule.clone(),
+            ));
+            entry.push((
+                format!("traefik.http.routers.{secure_router}.entrypoints"),
+                https_ep.to_owned(),
+            ));
+            entry.push((
+                format!("traefik.http.routers.{secure_router}.tls"),
+                "true".to_owned(),
+            ));
+            entry.push((
+                format!("traefik.http.routers.{secure_router}.service"),
+                router.clone(),
+            ));
+            if dom.certificate_type == "letsencrypt" {
+                entry.push((
+                    format!("traefik.http.routers.{secure_router}.tls.certresolver"),
+                    "letsencrypt".to_owned(),
+                ));
+            } else if dom.certificate_type == "custom" {
+                if let Some(ref resolver) = dom.custom_cert_resolver {
+                    entry.push((
+                        format!("traefik.http.routers.{secure_router}.tls.certresolver"),
+                        resolver.clone(),
+                    ));
+                }
+            }
+            if let Some(ref mw) = mw_joined {
+                entry.push((
+                    format!("traefik.http.routers.{secure_router}.middlewares"),
+                    mw.clone(),
+                ));
+            }
+        } else {
+            entry.push((format!("traefik.http.routers.{router}.rule"), rule));
+            entry.push((
+                format!("traefik.http.routers.{router}.entrypoints"),
+                http_ep.to_owned(),
+            ));
+            entry.push((
+                format!("traefik.http.routers.{router}.service"),
+                router.clone(),
+            ));
+            if let Some(ref mw) = mw_joined {
+                entry.push((
+                    format!("traefik.http.routers.{router}.middlewares"),
+                    mw.clone(),
+                ));
+            }
+        }
+
+        if let Some(port) = dom.port.filter(|p| (1..=65535).contains(p)) {
+            entry.push((
+                format!("traefik.http.services.{router}.loadbalancer.server.port"),
+                port.to_string(),
+            ));
+        }
+
+        injected_count += 1;
+    }
+
+    if injected_count == 0 {
+        return Ok((yaml_str.to_owned(), 0));
+    }
+
+    for (svc_name, labels) in grouped {
+        if let Some(Value::Mapping(svc_map)) = services.get_mut(Value::String(svc_name)) {
+            insert_service_labels(svc_map, is_stack, labels);
+        }
+    }
+
+    let rendered =
+        serde_yaml_ng::to_string(&doc).map_err(|e| format!("failed to serialize YAML: {e}"))?;
+    Ok((rendered, injected_count))
+}
+
+#[cfg(test)]
+mod compose_traefik_tests {
+    use super::{inject_compose_traefik_labels, ComposeDomainRow};
+
+    #[test]
+    fn injects_http_traefik_labels_for_compose_service() {
+        let yaml = r#"
+services:
+  9router:
+    image: decolua/9router:0.5.59
+    labels:
+      - existing=true
+"#;
+        let domains = vec![ComposeDomainRow {
+            host: "router.traefik.me".to_owned(),
+            https: false,
+            port: Some(20128),
+            path: "/".to_owned(),
+            service_name: "9router".to_owned(),
+            certificate_type: "none".to_owned(),
+            custom_cert_resolver: None,
+            custom_entrypoint: None,
+            middlewares: vec![],
+            unique_config_key: 1,
+        }];
+
+        let (out, count) =
+            inject_compose_traefik_labels(yaml, "my-9router", "docker-compose", &domains).unwrap();
+        assert_eq!(count, 1);
+        assert!(out.contains("existing=true"));
+        assert!(out.contains("traefik.enable=true"));
+        assert!(out.contains("traefik.http.routers.my-9router-1-9router.rule=Host(`router.traefik.me`)"));
+        assert!(out.contains("traefik.http.routers.my-9router-1-9router.entrypoints=web"));
+        assert!(out.contains("traefik.http.services.my-9router-1-9router.loadbalancer.server.port=20128"));
+    }
+
+    #[test]
+    fn injects_https_stack_labels_under_deploy() {
+        let yaml = r#"
+services:
+  web:
+    image: nginx:alpine
+"#;
+        let domains = vec![ComposeDomainRow {
+            host: "app.example.com".to_owned(),
+            https: true,
+            port: Some(80),
+            path: "/api".to_owned(),
+            service_name: "web".to_owned(),
+            certificate_type: "letsencrypt".to_owned(),
+            custom_cert_resolver: None,
+            custom_entrypoint: None,
+            middlewares: vec!["rate-limit@file".to_owned()],
+            unique_config_key: 2,
+        }];
+
+        let (out, count) = inject_compose_traefik_labels(yaml, "my-app", "stack", &domains).unwrap();
+        assert_eq!(count, 1);
+        assert!(out.contains("deploy:"));
+        assert!(out.contains("traefik.http.routers.my-app-2-web-secure.tls=true"));
+        assert!(out.contains("traefik.http.routers.my-app-2-web-secure.tls.certresolver=letsencrypt"));
+        assert!(out.contains("PathPrefix(`/api`)"));
+        assert!(out.contains("middlewares=rate-limit@file"));
     }
 }
