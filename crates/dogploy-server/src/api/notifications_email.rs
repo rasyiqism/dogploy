@@ -120,7 +120,7 @@ struct TestEmailConnectionInput {
     to_addresses: Vec<String>,
 }
 
-fn reject_header_control_chars(field: &str, value: &str) -> Result<(), TrpcError> {
+pub(super) fn reject_header_control_chars(field: &str, value: &str) -> Result<(), TrpcError> {
     if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0') {
         return Err(TrpcError::bad_request(format!(
             "{field} must not contain CR, LF, or NUL characters"
@@ -129,7 +129,7 @@ fn reject_header_control_chars(field: &str, value: &str) -> Result<(), TrpcError
     Ok(())
 }
 
-fn validate_non_empty_field(field: &str, value: &str) -> Result<String, TrpcError> {
+pub(super) fn validate_non_empty_field(field: &str, value: &str) -> Result<String, TrpcError> {
     reject_header_control_chars(field, value)?;
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -215,7 +215,7 @@ fn validate_addresses(from_raw: &str, to_raw: &[String]) -> Result<(String, Vec<
     Ok((from, to_list))
 }
 
-async fn validate_project_ids(
+pub(super) async fn validate_project_ids(
     services: &AppServices,
     org_id: &str,
     project_ids: &[String],

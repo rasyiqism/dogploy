@@ -658,3 +658,281 @@ async fn preview_deployment_crud_cross_org_rbac_and_validation() {
     let _ = server.services;
     teardown_temp_db(&admin_url, &db_name, pool).await;
 }
+
+#[tokio::test]
+async fn notifications_extra_crud_encryption_ssrf_rbac_and_mock_http() {
+    let admin_url = match std::env::var("TEST_DATABASE_URL") {
+        Ok(u) if !u.is_empty() => u,
+        _ => {
+            eprintln!("skipping notifications_extra_crud_encryption_ssrf_rbac_and_mock_http: TEST_DATABASE_URL unset");
+            return;
+        }
+    };
+
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let server = spawn_server(pool.clone()).await;
+
+    let owner_a = seed_org_and_user(&pool, "org-na", "user-na", "na@example.com", "owner", &[], &[], &[], true).await;
+    let owner_b = seed_org_and_user(&pool, "org-nb", "user-nb", "nb@example.com", "owner", &[], &[], &[], true).await;
+    let member_a = seed_org_and_user(&pool, "org-na", "mem-na", "mna@example.com", "member", &[], &[], &[], false).await;
+
+    // Spin up a local mock HTTP server for test*Connection procedures
+    type CapturedRequests = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    let captured_paths: CapturedRequests = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured_paths);
+    let mock_app = axum::Router::new().fallback(move |req: axum::http::Request<axum::body::Body>| {
+        let cap_clone = Arc::clone(&cap_clone);
+        async move {
+            let path = req.uri().path().to_owned();
+            let auth = req
+                .headers()
+                .get("authorization")
+                .or_else(|| req.headers().get("x-gotify-key"))
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            cap_clone.lock().unwrap().push((path, auth));
+            axum::http::StatusCode::OK
+        }
+    });
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let mock_addr = mock_listener.local_addr().expect("mock addr");
+    let mock_handle = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+    let mock_base = format!("http://{mock_addr}");
+
+    // --- 1. SSRF rejection on Slack, Discord, Gotify, Ntfy ---
+    let ssrf_urls = [
+        "http://169.254.169.254/latest/meta-data",
+        "http://100.100.100.200/latest/meta-data",
+        "http://[64:ff9b::169.254.169.254]/",
+        "http://2852039166/",
+    ];
+    for bad in ssrf_urls {
+        let r = trpc_mutate(server.addr, "notification.createSlack", json!({
+            "name": "bad-slack", "webhookUrl": bad, "channel": "#ops"
+        }), &owner_a).await;
+        assert_eq!(error_code(&r), "BAD_REQUEST", "createSlack SSRF {bad}");
+
+        let r = trpc_mutate(server.addr, "notification.testSlackConnection", json!({
+            "webhookUrl": bad, "channel": "#ops"
+        }), &owner_a).await;
+        assert_eq!(error_code(&r), "BAD_REQUEST", "testSlackConnection SSRF {bad}");
+
+        let r = trpc_mutate(server.addr, "notification.createDiscord", json!({
+            "name": "bad-discord", "webhookUrl": bad, "decoration": true
+        }), &owner_a).await;
+        assert_eq!(error_code(&r), "BAD_REQUEST", "createDiscord SSRF {bad}");
+
+        let r = trpc_mutate(server.addr, "notification.createGotify", json!({
+            "name": "bad-gotify", "serverUrl": bad, "appToken": "tok", "priority": 5
+        }), &owner_a).await;
+        assert_eq!(error_code(&r), "BAD_REQUEST", "createGotify SSRF {bad}");
+
+        let r = trpc_mutate(server.addr, "notification.testGotifyConnection", json!({
+            "serverUrl": bad, "appToken": "tok", "priority": 5
+        }), &owner_a).await;
+        assert_eq!(error_code(&r), "BAD_REQUEST", "testGotifyConnection SSRF {bad}");
+
+        let r = trpc_mutate(server.addr, "notification.createNtfy", json!({
+            "name": "bad-ntfy", "serverUrl": bad, "topic": "alerts", "priority": 3
+        }), &owner_a).await;
+        assert_eq!(error_code(&r), "BAD_REQUEST", "createNtfy SSRF {bad}");
+
+        let r = trpc_mutate(server.addr, "notification.testNtfyConnection", json!({
+            "serverUrl": bad, "topic": "alerts", "priority": 3
+        }), &owner_a).await;
+        assert_eq!(error_code(&r), "BAD_REQUEST", "testNtfyConnection SSRF {bad}");
+    }
+
+    // --- 2. CRUD & enc:v1: encryption & zero secret leakage for all 6 providers ---
+    // Slack
+    let slack_secret = format!("{mock_base}/slack/secret-hook-123");
+    let r = trpc_mutate(server.addr, "notification.createSlack", json!({
+        "name": "Ops Slack", "appDeploy": true, "webhookUrl": slack_secret, "channel": "#ops"
+    }), &owner_a).await;
+    let slack_created = unwrap_result(&r);
+    assert!(!r.raw_body.contains(&slack_secret), "slack webhook leaked in response");
+    assert!(!r.raw_body.contains("enc:v1:"), "enc:v1: leaked in response");
+    let slack_nid = slack_created["notificationId"].as_str().unwrap().to_owned();
+    let slack_id = slack_created["slackId"].as_str().unwrap().to_owned();
+    let db_slack_wh: String = sqlx::query_scalar(r#"SELECT "webhookUrl" FROM "slack" WHERE "slackId" = $1"#)
+        .bind(&slack_id).fetch_one(&pool).await.unwrap();
+    assert!(db_slack_wh.starts_with("enc:v1:"), "slack.webhookUrl must be encrypted");
+
+    // Update Slack preserving webhookUrl (omit field)
+    let r = trpc_mutate(server.addr, "notification.updateSlack", json!({
+        "notificationId": slack_nid, "slackId": slack_id, "name": "Ops Slack 2", "channel": "#deploys"
+    }), &owner_a).await;
+    let slack_updated = unwrap_result(&r);
+    assert_eq!(slack_updated["name"].as_str(), Some("Ops Slack 2"));
+    assert_eq!(slack_updated["slack"]["channel"].as_str(), Some("#deploys"));
+    let db_slack_wh2: String = sqlx::query_scalar(r#"SELECT "webhookUrl" FROM "slack" WHERE "slackId" = $1"#)
+        .bind(&slack_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(db_slack_wh, db_slack_wh2, "omitted webhookUrl must be preserved");
+
+    // Update Slack with SSRF URL rejected
+    let r = trpc_mutate(server.addr, "notification.updateSlack", json!({
+        "notificationId": slack_nid, "slackId": slack_id, "webhookUrl": "http://169.254.169.254/hook"
+    }), &owner_a).await;
+    assert_eq!(error_code(&r), "BAD_REQUEST");
+
+    // Discord
+    let discord_secret = format!("{mock_base}/discord/secret-hook-456");
+    let r = trpc_mutate(server.addr, "notification.createDiscord", json!({
+        "name": "Ops Discord", "webhookUrl": discord_secret, "decoration": true
+    }), &owner_a).await;
+    let discord_created = unwrap_result(&r);
+    assert!(!r.raw_body.contains(&discord_secret));
+    assert!(!r.raw_body.contains("enc:v1:"));
+    let discord_nid = discord_created["notificationId"].as_str().unwrap().to_owned();
+    let discord_id = discord_created["discordId"].as_str().unwrap().to_owned();
+    let db_discord_wh: String = sqlx::query_scalar(r#"SELECT "webhookUrl" FROM "discord" WHERE "discordId" = $1"#)
+        .bind(&discord_id).fetch_one(&pool).await.unwrap();
+    assert!(db_discord_wh.starts_with("enc:v1:"));
+    let r = trpc_mutate(server.addr, "notification.updateDiscord", json!({
+        "notificationId": discord_nid, "discordId": discord_id, "decoration": false
+    }), &owner_a).await;
+    assert_eq!(unwrap_result(&r)["discord"]["decoration"], json!(false));
+
+    // Telegram
+    let tg_secret = "123456:ABC-telegram-secret-token";
+    let r = trpc_mutate(server.addr, "notification.createTelegram", json!({
+        "name": "Ops TG", "botToken": tg_secret, "chatId": "-100999", "messageThreadId": "7"
+    }), &owner_a).await;
+    let tg_created = unwrap_result(&r);
+    assert!(!r.raw_body.contains(tg_secret));
+    assert!(!r.raw_body.contains("enc:v1:"));
+    let tg_nid = tg_created["notificationId"].as_str().unwrap().to_owned();
+    let tg_id = tg_created["telegramId"].as_str().unwrap().to_owned();
+    let db_tg_tok: String = sqlx::query_scalar(r#"SELECT "botToken" FROM "telegram" WHERE "telegramId" = $1"#)
+        .bind(&tg_id).fetch_one(&pool).await.unwrap();
+    assert!(db_tg_tok.starts_with("enc:v1:"));
+    let r = trpc_mutate(server.addr, "notification.updateTelegram", json!({
+        "notificationId": tg_nid, "telegramId": tg_id, "chatId": "-100888"
+    }), &owner_a).await;
+    assert_eq!(unwrap_result(&r)["telegram"]["chatId"].as_str(), Some("-100888"));
+    assert!(!r.raw_body.contains("enc:v1:"));
+
+    // Gotify
+    let gotify_secret = "gotify-secret-token-xyz";
+    let r = trpc_mutate(server.addr, "notification.createGotify", json!({
+        "name": "Ops Gotify", "serverUrl": mock_base, "appToken": gotify_secret, "priority": 7, "decoration": true
+    }), &owner_a).await;
+    let gotify_created = unwrap_result(&r);
+    assert!(!r.raw_body.contains(gotify_secret));
+    assert!(!r.raw_body.contains("enc:v1:"));
+    let gotify_nid = gotify_created["notificationId"].as_str().unwrap().to_owned();
+    let gotify_id = gotify_created["gotifyId"].as_str().unwrap().to_owned();
+    let db_gotify_tok: String = sqlx::query_scalar(r#"SELECT "appToken" FROM "gotify" WHERE "gotifyId" = $1"#)
+        .bind(&gotify_id).fetch_one(&pool).await.unwrap();
+    assert!(db_gotify_tok.starts_with("enc:v1:"));
+    let r = trpc_mutate(server.addr, "notification.updateGotify", json!({
+        "notificationId": gotify_nid, "gotifyId": gotify_id, "priority": 8
+    }), &owner_a).await;
+    assert_eq!(unwrap_result(&r)["gotify"]["priority"], json!(8));
+
+    // Ntfy
+    let ntfy_secret = "tk_ntfy_secret_token";
+    let r = trpc_mutate(server.addr, "notification.createNtfy", json!({
+        "name": "Ops Ntfy", "serverUrl": mock_base, "topic": "deploys", "accessToken": ntfy_secret, "priority": 4
+    }), &owner_a).await;
+    let ntfy_created = unwrap_result(&r);
+    assert!(!r.raw_body.contains(ntfy_secret));
+    assert!(!r.raw_body.contains("enc:v1:"));
+    let ntfy_nid = ntfy_created["notificationId"].as_str().unwrap().to_owned();
+    let ntfy_id = ntfy_created["ntfyId"].as_str().unwrap().to_owned();
+    let db_ntfy_tok: Option<String> = sqlx::query_scalar(r#"SELECT "accessToken" FROM "ntfy" WHERE "ntfyId" = $1"#)
+        .bind(&ntfy_id).fetch_one(&pool).await.unwrap();
+    assert!(db_ntfy_tok.as_deref().unwrap().starts_with("enc:v1:"));
+    // Clear accessToken via explicit null
+    let r = trpc_mutate(server.addr, "notification.updateNtfy", json!({
+        "notificationId": ntfy_nid, "ntfyId": ntfy_id, "accessToken": null
+    }), &owner_a).await;
+    assert_eq!(r.status, 200);
+    let db_ntfy_tok_cleared: Option<String> = sqlx::query_scalar(r#"SELECT "accessToken" FROM "ntfy" WHERE "ntfyId" = $1"#)
+        .bind(&ntfy_id).fetch_one(&pool).await.unwrap();
+    assert!(db_ntfy_tok_cleared.is_none());
+
+    // Pushover (emergency priority validation + CRUD)
+    let r = trpc_mutate(server.addr, "notification.createPushover", json!({
+        "name": "Bad Pushover", "userKey": "uk", "apiToken": "at", "priority": 2
+    }), &owner_a).await;
+    assert_eq!(error_code(&r), "BAD_REQUEST");
+
+    let po_uk = "pushover-user-key-secret";
+    let po_at = "pushover-api-token-secret";
+    let r = trpc_mutate(server.addr, "notification.createPushover", json!({
+        "name": "Ops Pushover", "userKey": po_uk, "apiToken": po_at, "priority": 2, "retry": 60, "expire": 3600
+    }), &owner_a).await;
+    let po_created = unwrap_result(&r);
+    assert!(!r.raw_body.contains(po_uk));
+    assert!(!r.raw_body.contains(po_at));
+    assert!(!r.raw_body.contains("enc:v1:"));
+    let po_nid = po_created["notificationId"].as_str().unwrap().to_owned();
+    let po_id = po_created["pushoverId"].as_str().unwrap().to_owned();
+    let (db_uk, db_at): (String, String) = sqlx::query_as(
+        r#"SELECT "userKey", "apiToken" FROM "pushover" WHERE "pushoverId" = $1"#,
+    ).bind(&po_id).fetch_one(&pool).await.unwrap();
+    assert!(db_uk.starts_with("enc:v1:"));
+    assert!(db_at.starts_with("enc:v1:"));
+    let r = trpc_mutate(server.addr, "notification.updatePushover", json!({
+        "notificationId": po_nid, "pushoverId": po_id, "priority": 1
+    }), &owner_a).await;
+    assert_eq!(unwrap_result(&r)["pushover"]["priority"], json!(1));
+
+    // --- 3. Cross-org NOT_FOUND on update* ---
+    for (proc_name, payload) in [
+        ("notification.updateSlack", json!({ "notificationId": slack_nid, "slackId": slack_id })),
+        ("notification.updateDiscord", json!({ "notificationId": discord_nid, "discordId": discord_id })),
+        ("notification.updateTelegram", json!({ "notificationId": tg_nid, "telegramId": tg_id })),
+        ("notification.updateGotify", json!({ "notificationId": gotify_nid, "gotifyId": gotify_id })),
+        ("notification.updateNtfy", json!({ "notificationId": ntfy_nid, "ntfyId": ntfy_id })),
+        ("notification.updatePushover", json!({ "notificationId": po_nid, "pushoverId": po_id })),
+    ] {
+        let r = trpc_mutate(server.addr, proc_name, payload, &owner_b).await;
+        assert_eq!(error_code(&r), "NOT_FOUND", "cross-org {proc_name}");
+    }
+
+    // --- 4. Member RBAC FORBIDDEN ---
+    let r = trpc_mutate(server.addr, "notification.createSlack", json!({
+        "name": "no", "webhookUrl": slack_secret, "channel": "#ops"
+    }), &member_a).await;
+    assert_eq!(error_code(&r), "FORBIDDEN");
+    let r = trpc_mutate(server.addr, "notification.testGotifyConnection", json!({
+        "serverUrl": mock_base, "appToken": "tok", "priority": 5
+    }), &member_a).await;
+    assert_eq!(error_code(&r), "FORBIDDEN");
+
+    // --- 5. Live test*Connection against local mock server ---
+    let r = trpc_mutate(server.addr, "notification.testSlackConnection", json!({
+        "webhookUrl": format!("{mock_base}/slack/test"), "channel": "#ops"
+    }), &owner_a).await;
+    assert_eq!(unwrap_result(&r), &json!(true));
+
+    let r = trpc_mutate(server.addr, "notification.testDiscordConnection", json!({
+        "webhookUrl": format!("{mock_base}/discord/test"), "decoration": true
+    }), &owner_a).await;
+    assert_eq!(unwrap_result(&r), &json!(true));
+
+    let r = trpc_mutate(server.addr, "notification.testGotifyConnection", json!({
+        "serverUrl": mock_base, "appToken": "g-key-123", "priority": 5
+    }), &owner_a).await;
+    assert_eq!(unwrap_result(&r), &json!(true));
+
+    let r = trpc_mutate(server.addr, "notification.testNtfyConnection", json!({
+        "serverUrl": mock_base, "topic": "alerts", "accessToken": "n-tok-123", "priority": 3
+    }), &owner_a).await;
+    assert_eq!(unwrap_result(&r), &json!(true));
+
+    let paths = captured_paths.lock().unwrap().clone();
+    assert!(paths.iter().any(|(p, _)| p == "/slack/test"));
+    assert!(paths.iter().any(|(p, _)| p == "/discord/test"));
+    assert!(paths.iter().any(|(p, h)| p == "/message" && h.as_deref() == Some("g-key-123")));
+    assert!(paths.iter().any(|(p, h)| p == "/alerts" && h.as_deref() == Some("Bearer n-tok-123")));
+
+    mock_handle.abort();
+    server.handle.abort();
+    let _ = server.services;
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}
