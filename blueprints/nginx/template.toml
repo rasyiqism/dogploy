@@ -1,0 +1,7 @@
+[variables]
+main_domain = "${domain}"
+
+[config]
+env = [
+  "NGINX_HOST=${main_domain}",
+]

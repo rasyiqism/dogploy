@@ -1,0 +1,7 @@
+[variables]
+main_domain = "${domain}"
+
+[config]
+env = [
+  "APP_DOMAIN=${main_domain}",
+]

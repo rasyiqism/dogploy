@@ -1,0 +1,36 @@
+[
+  {
+    "id": "whoami",
+    "name": "Whoami",
+    "description": "Tiny Go webserver that prints OS information and HTTP request headers to stdout.",
+    "version": "v1.10",
+    "logo": "",
+    "links": {
+      "github": "https://github.com/traefik/whoami"
+    },
+    "tags": ["utility", "debug"]
+  },
+  {
+    "id": "uptime-kuma",
+    "name": "Uptime Kuma",
+    "description": "A fancy self-hosted monitoring tool.",
+    "version": "1",
+    "logo": "",
+    "links": {
+      "github": "https://github.com/louislam/uptime-kuma",
+      "website": "https://uptime.kuma.pet"
+    },
+    "tags": ["monitoring"]
+  },
+  {
+    "id": "nginx",
+    "name": "Nginx",
+    "description": "High-performance static web server and reverse proxy.",
+    "version": "alpine",
+    "logo": "",
+    "links": {
+      "website": "https://nginx.org"
+    },
+    "tags": ["web", "proxy"]
+  }
+]
