@@ -487,14 +487,14 @@ struct CreateDomainInput {
     application_id: Option<String>,
     #[serde(default)]
     preview_deployment_id: Option<String>,
-    #[serde(default = "default_cert_type")]
-    certificate_type: String,
+    #[serde(default)]
+    certificate_type: Option<String>,
     #[serde(default = "default_path")]
     internal_path: Option<String>,
     #[serde(default)]
     strip_path: bool,
     #[serde(default)]
-    middlewares: Vec<String>,
+    middlewares: Option<Vec<String>>,
     #[serde(default = "default_true")]
     enabled: bool,
 }
@@ -504,9 +504,6 @@ fn default_port() -> Option<i32> {
 }
 fn default_path() -> Option<String> {
     Some("/".to_owned())
-}
-fn default_cert_type() -> String {
-    "none".to_owned()
 }
 fn default_true() -> bool {
     true
@@ -613,7 +610,9 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     Some(p) => Some(validate_port(p)?),
                     None => Some(3000),
                 };
-                let cert_type = validate_cert_type(&parsed.certificate_type)?;
+                let cert_type = validate_cert_type(
+                    parsed.certificate_type.as_deref().unwrap_or("none"),
+                )?;
                 let domain_type = match parsed.domain_type.as_deref() {
                     Some(dt) => validate_domain_type(dt)?,
                     None if parsed.compose_id.is_some() => "compose",
@@ -628,7 +627,8 @@ pub fn register(router: &mut TrpcRouter, services: Arc<AppServices>) {
                     Some(r) => Some(validate_ident_opt(r, "customCertResolver")?),
                     None => None,
                 };
-                let middlewares = validate_middleware_list(&parsed.middlewares)?;
+                let middlewares =
+                    validate_middleware_list(parsed.middlewares.as_deref().unwrap_or(&[]))?;
 
                 let mut sync_app: Option<(String, String, Option<String>)> = None;
 
