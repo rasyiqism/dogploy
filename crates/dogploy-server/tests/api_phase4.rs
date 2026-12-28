@@ -1327,3 +1327,472 @@ async fn phase4_cluster_and_swarm_security_and_honest_errors() {
     srv.handle.abort();
     teardown_temp_db(&admin_url, &db_name, pool).await;
 }
+
+#[tokio::test]
+async fn ai_and_mcp_routers_end_to_end() {
+    use axum::routing::{get, post};
+    use axum::Json;
+
+    let Some(admin_url) = std::env::var("TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping ai_and_mcp_routers_end_to_end: TEST_DATABASE_URL not set");
+        return;
+    };
+
+    // Start local mock OpenAI-compatible HTTP server.
+    let mock_app = axum::Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [
+                        { "id": "mock-gpt-4o", "object": "model", "created": 1700000000, "owned_by": "mock" }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let prompt = body
+                    .pointer("/messages/0/content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let content = if prompt.contains("JSON array") {
+                    json!([{
+                        "id": "demo-app",
+                        "name": "Demo App",
+                        "shortDescription": "Demo",
+                        "description": "Demo stack",
+                        "dockerCompose": "services:\n  web:\n    image: nginx:alpine\n",
+                        "envVariables": [],
+                        "domains": []
+                    }])
+                    .to_string()
+                } else if prompt.contains("analyzing") {
+                    "Summary: All systems healthy.".to_owned()
+                } else {
+                    "ok".to_owned()
+                };
+                Json(json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": content }
+                    }]
+                }))
+            }),
+        );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock ai");
+    let mock_addr = mock_listener.local_addr().expect("mock addr");
+    let mock_handle = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+    let mock_base = format!("http://{mock_addr}/v1");
+
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let srv = spawn_server(pool.clone()).await;
+
+    let owner_verified = seed_user_and_session(
+        &pool,
+        "ai-owner",
+        "owner@ai.test",
+        "org-ai-1",
+        "owner",
+        "sess-ai-owner-v",
+        "tok-ai-owner-v",
+        true,
+    )
+    .await;
+    let owner_unverified = seed_user_and_session(
+        &pool,
+        "ai-owner",
+        "owner@ai.test",
+        "org-ai-1",
+        "owner",
+        "sess-ai-owner-u",
+        "tok-ai-owner-u",
+        false,
+    )
+    .await;
+    let member_cookie = seed_user_and_session(
+        &pool,
+        "ai-member",
+        "member@ai.test",
+        "org-ai-1",
+        "member",
+        "sess-ai-member",
+        "tok-ai-member",
+        true,
+    )
+    .await;
+    let other_cookie = seed_user_and_session(
+        &pool,
+        "ai-other",
+        "other@ai.test",
+        "org-ai-2",
+        "owner",
+        "sess-ai-other",
+        "tok-ai-other",
+        true,
+    )
+    .await;
+
+    sqlx::query(r#"DELETE FROM "webServerSettings""#)
+        .execute(&pool)
+        .await
+        .expect("clear seeded webServerSettings");
+    sqlx::query(
+        r#"
+        INSERT INTO "webServerSettings" ("id", "host", "https", "mcpEnabled", "instanceOwnerId", "updated_at")
+        VALUES ('ws-ai-mcp', 'dokploy.example.com', true, false, 'ai-owner', NOW())
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed webServerSettings");
+
+    sqlx::query(
+        r#"INSERT INTO "project" ("projectId", "name", "organizationId", "env", "createdAt") VALUES ('proj-ai-1', 'AI Proj', 'org-ai-1', '', '2026-01-01T00:00:00Z')"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed project");
+    sqlx::query(
+        r#"INSERT INTO "environment" ("environmentId", "name", "projectId", "env", "isDefault", "createdAt") VALUES ('env-ai-1', 'production', 'proj-ai-1', '', true, '2026-01-01T00:00:00Z')"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed environment");
+
+    // ai: member FORBIDDEN & sensitive verification required
+    let r = trpc_mutate(
+        srv.addr,
+        "ai.create",
+        Some(&member_cookie),
+        json!({
+            "name": "Member AI",
+            "apiUrl": mock_base,
+            "apiKey": "sk-member",
+            "model": "mock-gpt-4o",
+            "isEnabled": true
+        }),
+    )
+    .await;
+    assert_eq!(r.status, 403, "member ai.create must be 403: {}", r.raw_body);
+
+    let r = trpc_mutate(
+        srv.addr,
+        "ai.create",
+        Some(&owner_unverified),
+        json!({
+            "name": "Unverified AI",
+            "apiUrl": mock_base,
+            "apiKey": "sk-unverified",
+            "model": "mock-gpt-4o",
+            "isEnabled": true
+        }),
+    )
+    .await;
+    assert_eq!(r.status, 403, "unverified ai.create must be 403: {}", r.raw_body);
+    assert!(r.raw_body.contains("SENSITIVE_VERIFICATION_REQUIRED"), "{}", r.raw_body);
+
+    // ai: SSRF rejection on create
+    for bad_url in [
+        "http://169.254.169.254/latest/meta-data",
+        "http://100.100.100.200/latest/meta-data",
+        "http://[64:ff9b::169.254.169.254]/v1",
+        "http://2852039166/v1",
+    ] {
+        let r = trpc_mutate(
+            srv.addr,
+            "ai.create",
+            Some(&owner_verified),
+            json!({
+                "name": "SSRF",
+                "apiUrl": bad_url,
+                "apiKey": "sk-ssrf",
+                "model": "gpt-4o",
+                "isEnabled": true
+            }),
+        )
+        .await;
+        assert_eq!(r.status, 400, "SSRF URL {bad_url} must be rejected: {}", r.raw_body);
+    }
+
+    // ai: CRUD, encryption at rest, masking, no plaintext/ciphertext leak
+    let secret_key = "sk-super-secret-ai-key-12345";
+    let r = trpc_mutate(
+        srv.addr,
+        "ai.create",
+        Some(&owner_verified),
+        json!({
+            "name": "Local Mock",
+            "apiUrl": mock_base,
+            "apiKey": secret_key,
+            "model": "mock-gpt-4o",
+            "isEnabled": true
+        }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "ai.create failed: {}", r.raw_body);
+    assert!(!r.raw_body.contains(secret_key), "plaintext leaked on create");
+    assert!(!r.raw_body.contains("enc:v1:"), "ciphertext leaked on create");
+    let ai_id = data_of(&r)["aiId"].as_str().expect("aiId").to_owned();
+    assert_eq!(data_of(&r)["apiKey"], json!("********"));
+    assert_eq!(data_of(&r)["hasApiKey"], json!(true));
+
+    let stored_key: String = sqlx::query_scalar(r#"SELECT "apiKey" FROM "ai" WHERE "aiId" = $1"#)
+        .bind(&ai_id)
+        .fetch_one(&pool)
+        .await
+        .expect("fetch stored apiKey");
+    assert!(stored_key.starts_with("enc:v1:"), "apiKey must be encrypted at rest");
+    assert!(!stored_key.contains(secret_key));
+
+    let r = trpc_query(
+        srv.addr,
+        "ai.one",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "aiId": ai_id })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "ai.one failed: {}", r.raw_body);
+    assert!(!r.raw_body.contains(secret_key));
+    assert!(!r.raw_body.contains("enc:v1:"));
+    assert_eq!(data_of(&r)["apiKey"], json!("********"));
+
+    let r = trpc_query(srv.addr, "ai.getAll", Some(&owner_verified), &[], None).await;
+    assert_eq!(r.status, 200, "ai.getAll failed: {}", r.raw_body);
+    assert!(!r.raw_body.contains(secret_key));
+    assert!(!r.raw_body.contains("enc:v1:"));
+    let all = data_of(&r).as_array().expect("array");
+    assert_eq!(all.len(), 1);
+    assert!(all[0].get("apiKey").is_none());
+    assert_eq!(all[0]["hasApiKey"], json!(true));
+
+    let r = trpc_query(srv.addr, "ai.getEnabledProviders", Some(&owner_verified), &[], None).await;
+    assert_eq!(r.status, 200, "ai.getEnabledProviders failed: {}", r.raw_body);
+    assert_eq!(data_of(&r).as_array().expect("array").len(), 1);
+
+    // Cross-org NOT_FOUND
+    let r = trpc_query(srv.addr, "ai.one", Some(&other_cookie), &[], Some(json!({ "aiId": ai_id }))).await;
+    assert_eq!(r.status, 404, "cross-org ai.one must be 404: {}", r.raw_body);
+    let r = trpc_mutate(srv.addr, "ai.delete", Some(&other_cookie), json!({ "aiId": ai_id })).await;
+    assert_eq!(r.status, 404, "cross-org ai.delete must be 404: {}", r.raw_body);
+
+    // mock HTTP: getModels, testConnection, analyzeLogs, suggest
+    let r = trpc_query(
+        srv.addr,
+        "ai.getModels",
+        Some(&owner_verified),
+        &[],
+        Some(json!({ "apiUrl": mock_base, "apiKey": "********", "aiId": ai_id })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "ai.getModels failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)[0]["id"], json!("mock-gpt-4o"));
+
+    let r = trpc_mutate(
+        srv.addr,
+        "ai.testConnection",
+        Some(&owner_verified),
+        json!({ "apiUrl": mock_base, "apiKey": "********", "model": "mock-gpt-4o", "aiId": ai_id }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "ai.testConnection failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)["success"], json!(true));
+
+    let r = trpc_mutate(
+        srv.addr,
+        "ai.analyzeLogs",
+        Some(&owner_verified),
+        json!({ "aiId": ai_id, "logs": "INFO server listening on :3000", "context": "runtime" }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "ai.analyzeLogs failed: {}", r.raw_body);
+    assert!(data_of(&r)["analysis"].as_str().unwrap().contains("healthy"));
+
+    let r = trpc_mutate(
+        srv.addr,
+        "ai.suggest",
+        Some(&owner_verified),
+        json!({ "aiId": ai_id, "input": "deploy nginx" }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "ai.suggest failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)[0]["id"], json!("demo-app"));
+
+    // ai.deploy honest 501 NOT_IMPLEMENTED
+    let r = trpc_mutate(
+        srv.addr,
+        "ai.deploy",
+        Some(&owner_verified),
+        json!({
+            "environmentId": "env-ai-1",
+            "id": "demo-app",
+            "dockerCompose": "services:\n  web:\n    image: nginx:alpine\n",
+            "envVariables": "",
+            "name": "Demo App",
+            "description": "Demo"
+        }),
+    )
+    .await;
+    assert_eq!(r.status, 501, "ai.deploy should return 501: {}", r.raw_body);
+
+    // ai.update: changing apiUrl while keeping stored key rejected
+    let r = trpc_mutate(
+        srv.addr,
+        "ai.update",
+        Some(&owner_verified),
+        json!({ "aiId": ai_id, "apiUrl": "http://127.0.0.1:9999/v1", "apiKey": "********" }),
+    )
+    .await;
+    assert_eq!(r.status, 400, "changing apiUrl without new apiKey must be 400: {}", r.raw_body);
+
+    let r = trpc_mutate(
+        srv.addr,
+        "ai.update",
+        Some(&owner_verified),
+        json!({ "aiId": ai_id, "name": "Local Mock Renamed" }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "ai.update failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)["name"], json!("Local Mock Renamed"));
+    assert_eq!(data_of(&r)["hasApiKey"], json!(true));
+    assert!(!r.raw_body.contains(secret_key));
+    assert!(!r.raw_body.contains("enc:v1:"));
+
+    // saveCustomProviders / getCustomProviders
+    let custom_secret = "sk-custom-provider-secret";
+    let r = trpc_mutate(
+        srv.addr,
+        "ai.saveCustomProviders",
+        Some(&owner_unverified),
+        json!({ "providers": [{ "name": "Mock", "apiUrl": mock_base, "apiKey": custom_secret }] }),
+    )
+    .await;
+    assert_eq!(r.status, 403, "unverified saveCustomProviders must be 403");
+
+    let r = trpc_mutate(
+        srv.addr,
+        "ai.saveCustomProviders",
+        Some(&owner_verified),
+        json!({ "providers": [{ "name": "Mock", "apiUrl": mock_base, "apiKey": custom_secret }] }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "saveCustomProviders failed: {}", r.raw_body);
+    assert!(!r.raw_body.contains(custom_secret));
+    assert!(!r.raw_body.contains("enc:v1:"));
+
+    let meta: String = sqlx::query_scalar(r#"SELECT "metadata" FROM "organization" WHERE "id" = 'org-ai-1'"#)
+        .fetch_one(&pool)
+        .await
+        .expect("fetch metadata");
+    assert!(meta.contains("enc:v1:"), "custom provider key must be encrypted");
+    assert!(!meta.contains(custom_secret));
+
+    let r = trpc_query(srv.addr, "ai.getCustomProviders", Some(&owner_verified), &[], None).await;
+    assert_eq!(r.status, 200, "getCustomProviders failed: {}", r.raw_body);
+    assert!(!r.raw_body.contains(custom_secret));
+    assert!(!r.raw_body.contains("enc:v1:"));
+
+    let r = trpc_mutate(srv.addr, "ai.delete", Some(&owner_verified), json!({ "aiId": ai_id })).await;
+    assert_eq!(r.status, 200, "ai.delete failed: {}", r.raw_body);
+    assert_eq!(data_of(&r), &json!(true));
+
+    // mcp: settings, updateSettings, client, connections, revokeConnection
+    let r = trpc_query(srv.addr, "mcp.settings", Some(&member_cookie), &[], None).await;
+    assert_eq!(r.status, 403, "non-owner mcp.settings must be 403: {}", r.raw_body);
+
+    let r = trpc_query(srv.addr, "mcp.settings", Some(&owner_verified), &[], None).await;
+    assert_eq!(r.status, 200, "mcp.settings failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)["enabled"], json!(false));
+    assert_eq!(data_of(&r)["url"], json!("https://dokploy.example.com/api/mcp"));
+
+    let r = trpc_mutate(srv.addr, "mcp.updateSettings", Some(&owner_unverified), json!({ "enabled": true })).await;
+    assert_eq!(r.status, 403, "unverified mcp.updateSettings must be 403");
+
+    let r = trpc_mutate(srv.addr, "mcp.updateSettings", Some(&owner_verified), json!({ "enabled": true })).await;
+    assert_eq!(r.status, 200, "mcp.updateSettings failed: {}", r.raw_body);
+
+    let oauth_secret = "oauth-client-secret-never-leak";
+    let oauth_access = "oat-access-token-never-leak";
+    let oauth_refresh = "oat-refresh-token-never-leak";
+    sqlx::query(
+        r#"
+        INSERT INTO "oauth_client" ("id", "client_id", "client_secret", "name", "uri", "redirect_uris")
+        VALUES ('oc-1', 'client-123', $1, 'Claude Desktop', 'https://claude.ai', ARRAY['https://claude.ai/cb'])
+        "#,
+    )
+    .bind(oauth_secret)
+    .execute(&pool)
+    .await
+    .expect("seed oauth_client");
+    sqlx::query(
+        r#"
+        INSERT INTO "oauth_consent" ("id", "client_id", "user_id", "reference_id", "scopes", "created_at")
+        VALUES ('consent-1', 'client-123', 'ai-owner', 'org-ai-1', ARRAY['dokploy'], NOW())
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed oauth_consent");
+    sqlx::query(
+        r#"
+        INSERT INTO "oauth_access_token" ("id", "token", "client_id", "user_id", "reference_id", "scopes")
+        VALUES ('oat-1', $1, 'client-123', 'ai-owner', 'org-ai-1', ARRAY['dokploy'])
+        "#,
+    )
+    .bind(oauth_access)
+    .execute(&pool)
+    .await
+    .expect("seed oauth_access_token");
+    sqlx::query(
+        r#"
+        INSERT INTO "oauth_refresh_token" ("id", "token", "client_id", "user_id", "reference_id", "scopes")
+        VALUES ('ort-1', $1, 'client-123', 'ai-owner', 'org-ai-1', ARRAY['offline_access'])
+        "#,
+    )
+    .bind(oauth_refresh)
+    .execute(&pool)
+    .await
+    .expect("seed oauth_refresh_token");
+
+    let r = trpc_query(srv.addr, "mcp.client", Some(&owner_verified), &[], Some(json!({ "clientId": "client-123" }))).await;
+    assert_eq!(r.status, 200, "mcp.client failed: {}", r.raw_body);
+    assert_eq!(data_of(&r)["name"], json!("Claude Desktop"));
+    assert!(!r.raw_body.contains(oauth_secret), "client_secret leaked!");
+
+    let r = trpc_query(srv.addr, "mcp.connections", Some(&owner_verified), &[], None).await;
+    assert_eq!(r.status, 200, "mcp.connections failed: {}", r.raw_body);
+    assert!(!r.raw_body.contains(oauth_access), "access token leaked!");
+    assert!(!r.raw_body.contains(oauth_refresh), "refresh token leaked!");
+    assert!(!r.raw_body.contains(oauth_secret), "client_secret leaked!");
+    let conns = data_of(&r).as_array().expect("connections array");
+    assert_eq!(conns.len(), 1);
+    assert_eq!(conns[0]["id"], json!("consent-1"));
+
+    let r = trpc_mutate(srv.addr, "mcp.revokeConnection", Some(&owner_unverified), json!({ "id": "consent-1" })).await;
+    assert_eq!(r.status, 403, "unverified revokeConnection must be 403");
+
+    let r = trpc_mutate(srv.addr, "mcp.revokeConnection", Some(&member_cookie), json!({ "id": "consent-1" })).await;
+    assert_eq!(r.status, 404, "other user revokeConnection must be 404");
+
+    let r = trpc_mutate(srv.addr, "mcp.revokeConnection", Some(&owner_verified), json!({ "id": "consent-1" })).await;
+    assert_eq!(r.status, 200, "mcp.revokeConnection failed: {}", r.raw_body);
+
+    let access_left: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "oauth_access_token" WHERE "id" = 'oat-1'"#)
+        .fetch_one(&pool)
+        .await
+        .expect("count access tokens");
+    let refresh_left: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "oauth_refresh_token" WHERE "id" = 'ort-1'"#)
+        .fetch_one(&pool)
+        .await
+        .expect("count refresh tokens");
+    assert_eq!(access_left, 0);
+    assert_eq!(refresh_left, 0);
+
+    mock_handle.abort();
+    srv.handle.abort();
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}

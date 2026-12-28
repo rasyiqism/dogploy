@@ -1,6 +1,7 @@
 //! Core tRPC API routers for `dogploy`.
 
 pub mod admin;
+pub mod ai;
 pub mod application;
 pub mod azure_devops;
 pub mod backup;
@@ -25,6 +26,7 @@ pub mod github;
 pub mod gitlab;
 pub mod libsql;
 pub mod mariadb;
+pub mod mcp;
 pub mod mongo;
 pub mod mounts;
 pub mod mysql;
@@ -122,6 +124,8 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     ownership_transfer::register(&mut router, Arc::clone(&services));
     project_export_import::register(&mut router, Arc::clone(&services));
     transfer::register(&mut router, Arc::clone(&services));
+    ai::register(&mut router, Arc::clone(&services));
+    mcp::register(&mut router, Arc::clone(&services));
     application::register(&mut router, services);
     router
 }
