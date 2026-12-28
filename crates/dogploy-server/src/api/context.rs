@@ -507,6 +507,12 @@ pub fn resolve_oss_permissions(perms: &MemberPermissions) -> Value {
             "update": priv_role,
             "delete": priv_role,
         },
+        "telemetryProvider": {
+            "read": priv_role,
+            "create": priv_role,
+            "update": priv_role,
+            "delete": priv_role,
+        },
         "ai": {
             "read": priv_role,
             "create": priv_role,

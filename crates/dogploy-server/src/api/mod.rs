@@ -48,7 +48,9 @@ pub mod server_security;
 pub mod settings;
 pub mod ssh_key;
 pub mod tag;
+pub mod telemetry_provider;
 pub mod user;
+pub mod vault_provider;
 pub mod volume_backups;
 pub mod webhooks;
 
@@ -106,6 +108,8 @@ pub fn build_trpc_router(services: Arc<AppServices>) -> TrpcRouter {
     libsql::register(&mut router, Arc::clone(&services));
     preview_deployment::register(&mut router, Arc::clone(&services));
     dns_provider::register(&mut router, Arc::clone(&services));
+    vault_provider::register(&mut router, Arc::clone(&services));
+    telemetry_provider::register(&mut router, Arc::clone(&services));
     application::register(&mut router, services);
     router
 }

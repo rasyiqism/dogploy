@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
 use dogploy_auth::{hash_password, sign_session_token, AuthState, SESSION_COOKIE_NAME};
@@ -870,6 +870,553 @@ async fn dns_provider_crud_encryption_ssrf_rbac_and_cloudflare_roundtrip() {
     let _ = &server.services;
 
     cf_handle.abort();
+    server.handle.abort();
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}
+
+// ===========================================================================
+// vaultProvider integration tests (7 procedures)
+// ===========================================================================
+
+#[tokio::test]
+async fn vault_provider_crud_encryption_ssrf_rbac_and_mock_http() {
+    let Some(admin_url) = std::env::var("TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping vault_provider test: TEST_DATABASE_URL not set");
+        return;
+    };
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let server = spawn_server(pool.clone()).await;
+
+    let owner_a = seed_user_and_org(&pool, "vault_own_a", "owner", None, true).await;
+    let org_a = owner_a.org_id.clone();
+    let unverified_a = seed_user_and_org(&pool, "vault_unv_a", "admin", Some(&org_a), false).await;
+    let member_a = seed_user_and_org(&pool, "vault_mem_a", "member", Some(&org_a), true).await;
+    let owner_b = seed_user_and_org(&pool, "vault_own_b", "owner", None, true).await;
+
+    // Seed a project + environment in org_a for assignment & listSecretNames
+    let project_id = format!("proj_{}", org_a);
+    let env_id = format!("env_{}", org_a);
+    sqlx::query(
+        r#"INSERT INTO "project" ("projectId", "name", "organizationId", "createdAt")
+           VALUES ($1, 'VaultProj', $2, '2026-01-01T00:00:00Z')"#,
+    )
+    .bind(&project_id)
+    .bind(&org_a)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO "environment" ("environmentId", "name", "projectId", "createdAt", "isDefault")
+           VALUES ($1, 'production', $2, '2026-01-01T00:00:00Z', true)"#,
+    )
+    .bind(&env_id)
+    .bind(&project_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Start mock HashiCorp Vault server
+    let expected_token = "hvs.super-secret-vault-token-123";
+    let vault_tok = expected_token.to_owned();
+    let vault_app = Router::new()
+        .route(
+            "/v1/auth/token/lookup-self",
+            get({
+                let t = vault_tok.clone();
+                move |headers: HeaderMap| {
+                    let t = t.clone();
+                    async move {
+                        if headers.get("x-vault-token").and_then(|v| v.to_str().ok())
+                            == Some(t.as_str())
+                        {
+                            (axum::http::StatusCode::OK, Json(json!({ "data": { "id": "ok" } })))
+                        } else {
+                            (
+                                axum::http::StatusCode::FORBIDDEN,
+                                Json(json!({ "errors": ["permission denied"] })),
+                            )
+                        }
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/secret/metadata",
+            get({
+                let t = vault_tok.clone();
+                move |headers: HeaderMap, Query(_q): Query<HashMap<String, String>>| {
+                    let t = t.clone();
+                    async move {
+                        if headers.get("x-vault-token").and_then(|v| v.to_str().ok())
+                            != Some(t.as_str())
+                        {
+                            return (
+                                axum::http::StatusCode::FORBIDDEN,
+                                Json(json!({ "errors": ["denied"] })),
+                            );
+                        }
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(json!({ "data": { "keys": ["myapp"] } })),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/secret/data/myapp",
+            get({
+                let t = vault_tok.clone();
+                move |headers: HeaderMap| {
+                    let t = t.clone();
+                    async move {
+                        if headers.get("x-vault-token").and_then(|v| v.to_str().ok())
+                            != Some(t.as_str())
+                        {
+                            return (
+                                axum::http::StatusCode::FORBIDDEN,
+                                Json(json!({ "errors": ["denied"] })),
+                            );
+                        }
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(json!({
+                                "data": {
+                                    "data": { "DB_PASSWORD": "secret", "API_KEY": "k" }
+                                }
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+    let v_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let v_url = format!("http://{}", v_listener.local_addr().unwrap());
+    let v_handle = tokio::spawn(async move {
+        let _ = axum::serve(v_listener, vault_app).await;
+    });
+
+    // 1. SSRF rejection on create
+    for blocked in [
+        "http://169.254.169.254",
+        "http://100.100.100.200",
+        "http://[64:ff9b::169.254.169.254]",
+        "http://2852039166",
+    ] {
+        let (st, body) = trpc_mutate(
+            server.addr,
+            "vaultProvider.create",
+            &owner_a.cookie,
+            json!({
+                "name": "ssrf-vault",
+                "config": {
+                    "providerType": "hashicorp",
+                    "url": blocked,
+                    "token": "tok",
+                    "mount": "secret"
+                },
+                "assignments": []
+            }),
+        )
+        .await;
+        assert_eq!(st, 400, "SSRF must reject {blocked}: {body}");
+    }
+
+    // 2. Member RBAC FORBIDDEN on create
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "vaultProvider.create",
+        &member_a.cookie,
+        json!({
+            "name": "mem-vault",
+            "config": {
+                "providerType": "hashicorp",
+                "url": v_url,
+                "token": expected_token,
+                "mount": "secret"
+            },
+            "assignments": []
+        }),
+    )
+    .await;
+    assert_eq!(st, 403, "member create forbidden: {body}");
+
+    // 3. Unverified sensitive action FORBIDDEN on create
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "vaultProvider.create",
+        &unverified_a.cookie,
+        json!({
+            "name": "unv-vault",
+            "config": {
+                "providerType": "hashicorp",
+                "url": v_url,
+                "token": expected_token,
+                "mount": "secret"
+            },
+            "assignments": []
+        }),
+    )
+    .await;
+    assert_eq!(st, 403, "unverified create forbidden: {body}");
+
+    // 4. Create succeeds, encrypts at rest, and masks token in response
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "vaultProvider.create",
+        &owner_a.cookie,
+        json!({
+            "name": "prod-vault",
+            "config": {
+                "providerType": "hashicorp",
+                "url": v_url,
+                "token": expected_token,
+                "mount": "secret"
+            },
+            "assignments": [{ "projectId": project_id, "environmentIds": [env_id] }]
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "vault create: {body}");
+    let created = trpc_data(&body);
+    let provider_id = created["vaultProviderId"].as_str().unwrap().to_owned();
+    assert_eq!(created["config"]["token"], "********");
+    assert!(!body.to_string().contains(expected_token));
+
+    // Verify encrypted at rest in Postgres
+    let raw_cfg: Value = sqlx::query_scalar(
+        r#"SELECT "config" FROM "vault_provider" WHERE "vaultProviderId" = $1"#,
+    )
+    .bind(&provider_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let enc_str = raw_cfg["__enc"].as_str().unwrap();
+    assert!(enc_str.starts_with("enc:v1:"), "must use enc:v1: prefix: {enc_str}");
+    assert!(!raw_cfg.to_string().contains(expected_token));
+
+    // 5. all & one mask token and hide enc:v1:
+    let (st, body) = trpc_query(server.addr, "vaultProvider.all", &owner_a.cookie, None).await;
+    assert_eq!(st, 200, "vault all: {body}");
+    assert_eq!(trpc_data(&body)[0]["config"]["token"], "********");
+    assert!(!body.to_string().contains("enc:v1:"));
+    assert!(!body.to_string().contains(expected_token));
+
+    let (st, body) = trpc_query(
+        server.addr,
+        "vaultProvider.one",
+        &owner_a.cookie,
+        Some(json!({ "vaultProviderId": provider_id })),
+    )
+    .await;
+    assert_eq!(st, 200, "vault one: {body}");
+    assert_eq!(trpc_data(&body)["config"]["token"], "********");
+
+    // 6. Cross-org NOT_FOUND
+    let (st, _) = trpc_query(
+        server.addr,
+        "vaultProvider.one",
+        &owner_b.cookie,
+        Some(json!({ "vaultProviderId": provider_id })),
+    )
+    .await;
+    assert_eq!(st, 404, "cross-org one must be NOT_FOUND");
+
+    // 7. testConnection succeeds against mock HashiCorp Vault
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "vaultProvider.testConnection",
+        &owner_a.cookie,
+        json!({ "vaultProviderId": provider_id }),
+    )
+    .await;
+    assert_eq!(st, 200, "vault testConnection: {body}");
+    assert_eq!(trpc_data(&body), &json!(true));
+
+    // 8. listSecretNames succeeds against mock HashiCorp Vault
+    let (st, body) = trpc_query(
+        server.addr,
+        "vaultProvider.listSecretNames",
+        &owner_a.cookie,
+        Some(json!({
+            "vaultProviderId": provider_id,
+            "projectId": project_id,
+            "environmentId": env_id
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "vault listSecretNames: {body}");
+    let names: Vec<String> = serde_json::from_value(trpc_data(&body).clone()).unwrap();
+    assert!(names.contains(&"myapp:DB_PASSWORD".to_owned()), "got {names:?}");
+    assert!(names.contains(&"myapp:API_KEY".to_owned()), "got {names:?}");
+
+    // 9. Update preserves masked token and renames provider
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "vaultProvider.update",
+        &owner_a.cookie,
+        json!({
+            "vaultProviderId": provider_id,
+            "name": "prod-vault-renamed",
+            "config": {
+                "providerType": "hashicorp",
+                "url": v_url,
+                "token": "********",
+                "mount": "secret"
+            },
+            "assignments": [{ "projectId": project_id, "environmentIds": [env_id] }]
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "vault update: {body}");
+    assert_eq!(trpc_data(&body)["name"], "prod-vault-renamed");
+    assert_eq!(trpc_data(&body)["config"]["token"], "********");
+
+    // 10. Remove enforces sensitive verification
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "vaultProvider.remove",
+        &unverified_a.cookie,
+        json!({ "vaultProviderId": provider_id }),
+    )
+    .await;
+    assert_eq!(st, 403, "unverified remove forbidden: {body}");
+
+    // 11. Remove succeeds
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "vaultProvider.remove",
+        &owner_a.cookie,
+        json!({ "vaultProviderId": provider_id }),
+    )
+    .await;
+    assert_eq!(st, 200, "vault remove: {body}");
+    assert_eq!(trpc_data(&body), &json!(true));
+
+    v_handle.abort();
+    server.handle.abort();
+    teardown_temp_db(&admin_url, &db_name, pool).await;
+}
+
+// ===========================================================================
+// telemetryProvider integration tests (11 procedures)
+// ===========================================================================
+
+#[tokio::test]
+async fn telemetry_provider_crud_encryption_ssrf_rbac_and_mock_http() {
+    let Some(admin_url) = std::env::var("TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping telemetry_provider test: TEST_DATABASE_URL not set");
+        return;
+    };
+    let (db_name, pool) = setup_temp_db(&admin_url).await;
+    let server = spawn_server(pool.clone()).await;
+
+    let owner_a = seed_user_and_org(&pool, "tel_own_a", "owner", None, true).await;
+    let org_a = owner_a.org_id.clone();
+    let unverified_a = seed_user_and_org(&pool, "tel_unv_a", "admin", Some(&org_a), false).await;
+    let member_a = seed_user_and_org(&pool, "tel_mem_a", "member", Some(&org_a), true).await;
+    let owner_b = seed_user_and_org(&pool, "tel_own_b", "owner", None, true).await;
+
+    // Mock Loki push server
+    let loki_app = Router::new().route(
+        "/loki/api/v1/push",
+        post(|| async { (axum::http::StatusCode::NO_CONTENT, "") }),
+    );
+    let l_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l_url = format!("http://{}", l_listener.local_addr().unwrap());
+    let l_handle = tokio::spawn(async move {
+        let _ = axum::serve(l_listener, loki_app).await;
+    });
+
+    // 1. availableTypes returns all 9 adapters
+    let (st, body) = trpc_query(
+        server.addr,
+        "telemetryProvider.availableTypes",
+        &owner_a.cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "availableTypes: {body}");
+    let types = trpc_data(&body).as_array().unwrap();
+    assert_eq!(types.len(), 9, "expected 9 telemetry types");
+
+    // 2. SSRF rejection on create
+    for blocked in [
+        "http://169.254.169.254",
+        "http://100.100.100.200",
+        "http://[64:ff9b::169.254.169.254]",
+        "http://2852039166",
+    ] {
+        let (st, body) = trpc_mutate(
+            server.addr,
+            "telemetryProvider.create",
+            &owner_a.cookie,
+            json!({
+                "name": "ssrf-loki",
+                "providerType": "loki",
+                "signals": ["logs"],
+                "endpoint": blocked,
+                "apiKey": "secret-loki-key"
+            }),
+        )
+        .await;
+        assert_eq!(st, 400, "SSRF must reject {blocked}: {body}");
+    }
+
+    // 3. Member RBAC FORBIDDEN on all & create
+    let (st, _) = trpc_query(server.addr, "telemetryProvider.all", &member_a.cookie, None).await;
+    assert_eq!(st, 403, "member all forbidden");
+    let (st, _) = trpc_mutate(
+        server.addr,
+        "telemetryProvider.create",
+        &member_a.cookie,
+        json!({
+            "name": "mem-loki",
+            "providerType": "loki",
+            "signals": ["logs"],
+            "endpoint": l_url
+        }),
+    )
+    .await;
+    assert_eq!(st, 403, "member create forbidden");
+
+    // 4. Unverified sensitive action FORBIDDEN on create
+    let (st, _) = trpc_mutate(
+        server.addr,
+        "telemetryProvider.create",
+        &unverified_a.cookie,
+        json!({
+            "name": "unv-loki",
+            "providerType": "loki",
+            "signals": ["logs"],
+            "endpoint": l_url
+        }),
+    )
+    .await;
+    assert_eq!(st, 403, "unverified create forbidden");
+
+    // 5. Create succeeds, encrypts endpoint/apiKey/apiSecret/extraConfig at rest, omits credentials in response
+    let secret_key = "loki-super-secret-token";
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "telemetryProvider.create",
+        &owner_a.cookie,
+        json!({
+            "name": "prod-loki",
+            "providerType": "loki",
+            "signals": ["logs"],
+            "endpoint": l_url,
+            "apiKey": secret_key,
+            "extraConfig": { "username": "tenant-user", "tenantId": "t1" }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "telemetry create: {body}");
+    let created = trpc_data(&body);
+    let provider_id = created["telemetryProviderId"].as_str().unwrap().to_owned();
+    assert!(created.get("endpoint").is_none());
+    assert!(created.get("apiKey").is_none());
+    assert!(created.get("apiSecret").is_none());
+    assert!(!body.to_string().contains(secret_key));
+    assert!(!body.to_string().contains("enc:v1:"));
+
+    // Verify encrypted at rest in Postgres
+    let row: (Option<String>, Option<String>, Option<Value>) = sqlx::query_as(
+        r#"SELECT "endpoint", "apiKey", "extraConfig" FROM "telemetryProvider" WHERE "telemetryProviderId" = $1"#,
+    )
+    .bind(&provider_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(row.0.as_deref().unwrap().starts_with("enc:v1:"));
+    assert!(row.1.as_deref().unwrap().starts_with("enc:v1:"));
+    assert!(row.2.as_ref().unwrap()["__enc"].as_str().unwrap().starts_with("enc:v1:"));
+
+    // 6. Cross-org NOT_FOUND
+    let (st, _) = trpc_query(
+        server.addr,
+        "telemetryProvider.one",
+        &owner_b.cookie,
+        Some(json!({ "telemetryProviderId": provider_id })),
+    )
+    .await;
+    assert_eq!(st, 404, "cross-org one must be NOT_FOUND");
+
+    // 7. testConnection & testConnectionById against mock Loki
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "telemetryProvider.testConnection",
+        &owner_a.cookie,
+        json!({
+            "providerType": "loki",
+            "signals": ["logs"],
+            "endpoint": l_url,
+            "apiKey": secret_key
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "testConnection: {body}");
+    assert_eq!(trpc_data(&body)["success"], true);
+
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "telemetryProvider.testConnectionById",
+        &owner_a.cookie,
+        json!({ "telemetryProviderId": provider_id }),
+    )
+    .await;
+    assert_eq!(st, 200, "testConnectionById: {body}");
+    assert_eq!(trpc_data(&body)["success"], true);
+
+    // 8. Update preserves omitted credentials
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "telemetryProvider.update",
+        &owner_a.cookie,
+        json!({
+            "telemetryProviderId": provider_id,
+            "name": "prod-loki-v2"
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "telemetry update: {body}");
+    assert_eq!(trpc_data(&body)["name"], "prod-loki-v2");
+    assert!(trpc_data(&body).get("apiKey").is_none());
+
+    // 9. serverStatus returns local entry
+    let (st, body) = trpc_query(
+        server.addr,
+        "telemetryProvider.serverStatus",
+        &owner_a.cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "serverStatus: {body}");
+    assert!(!trpc_data(&body).as_array().unwrap().is_empty());
+
+    // 10. Remove enforces sensitive verification
+    let (st, _) = trpc_mutate(
+        server.addr,
+        "telemetryProvider.remove",
+        &unverified_a.cookie,
+        json!({ "telemetryProviderId": provider_id }),
+    )
+    .await;
+    assert_eq!(st, 403, "unverified remove forbidden");
+
+    // 11. Remove succeeds and omits credentials
+    let (st, body) = trpc_mutate(
+        server.addr,
+        "telemetryProvider.remove",
+        &owner_a.cookie,
+        json!({ "telemetryProviderId": provider_id }),
+    )
+    .await;
+    assert_eq!(st, 200, "telemetry remove: {body}");
+    assert!(trpc_data(&body).get("apiKey").is_none());
+    assert!(!body.to_string().contains(secret_key));
+
+    l_handle.abort();
     server.handle.abort();
     teardown_temp_db(&admin_url, &db_name, pool).await;
 }
